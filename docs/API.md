@@ -146,8 +146,8 @@ the score never: on the host a table of one match and one mismatch score takes t
 path, any other table Gotoh's walk (see `gotoh.reconstruct`), and a local alignment its span as SSW finds
 it (`scoring.local_by_span`); on the GPU Gotoh's walk, a local one from the first best cell by row then
 column. A linear-space split crosses its middle row at the first best column, which the walk need not, so
-past `max_memory`, and on the GPU past a lone pair's million cells, which a batch's pairs are not held
-to, another equal alignment may come back.
+past `max_memory` another equal alignment may come back. On one device a pair comes back the same alone or
+in any batch.
 
 ### `alignments`
 
@@ -1125,12 +1125,15 @@ def Mode.extension(match_score: Int, anchor: Anchor = Anchor.START, *, zdrop: Op
 
 The best-scoring alignment fixed at one end of both sequences, `anchor`, and free to stop anywhere: a read mapper's seed extension. A match earns `match_score` and every edit costs what `Costs` charges; aligning nothing scores zero. A reward is what makes stopping a choice: with costs alone, aligning nothing would always win.
 
-Exact by default: the best stop of all. With `zdrop`, minimap2's `-z` and KSW2's Z-drop, the
-search gives up once every alignment it is growing scores more than `zdrop`, plus a gap
-extension a diagonal between them, below the best so far, as KSW2 gauges it (every alignment
-still growing, those inside a gap too, not one cost's front as WFA2-lib's does), and the best stop
-it found stands: a heuristic, faster on a seed whose read turns to noise, which may miss a better
-stop past a divergent stretch.
+Exact by default: the best stop of all. With `zdrop`, minimap2's `-z` and KSW2's Z-drop, it stops
+where minimap2 does, found by minimap2's own extension (`ksw2.ksw_extension_stop`): anti-diagonal by
+anti-diagonal, the search gives up once one's best cell, lying at or past the best so far in both
+sequences, scores more than `zdrop`, plus a gap extension a diagonal between them, below that best,
+and the best stop it found stands: a heuristic, faster on a seed whose read turns to noise, which
+may miss a better stop past a divergent stretch. An empty side aligns nothing, as in KSW2. Costs
+past KSW2's eight-bit cells (a match's reward and a gap's opening letter together past 127),
+deletions priced apart, or a band take karan's own search, which gives up once every alignment
+still growing has fallen so far.
 
 With `end_bonus`, KSW2's and minimap2's `--end-bonus`, BWA-MEM's clipping penalty, an extension
 that reaches the query's far end is preferred whenever its score plus the bonus passes the best

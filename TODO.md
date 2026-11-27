@@ -85,17 +85,6 @@ Copies the consolidation of 2026-10-08 left separate, and why.
   against 0.1 to 1.7 ms on one and 0.2 to 0.6 on nine; 200,000 pairs 24 ms on nine, 25.8 on ten. Heavy
   batches still gain from the tenth core (affine alignments 6 to 9%). Find what the pool waits on, or make
   fewer calls, before capping threads by a batch's size, which would be a tuned constant.
-- [ ] **A lone pair on the GPU against a batch's.** `device_batch_alignments` records a lone pair's traceback
-  only up to a million cells (`DEVICE_STORED_CELLS`), a batch's pairs up to `max_memory`, so a pair of 1 to 7
-  million cells may come back as another equal alignment alone than in a batch (see `api.align`). Holding
-  every pair to the million made 64 pairs of 1 to 2 kbp about ten times slower; holding a lone pair to
-  `max_memory` made it 2 to 3.5 times slower (1.0 to 2.3 ms, 1.7 to 6.1). Left as it is, documented.
-- [ ] **Z-drop as KSW2 gauges it.** `Mode.extension`'s docstring says its Z-drop is KSW2's, but KSW2
-  (`ksw_apply_zdrop`) tests an anti-diagonal's best cell only when it lies at or past the best so far in both
-  sequences, and karan's searches (`gap_affine.extend`, `scored.swept_cells`) test every cell they grow, so
-  an extension may stop earlier than minimap2 at the same `-z`. And an empty reference now Z-drops its
-  all-insertion path (171c7ce), where `ksw_extd2` returns at once. Decide which rule `Mode.extension` keeps
-  and say it; `LongAligner` runs `karan.ksw2`, which is KSW2's.
 - [ ] **minimap2's radix sort order.** klib's `rs_sort` (`radix_sort_128x`, `radix_sort_64`) is insertion sort,
   stable, up to 64 items and an in-place radix sort past that, which is not; the port keeps equal keys in their
   order (`chaining.stable_sort_by_x`, the seed sort, the backtrack's `z`, `compact`'s `w`, `gen_regs`,

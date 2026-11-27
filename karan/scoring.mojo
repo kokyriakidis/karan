@@ -42,7 +42,6 @@ from .common import (
 )
 from .device_align import (
     DEFAULT_LEAF_CELLS,
-    DEVICE_STORED_CELLS,
     Space,
     band_length,
     device_align,
@@ -75,6 +74,7 @@ from .lanes import (
     lane_alignments,
     lane_distances,
 )
+from .ksw2 import ksw_extension_stop
 from .modes import Alignment, Anchor, Band, Costs, Mode
 from .score_groups import grouped_scores
 from .scored import ANYWHERE, FROM_EDGE, FROM_ORIGIN, costs_deficit, started_span, sweep
@@ -611,10 +611,10 @@ def device_pair_alignment[
     placement: Placement,
 ) raises -> GappedAlignment:
     """An optimal alignment of one pair on the device. A batch of one records every cell's decision, which
-    needs a block to carry the pair and its matrix to fit both `stored_cells` and the device's own bound;
-    those are separate limits, since a tall pair overruns the carry with a matrix that would fit. Any other
-    pair takes the linear-space path over tiles (see `device_align.device_align`)."""
-    var recorded = len(first) * len(second) <= min(stored_cells, DEVICE_STORED_CELLS)
+    needs a block to carry the pair and its matrix to fit `stored_cells`, as a batch's pairs do, so a pair comes
+    back the same alone or among others; those are separate limits, since a tall pair overruns the carry with a
+    matrix that would fit. Any other pair takes the linear-space path over tiles (see `device_align.device_align`)."""
+    var recorded = len(first) * len(second) <= stored_cells
     if recorded and batched(len(first), band_length(scope.specs)):
         var tape = PairTape.single(first, second)
         var aligned = device_alignments[mode](
@@ -713,6 +713,30 @@ def mode_span(
     there for the start on the highest too; without it the start stays at the origin. An extension sweeps
     out from its anchor (see `extension_span`)."""
     if mode.kind == Mode.EXTENSION:
+        if mode.zdrop >= 0:
+            # minimap2's stop (see `ksw2.ksw_extension_stop`), the table read whole; its gaps as `Costs` price them.
+            var gaps = gap_costs(scoring)
+            var from_end = mode.anchor == Anchor.END
+            var target = reversed_list(Span(first)) if from_end else first.copy()
+            var letters = reversed_list(Span(second)) if from_end else second.copy()
+            var minimap2 = ksw_extension_stop(
+                Span(letters),
+                Span(target),
+                scoring.alphabet_size(),
+                Span(scoring.substitutions),
+                gaps.opening,
+                gaps.extension,
+                gaps.opening,
+                gaps.extension,
+                mode.zdrop,
+                mode.end_bonus,
+                True,
+            )
+            if minimap2:
+                var found = minimap2.value()
+                if from_end:
+                    return (found[0], len(first) - found[1], len(second) - found[2], len(first), len(second))
+                return (found[0], 0, 0, found[1], found[2])
         var stop = extension_span(first, second, scoring, mode)
         # The end bonus favours the best extension that reaches the query's far end, unless the Z-drop gave up.
         if mode.end_bonus > 0 and not stop[5]:
@@ -1522,8 +1546,8 @@ def device_batch_alignments[
         results.append(GappedAlignment(0, String(), String()))
     if pairs == 0:
         return results^
-    # A batch of one is a single pair, whatever way it came, and is bounded as one.
-    var limit = stored_cells if pairs > 1 else min(stored_cells, DEVICE_STORED_CELLS)
+    # Every pair, alone or among others, recorded up to `stored_cells`: its alignment is the batch's whatever the batch.
+    var limit = stored_cells
     var scope = DeviceScope(placement.gpu_id)
     var band = band_length(scope.specs)
     var launched = List[Int]()

@@ -41,6 +41,7 @@ from .engines import (
     aligned,
     aligned_within,
     cost_within,
+    minimap2_stop,
     optional,
     reaching_band,
     refuse_sentinels,
@@ -456,6 +457,9 @@ def score(
     if mode.kind == Mode.EXTENSION:
         if not band.holds(0):
             raise outside(band)
+        var stop = minimap2_stop(reference, query, costs, mode, band)
+        if stop:
+            return stop.value()[0]
         rings_within(penalties, columns, rows, DEFAULT_MAX_MEMORY)
         var drop_extension = costs.cheapest_extension()
         var at_end = mode.anchor == Anchor.END
@@ -584,8 +588,8 @@ def align(
     path, any other table Gotoh's walk (see `gotoh.reconstruct`), and a local alignment its span as SSW finds
     it (`scoring.local_by_span`); on the GPU Gotoh's walk, a local one from the first best cell by row then
     column. A linear-space split crosses its middle row at the first best column, which the walk need not, so
-    past `max_memory`, and on the GPU past a lone pair's million cells, which a batch's pairs are not held
-    to, another equal alignment may come back."""
+    past `max_memory` another equal alignment may come back. On one device a pair comes back the same alone or
+    in any batch."""
     return scoring_alignment(reference, query, scoring, mode, placement, cells_within(max_memory), eqx)
 
 

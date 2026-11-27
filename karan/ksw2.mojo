@@ -10,7 +10,7 @@ from the end takes the diagonal at every tie (a match or a mismatch), then a del
 gap piece's deletion, its insertion, so gaps come as early and mismatches as late as the score allows (or, with
 `RIGHT`, gaps as late, as minimap2 asks of its reversed left extension). A gap of `k` letters costs the less of
 `q + k e` and `q2 + k e2`; a match earns `mat[0]`, a mismatch `mat[1]` (negative), the last symbol `m - 1` is a
-wildcard.
+wildcard; with `KSW_EZ_GENERIC_SC` every pair scores what `mat` holds for it.
 
 The recurrence is Suzuki and Kasahara's, by anti-diagonal: each cell keeps its score less its neighbours' in
 eight bits, `u` and `v` for the aligning layer, `x`, `y` and `x2`, `y2` for each gap piece's runs, and a code
@@ -28,10 +28,10 @@ whose edge moves otherwise than KSW2's reads cells it never computed, and the sc
 from std.memory import unsafe_memcpy, unsafe_memset
 
 comptime KSW_NEG_INF = -0x40000000
-# `KSW_EZ_GENERIC_SC` (0x04), a full substitution table with transitions, is not ported: minimap2 sets it only for a
-# transition score, which karan's callers never ask for, so a match and a mismatch score alone are read.
 comptime KSW_EZ_SCORE_ONLY = 0x01
 comptime KSW_EZ_RIGHT = 0x02
+comptime KSW_EZ_GENERIC_SC = 0x04
+"""Every pair's score read from `mat` (`mat[target m + query]`) rather than a match and a mismatch score alone."""
 comptime KSW_EZ_APPROX_MAX = 0x08
 comptime KSW_EZ_APPROX_DROP = 0x10
 comptime KSW_EZ_EXTZ_ONLY = 0x40
@@ -256,6 +256,7 @@ def ksw_extd2[
         e2 = te
     var qe = q_in + e_in  # the C sets qe before it swaps the pieces, and H[0] subtracts that one
     var with_cigar = (flag & KSW_EZ_SCORE_ONLY) == 0
+    var generic = (flag & KSW_EZ_GENERIC_SC) != 0
     var approx_max = (flag & KSW_EZ_APPROX_MAX) != 0
     var right = (flag & KSW_EZ_RIGHT) != 0
     var zero_ = V(0)
@@ -408,7 +409,10 @@ def ksw_extd2[
         # The scores, from the first cell on in whole vectors, as the C stores them.
         var qrr = qr.unsafe_offset(qlen - 1 - r)
         var s_end = st0 + ((en0 - st0) // L + 1) * L
-        var t = st0
+        var t = st0 if not generic else s_end
+        if generic:
+            for cell in range(st0, en0 + 1):
+                s[unsafe_offset=cell] = mat[Int(sf[unsafe_offset=cell]) * m + Int(qrr[unsafe_offset=cell])]
         while t < s_end:
             var sq = sf.unsafe_offset(t).unsafe_load[width=W]()
             var sr = qrr.unsafe_offset(t).unsafe_load[width=W]()
@@ -642,3 +646,65 @@ def ksw_extd2[
             _backtrack(ez, buf, n_col, ez.mqe_t, qlen - 1, rev_cigar)
         elif ez.max_t >= 0 and ez.max_q >= 0:
             _backtrack(ez, buf, n_col, ez.max_t, ez.max_q, rev_cigar)
+
+
+def ksw_extension_stop(
+    query: Span[UInt8, _],
+    target: Span[UInt8, _],
+    m: Int,
+    mat: Span[Int8, _],
+    q: Int,
+    e: Int,
+    q2: Int,
+    e2: Int,
+    zdrop: Int,
+    end_bonus: Int,
+    generic: Bool,
+) -> Optional[Tuple[Int, Int, Int]]:
+    """Where minimap2's extension stops (`ksw_extd2` with `KSW_EZ_EXTZ_ONLY`, no band), with `generic` `mat` read
+    whole (`KSW_EZ_GENERIC_SC`), else a match `mat[0]` and a mismatch `mat[1]`, as minimap2 runs each: its
+    score and the target's and the query's letters it covers. The best cell, the first of an anti-diagonal's
+    best by target letter, unless the Z-drop gave up, or the best reaching the query's end (the first by
+    target letter) scores more with `end_bonus` added; nothing, scoring zero, when no cell scores above it or a
+    side is empty. None where KSW2's eight-bit cells cannot hold the scores (a cell's step, `mat`'s best plus the
+    dearest gap letter, past 127), where it aligns nothing because a mismatch costs more than two gap letters
+    opened (`-min_sc > 2 (q + e)`), and for a `generic` table some letter's match scoring other than the best."""
+    var best_score = Int(mat[0])
+    var worst_score = Int(mat[0])
+    for k in range(m * m):
+        best_score = max(best_score, Int(mat[k]))
+        worst_score = min(worst_score, Int(mat[k]))
+    if best_score + max(q + e, q2 + e2) > 127 or -worst_score > 2 * min(q + e, q2 + e2):
+        return None
+    if generic:
+        # Its recurrence holds for tables whose every match scores the best, the same for every letter, as
+        # minimap2's do (a transition's score among the mismatches); on others it scores cells too low.
+        for code in range(m):
+            if Int(mat[code * m + code]) != best_score:
+                return None
+    if len(query) == 0 or len(target) == 0:
+        return (0, 0, 0)
+    var buf = KswBuffers()
+    var ez = KswResult()
+    ksw_extd2(
+        query,
+        target,
+        m,
+        mat,
+        q,
+        e,
+        q2,
+        e2,
+        -1,
+        zdrop,
+        end_bonus,
+        KSW_EZ_SCORE_ONLY | KSW_EZ_EXTZ_ONLY | (KSW_EZ_GENERIC_SC if generic else 0),
+        buf,
+        ez,
+    )
+    # As the C's walk back chooses its start (`ksw_extd2_sse`'s end).
+    if not ez.zdropped and ez.mqe + end_bonus > ez.max:
+        return (ez.mqe, ez.mqe_t + 1, len(query))
+    if ez.max_t >= 0 and ez.max_q >= 0:
+        return (ez.max, ez.max_t + 1, ez.max_q + 1)
+    return (0, 0, 0)

@@ -53,6 +53,7 @@ from karan.scoring import DNA_ALPHABET, tabulated_end
 from karan.vector_score import reach_back
 from karan.cigar import cigar_runs, reversed_text as cigar_reversed_text, runs_of
 from karan.engines import alignment_in_lanes
+from karan.ksw2 import KSW_EZ_EXTZ_ONLY, KswBuffers, KswResult, ksw_extd2
 from karan.cigar import reversed_text as reversed_bytes
 from karan.edit_distance import edit_distance as bit_parallel_distance
 from karan.scored import ANYWHERE, best_end, end_of
@@ -4487,34 +4488,112 @@ def test_dear_costs_keep_the_cigar() raises:
     assert_equal(dear.cigar, small.cigar)
 
 
-def test_extension_zdrop_honored_on_empty_reference_and_zero_match_score() raises:
-    """Z-drop applies even when the reference is empty or `match_score == 0`, so `end_bonus > 0`
-    cannot bypass a violated Z-drop."""
+def test_extension_zdrop_on_empty_reference_and_zero_match_score() raises:
+    """With a Z-drop an extension stops where minimap2's does: an empty side aligns nothing, however large the
+    bonus, as `ksw_extd2` returns at once; a match earning nothing never rises above aligning nothing, and
+    reaches the query's end only by the bonus."""
     var costs = Costs.affine(4, 6, 2)
     for anchor in [Anchor.START, Anchor.END]:
-        # Empty reference, 8-bp query: gap of 8 costs 6 + 16 = 22 > zdrop = 0, so Z-drop stops at 0.
-        var dropped_mode = Mode.extension(2, anchor, zdrop=0, end_bonus=100)
-        var dropped = align("", "ACGTACGT", costs, dropped_mode)
-        assert_equal(dropped.score, 0)
-        assert_equal(dropped.cigar, "")
-        assert_equal(score("", "ACGTACGT", costs, dropped_mode), 0)
-        # With zdrop large enough (22), no drop occurs and end_bonus=100 reaches the end (score -22).
-        var kept_mode = Mode.extension(2, anchor, zdrop=22, end_bonus=100)
-        var kept = align("", "ACGTACGT", costs, kept_mode)
-        assert_equal(kept.score, -22)
-        assert_equal(kept.cigar, "8I")
-        assert_equal(score("", "ACGTACGT", costs, kept_mode), -22)
+        for drop in [0, 22]:
+            var mode = Mode.extension(2, anchor, zdrop=drop, end_bonus=100)
+            var empty = align("", "ACGTACGT", costs, mode)
+            assert_equal(empty.score, 0)
+            assert_equal(empty.cigar, "")
+            assert_equal(score("", "ACGTACGT", costs, mode), 0)
         # Non-empty pair with match_score == 0 and zdrop == 0: mismatches/indels drop immediately.
         var zero_drop = Mode.extension(0, anchor, zdrop=0, end_bonus=100)
         var z_aln = align("AAAAAAAA", "CCCCCCCC", costs, zero_drop)
         assert_equal(z_aln.score, 0)
         assert_equal(z_aln.cigar, "")
         assert_equal(score("AAAAAAAA", "CCCCCCCC", costs, zero_drop), 0)
-        # Identical pair with match_score == 0 never drops, so end_bonus reaches the end.
+        # An identical pair too: a Z-drop of zero gives up on the first anti-diagonal of odd sum, whose best cell
+        # is a gap's, as minimap2 does; with room for that gap, the bonus reaches the end.
         var eq_aln = align("ACGTACGT", "ACGTACGT", costs, zero_drop)
         assert_equal(eq_aln.score, 0)
-        assert_equal(eq_aln.query_end - eq_aln.query_start, 8)
+        assert_equal(eq_aln.query_end - eq_aln.query_start, 0)
+        var roomy = align("ACGTACGT", "ACGTACGT", costs, Mode.extension(0, anchor, zdrop=10, end_bonus=100))
+        assert_equal(roomy.score, 0)
+        assert_equal(roomy.query_end - roomy.query_start, 8)
         assert_equal(score("ACGTACGT", "ACGTACGT", costs, zero_drop), 0)
+
+
+def minimap2_extension(
+    reference: String, query: String, a: Int, b: Int, q: Int, e: Int, q2: Int, e2: Int, zdrop: Int, bonus: Int
+) -> Tuple[Int, Int, Int, List[UInt32]]:
+    """minimap2's extension as minimap2 calls `ksw_extd2`: codes 0 to 3 and the wildcard 4, a match `a` and a
+    mismatch `-b`, its CIGAR from where `ksw_extd2_sse` walks back: the score and the letters of each covered."""
+    var codes = List[UInt8](length=256, fill=4)
+    codes[ord("A")] = 0
+    codes[ord("C")] = 1
+    codes[ord("G")] = 2
+    codes[ord("T")] = 3
+    var target = List[UInt8]()
+    for letter in reference.as_bytes():
+        target.append(codes[Int(letter)])
+    var letters = List[UInt8]()
+    for letter in query.as_bytes():
+        letters.append(codes[Int(letter)])
+    var mat = List[Int8](length=25, fill=Int8(-b))
+    for code in range(4):
+        mat[code * 5 + code] = Int8(a)
+    for code in range(5):
+        mat[code * 5 + 4] = -1
+        mat[4 * 5 + code] = -1
+    var buf = KswBuffers()
+    var ez = KswResult()
+    ksw_extd2(Span(letters), Span(target), 5, Span(mat), q, e, q2, e2, -1, zdrop, bonus, KSW_EZ_EXTZ_ONLY, buf, ez)
+    if ez.reach_end:
+        return (ez.mqe, ez.mqe_t + 1, len(letters), ez.cigar.copy())
+    if ez.max_t >= 0 and ez.max_q >= 0:
+        return (ez.max, ez.max_t + 1, ez.max_q + 1, ez.cigar.copy())
+    return (0, 0, 0, List[UInt32]())
+
+
+def test_zdrop_extensions_stop_where_minimap2_does() raises:
+    """An extension with a Z-drop has minimap2's score, span and, by `Ties.KSW2`, CIGAR, `ksw_extd2` called as
+    minimap2 calls it; under a `Scoring` its score and span; and anchored at the end, those of the reversed pair."""
+    seed(211)
+    var scoring = Scoring.dna()
+    for trial in range(240):
+        var core = random_sequence(0, 300, DNA_ALPHABET)
+        var reference = mutated(core, [0.0, 0.02, 0.1, 0.3][trial % 4], 6) + random_sequence(0, 120, DNA_ALPHABET)
+        var query = mutated(core, [0.02, 0.05][trial % 2], 4) + random_sequence(0, 120, DNA_ALPHABET)
+        var two = trial % 3 == 0
+        var costs = Costs.two_piece(4, 4, 2, 24, 1) if two else Costs.affine(4, 6, 2)
+        var drop = [0, 20, 100, 400][(trial // 4) % 4]
+        var bonus = [-1, 0, 5, 50][(trial // 16) % 4]
+        var mode = Mode.extension(2, zdrop=drop, end_bonus=bonus) if bonus >= 0 else Mode.extension(2, zdrop=drop)
+        var expected = minimap2_extension(
+            reference, query, 2, 4, 4 if two else 6, 2, 24 if two else 6, 1 if two else 2, drop, bonus
+        )
+        var found = align(reference, query, costs, mode, eqx=False)
+        assert_equal(found.score, expected[0])
+        assert_equal(found.reference_end, expected[1])
+        assert_equal(found.query_end, expected[2])
+        assert_equal(score(reference, query, costs, mode), expected[0])
+        var spelled = String()
+        for run in expected[3]:
+            spelled += String(Int(run >> 4), "MID"[byte=Int(run & 0xF)])
+        assert_equal(found.cigar, spelled)
+        # From the end: the reversed pair's stop, read back.
+        var back_mode = Mode.extension(2, Anchor.END, zdrop=drop, end_bonus=bonus) if bonus >= 0 else Mode.extension(
+            2, Anchor.END, zdrop=drop
+        )
+        var back = align(reversed_text(reference), reversed_text(query), costs, back_mode)
+        assert_equal(back.score, expected[0])
+        assert_equal(back.reference_start, reference.byte_length() - expected[1])
+        assert_equal(back.query_start, query.byte_length() - expected[2])
+        if trial % 3 == 1:
+            var scoring_mode = Mode.extension(0, zdrop=drop, end_bonus=bonus) if bonus >= 0 else Mode.extension(
+                0, zdrop=drop
+            )
+            # `Scoring.dna()`: minimap2's defaults, a gap of `k` letters 4 + 2k.
+            var dna = minimap2_extension(reference, query, 2, 4, 4, 2, 4, 2, drop, bonus)
+            var tabled = align(reference, query, scoring, scoring_mode)
+            assert_equal(tabled.score, dna[0])
+            assert_equal(tabled.reference_end, dna[1])
+            assert_equal(tabled.query_end, dna[2])
+            assert_equal(score(reference, query, scoring, scoring_mode), dna[0])
 
 
 def test_extension_beyond_handles_large_match_and_end_bonus() raises:
@@ -4588,22 +4667,45 @@ def test_ksw_ties_overflow_safe_at_huge_scale() raises:
     assert_equal(found2.cigar, "4=1X7=")
 
 
-def test_scoring_extension_zdrop_honored_on_empty_reference() raises:
-    """A `Scoring` extension honors `zdrop >= 0` even when the reference is empty, so `end_bonus > 0`
-    cannot bypass a violated Z-drop."""
+def test_scoring_extension_zdrop_on_empty_reference() raises:
+    """A `Scoring` extension with a Z-drop aligns nothing on an empty side, however large the bonus, as
+    minimap2's `ksw_extd2` returns at once."""
     var scoring = Scoring.dna()
     for anchor in [Anchor.START, Anchor.END]:
-        var dropped_mode = Mode.extension(0, anchor, zdrop=0, end_bonus=100)
-        var dropped = align("", "ACGTACGT", scoring, dropped_mode)
-        assert_equal(dropped.score, 0)
-        assert_equal(dropped.cigar, "")
-        assert_equal(score("", "ACGTACGT", scoring, dropped_mode), 0)
-        # Gap of 8 at DNA default -(4 + 2*8) = -20: with zdrop=20, no drop occurs and end_bonus reaches the end.
-        var kept_mode = Mode.extension(0, anchor, zdrop=20, end_bonus=100)
-        var kept = align("", "ACGTACGT", scoring, kept_mode)
-        assert_equal(kept.score, -20)
-        assert_equal(kept.cigar, "8I")
-        assert_equal(score("", "ACGTACGT", scoring, kept_mode), -20)
+        for drop in [0, 20]:
+            var mode = Mode.extension(0, anchor, zdrop=drop, end_bonus=100)
+            var empty = align("", "ACGTACGT", scoring, mode)
+            assert_equal(empty.score, 0)
+            assert_equal(empty.cigar, "")
+            assert_equal(score("", "ACGTACGT", scoring, mode), 0)
+
+
+def test_gpu_pair_alone_matches_its_batch() raises:
+    """On the GPU a pair of 1 to 6 million cells comes back the same alone as in a batch: a lone pair's traceback
+    was held to a million cells, past which it took the linear-space split, whose ties differ from the walk's."""
+    if not gpu_available():
+        return
+    seed(53)
+    var references = List[String]()
+    var queries = List[String]()
+    for trial in range(12):
+        var length = [1050, 1500, 2000, 2400][trial % 4]
+        # Repeats, for equally good alignments to choose among.
+        var unit = random_sequence(3, 7, DNA_ALPHABET)
+        var reference = random_sequence(length // 2, length // 2, DNA_ALPHABET) + unit * (
+            length // (2 * unit.byte_length())
+        )
+        references.append(reference)
+        queries.append(mutated(reference, [0.02, 0.1, 0.25][trial % 3], 6))
+    var place = Placement.on_gpu(0, 4)
+    for mode in [Mode.GLOBAL, Mode.local()]:
+        var batch = alignments(references, queries, Scoring.dna(), mode, placement=place)
+        for index in range(len(references)):
+            var alone = alignments([references[index]], [queries[index]], Scoring.dna(), mode, placement=place)
+            assert_equal(alone[0].score, batch[index].score)
+            assert_equal(alone[0].cigar, batch[index].cigar)
+            assert_equal(alone[0].reference_start, batch[index].reference_start)
+            assert_equal(alone[0].query_start, batch[index].query_start)
 
 
 def test_gpu_mixed_length_batches_match_host() raises:

@@ -96,9 +96,6 @@ comptime DEFAULT_LEAF_CELLS = 4096
 """Cells from which a linear-space frame is split rather than solved over its whole matrix."""
 comptime PARALLEL_LEAF_FLOOR = 256
 """Leaves of a level from which the host solves them over its threads: fewer cost less than a fork."""
-comptime DEVICE_STORED_CELLS = 1_000_000
-"""Cells past which one pair goes to the linear-space engine rather than a batch of one: one warp sweeps a
-batch pair, the whole device a linear-space one, and they took as long at about a million cells."""
 
 
 @fieldwise_init

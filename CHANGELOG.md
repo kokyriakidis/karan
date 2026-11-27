@@ -43,6 +43,14 @@ Found by six reviews of the package and by running every test and fuzzer with al
   again by KSW2's rule, 4 to 21 times slower than each pair's own search walking KSW2's order (150 bp at 1%:
   18.9 to 1.6 µs a pair); global ones skip the lanes, from Mojo and C alike. The CIGARs are the same.
 - `karan --max-memory 0` aligned in no memory at all, where its own message calls zero the default.
+- An extension with a Z-drop stops where minimap2 does: its stop is minimap2's own (`ksw2.ksw_extension_stop`,
+  `ksw_extd2` with its generic table for a `Scoring`), where karan's searches had given up on every alignment
+  still growing rather than on each anti-diagonal's best cell at or past the best, so they stopped earlier; an
+  empty side now aligns nothing, end bonus or not, as in KSW2. Costs past KSW2's eight-bit cells, deletions
+  priced apart and a band keep karan's own search.
+- On the GPU a lone pair of 1 to 7 million cells came back as another equal alignment than in a batch, a lone
+  pair's traceback held to a million cells; every pair is now held to `max_memory`, a lone pair of 1 to 2 kbp
+  2 to 3.5 times slower (1.0 to 2.3 ms), alone on a device built for batches.
 - `Ties.KSW2` returned a CIGAR that did not price to its cost once costs passed about 2^29.
 - `ksw_extd2` set `qe` after swapping the gap pieces, the C before; the lanes and the GPU scored a wildcard of score
   zero `0`, KSW2 `-e2`; a long pair at large mismatch costs passed the lanes' sixteen bits and aligned off its band

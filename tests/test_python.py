@@ -94,7 +94,10 @@ def main() -> None:
     assert karan.align("TTTTTACGTACGT", "ACGTACGTGGGGG", affine, karan.Mode.overlap(2)).reference_start == 5
     onward = karan.align("ACGTTGCAAGGCTTTT", "ACGTTGCAAGGCGAGA", affine, karan.Mode.extension(1))
     assert (onward.score, onward.cigar) == (12, "12=")
-    assert karan.align("ACGTTGCAAGGCTTTT", "ACGTTGCAAGGCGAGA", affine, karan.Mode.extension(1, zdrop=5)).score == 12
+    assert karan.align("ACGTTGCAAGGCTTTT", "ACGTTGCAAGGCGAGA", affine, karan.Mode.extension(1, zdrop=10)).score == 12
+    # As minimap2's KSW2: a Z-drop under a gap's opening less its extension stops at the first anti-diagonal of odd
+    # sum, whose best cell is a gap's.
+    assert karan.align("ACGTTGCAAGGCTTTT", "ACGTTGCAAGGCGAGA", affine, karan.Mode.extension(1, zdrop=5)).score == 1
     # With an end bonus past what stopping short gains, the read is aligned to its end, at its own score.
     whole = karan.align("ACGTTGCAAGGCTTTT", "ACGTTGCAAGGCGAGA", affine, karan.Mode.extension(1, end_bonus=1000))
     assert whole.query_end == 16 and whole.score < 12, whole

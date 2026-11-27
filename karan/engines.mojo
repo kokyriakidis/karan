@@ -27,6 +27,7 @@ from .gap_affine import (
     rings_within,
     wavefront_distance,
 )
+from .ksw2 import ksw_extension_stop
 from .ksw_ties import TieBuffers, ksw_cigar
 from .lanes import (
     LaneCosts,
@@ -627,6 +628,75 @@ def reaching_band(mode: Mode, band: Band, columns: Int, rows: Int) -> Band:
     return band.mirrored(columns - rows) if mode.anchor == Anchor.END else band
 
 
+def minimap2_stop(
+    reference: ImmSpan[UInt8, _], query: ImmSpan[UInt8, _], costs: Costs, mode: Mode, band: Band
+) -> Optional[Tuple[Int, Int, Int, Int, Int]]:
+    """Where minimap2 stops an extension with a Z-drop (see `ksw2.ksw_extension_stop`): its score, then the
+    first and the second sequence's letters where it starts and where it ends. None, for the searches, with no
+    Z-drop, a band, deletions priced apart, or costs past KSW2's eight-bit cells."""
+    var columns = len(reference)
+    var rows = len(query)
+    if mode.zdrop < 0 or not costs.symmetric() or not band.covers(columns, rows):
+        return None
+    var dearest = max(max(costs.mismatch, mode.match_score), max(costs.opening, costs.opening2))
+    if max(dearest, max(costs.extension, costs.extension2)) > 127:
+        return None
+    # Every byte a symbol matching only itself, numbered as it first appears; from the end, both read backwards.
+    var from_end = mode.anchor == Anchor.END
+    var code_of = List[Int](length=256, fill=-1)
+    var symbols = 0
+    var target = List[UInt8](capacity=columns)
+    var letters = List[UInt8](capacity=rows)
+    for index in range(columns + rows):
+        var byte = Int(
+            reference[columns - 1 - index if from_end else index] if index
+            < columns else query[rows - 1 - (index - columns) if from_end else index - columns]
+        )
+        if code_of[byte] < 0:
+            code_of[byte] = symbols
+            symbols += 1
+        if index < columns:
+            target.append(UInt8(code_of[byte]))
+        else:
+            letters.append(UInt8(code_of[byte]))
+    # A match and a mismatch score, as minimap2 runs them; the last code, KSW2's wildcard, holds no letter.
+    var m = symbols + 1
+    var mat = List[Int8](length=m * m, fill=Int8(-costs.mismatch))
+    for code in range(m):
+        mat[code * m + code] = Int8(mode.match_score)
+    # KSW2's second piece extends more cheaply than its first, as minimap2's does: a piece no cheaper for one letter
+    # nor to extend never wins, and the other alone is the costs.
+    var q = costs.opening
+    var e = costs.extension
+    var q2 = costs.opening2 if costs.pieces() == 2 else q
+    var e2 = costs.extension2 if costs.pieces() == 2 else e
+    if q + e <= q2 + e2 and e <= e2:
+        q2 = q
+        e2 = e
+    elif q2 + e2 <= q + e and e2 <= e:
+        q = q2
+        e = e2
+    var stop = ksw_extension_stop(
+        Span(letters),
+        Span(target),
+        m,
+        Span(mat),
+        q,
+        e,
+        q2,
+        e2,
+        mode.zdrop,
+        mode.end_bonus,
+        False,
+    )
+    if not stop:
+        return None
+    var found = stop.value()
+    if from_end:
+        return (found[0], columns - found[1], rows - found[2], columns, rows)
+    return (found[0], 0, 0, found[1], found[2])
+
+
 def extended_alignment(
     reference: ImmSpan[UInt8, _],
     query: ImmSpan[UInt8, _],
@@ -638,6 +708,28 @@ def extended_alignment(
     limit: Int,
 ) raises AlignmentError -> Alignment:
     """The best extension from `mode`'s anchor (see `Mode.extension`)."""
+    var stop = minimap2_stop(reference, query, costs, mode, band)
+    if stop:
+        # minimap2's stop, and the letters up to it aligned as a global alignment with the reward (the same cells).
+        var span = stop.value()
+        if span[3] == span[1] and span[4] == span[2]:
+            return Alignment(0, 0, String(), span[1], span[3], span[2], span[4])
+        var inner = aligned_within(
+            reference[span[1] : span[3]],
+            query[span[2] : span[4]],
+            costs,
+            Mode.GLOBAL.with_match_score(mode.match_score),
+            Band(),
+            Int.MAX,
+            ties,
+            eqx,
+            limit,
+        )
+        inner.reference_start = span[1]
+        inner.reference_end = span[3]
+        inner.query_start = span[2]
+        inner.query_end = span[4]
+        return inner^
     var two = costs.pieces() == 2
     var penalties = rewarded_penalties(mode.match_score, costs)
     rings_within(penalties, len(reference), len(query), kept_bytes(limit))
