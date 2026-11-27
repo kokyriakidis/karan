@@ -1058,13 +1058,14 @@ def grow_to(profile: Profile, mut ahead: DiagonalFronts, behind: DiagonalFronts,
     var behind_highs = behind.highs.unsafe_ptr()
     var behind_starts = behind.starts.unsafe_ptr()
     for score in range(top + 1, distance + 1):
-        var previous = ahead.offsets.unsafe_ptr().unsafe_offset(previous_start + FRONT_PADDING - previous_low)
         var new_low = max(previous_low - 1, -rows)
         var new_high = min(previous_high + 1, columns)
         var row_start = len(ahead.offsets)
         # Room for the row and its padding, every slot written below; the row is narrowed to what
         # lives once it is grown.
         ahead.offsets.resize(unsafe_uninit_length=row_start + max(new_high - new_low + 1, 0) + 2 * FRONT_PADDING)
+        # After the resize, which moves the rows once they outgrow the room reserved above.
+        var previous = ahead.offsets.unsafe_ptr().unsafe_offset(previous_start + FRONT_PADDING - previous_low)
         var current = ahead.offsets.unsafe_ptr().unsafe_offset(row_start + FRONT_PADDING - new_low)
         for pad in range(1, FRONT_PADDING + 1):
             current[unsafe_offset=new_low - pad] = UNREACHED

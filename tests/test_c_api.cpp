@@ -276,7 +276,7 @@ int main() {
         CHECK(batch[index].cigar == karan::align(pairs[index].first, pairs[index].second).cigar);
     }
     // Affine batches too, which go many pairs at once into the lanes, each CIGAR the one either rule picks.
-    for (karan::Ties ties : {karan::Ties::left, karan::Ties::right}) {
+    for (karan::Ties ties : {karan::Ties::left, karan::Ties::right, karan::Ties::ksw2}) {
         std::vector<karan::Alignment> affine_batch =
             karan::alignments(firsts, seconds, Costs::affine(4, 6, 2), Mode::global(), {}, ties);
         for (size_t index = 0; index < affine_batch.size(); ++index) {
@@ -299,7 +299,7 @@ int main() {
     std::vector<std::string_view> window_views(windows.begin(), windows.end()), read_views(reads.begin(), reads.end());
     for (Mode mode : {Mode::infix(), Mode::ends_free(0, 60, 60, 0)})
         for (Costs costs : {Costs::affine(4, 6, 2), Costs::edit()})
-            for (karan::Ties ties : {karan::Ties::left, karan::Ties::right}) {
+            for (karan::Ties ties : {karan::Ties::left, karan::Ties::right, karan::Ties::ksw2}) {
                 std::vector<karan::Alignment> placed_batch = karan::alignments(window_views, read_views, costs, mode, {}, ties);
                 for (size_t index = 0; index < windows.size(); ++index) {
                     karan::Alignment single = karan::align(windows[index], reads[index], costs, mode, {}, ties);

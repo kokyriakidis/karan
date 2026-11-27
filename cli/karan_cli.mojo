@@ -358,6 +358,8 @@ def run() raises:
             memory = Int(value)
             if memory < 0:
                 fail("--max-memory: zero or more bytes (zero for the default)")
+            if memory == 0:
+                memory = DEFAULT_MAX_MEMORY
         elif argument == "--cigar-m":
             eqx = False
         elif argument == "--both-strands":

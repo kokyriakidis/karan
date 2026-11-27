@@ -24,6 +24,7 @@ from .errors import AlignmentError
 from .gap_affine import outside
 from .lanes import StringTexts, Texts
 from .modes import Alignment, Band, Costs, Mode, Ties
+from .penalties import Penalties
 from .scoring import pair_count
 from .search_space import SearchSpace
 
@@ -297,24 +298,27 @@ def capped_alignments(
     var span_ptr = spans.unsafe_ptr()
     var reference_texts = StringTexts.of(references)
     var query_texts = StringTexts.of(queries)
-    # The lanes spell `LEFT`'s CIGAR; `KSW2` writes a settled pair's again below.
-    var lane_ties = Ties.LEFT if ties == Ties.KSW2 else ties
-    var penalties = alignments_in_lanes(
-        pairs,
-        reference_texts,
-        query_texts,
-        costs,
-        mode,
-        band,
-        max_cost,
-        lane_ties,
-        workers,
-        limit,
-        laned_ptr,
-        path_ptr,
-        span_ptr,
-        settled_ptr,
-    )
+    # A global alignment by `KSW2`'s ties skips the lanes: its own search walks them, where the lanes' `LEFT` path
+    # written again by KSW2's rule (`ksw_rewrite`) took 4 to 21 times as long on 100 to 768 bp pairs at 1 to 15%.
+    # Other modes write their span again either way, and the lanes find it faster.
+    var penalties: Optional[Penalties] = None
+    if ties != Ties.KSW2 or not mode.is_global():
+        penalties = alignments_in_lanes(
+            pairs,
+            reference_texts,
+            query_texts,
+            costs,
+            mode,
+            band,
+            max_cost,
+            Ties.LEFT if ties == Ties.KSW2 else ties,
+            workers,
+            limit,
+            laned_ptr,
+            path_ptr,
+            span_ptr,
+            settled_ptr,
+        )
 
     def alignment_one(
         index: Int, mut space: SearchSpace

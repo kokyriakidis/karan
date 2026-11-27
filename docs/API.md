@@ -139,7 +139,15 @@ def align(reference: Span[UInt8], query: Span[UInt8], costs: Costs = Costs.edit(
 def align(reference: String, query: String, scoring: Scoring, mode: Mode = Mode.GLOBAL, *, placement: Optional[Placement] = None, max_memory: Int = Int(83886080), eqx: Bool = True) -> Alignment
 ```
 
-An optimal alignment under `scoring`, as `Costs` give one (see `Alignment`), its `cost` minus its score: both sequences whole for `Mode.GLOBAL`, Needleman-Wunsch, the best-scoring window of each for `Mode.local()`, Smith-Waterman, on either device; free ends and extensions, with Z-drop as KSW2 gauges it, on the host, their span by sweep and the letters between aligned globally (see `scoring.scoring_alignment`). Its rows come back with `Alignment.gapped`. Of equally good alignments, Gotoh's walk picks the CIGAR (see `gotoh.reconstruct`), not `Ties`. A traceback whose stored matrix would pass `max_memory` bytes recurses in linear space instead (see `scoring.cells_within`).
+An optimal alignment under `scoring`, as `Costs` give one (see `Alignment`), its `cost` minus its score: both sequences whole for `Mode.GLOBAL`, Needleman-Wunsch, the best-scoring window of each for `Mode.local()`, Smith-Waterman, on either device; free ends and extensions, with Z-drop as KSW2 gauges it, on the host, their span by sweep and the letters between aligned globally (see `scoring.scoring_alignment`). Its rows come back with `Alignment.gapped`. A traceback whose stored matrix would pass `max_memory` bytes recurses in linear space instead (see `scoring.cells_within`).
+
+Of equally good alignments, which one comes back is not `Ties`' and may differ by device and by memory,
+the score never: on the host a table of one match and one mismatch score takes the wavefront's `LEFT`
+path, any other table Gotoh's walk (see `gotoh.reconstruct`), and a local alignment its span as SSW finds
+it (`scoring.local_by_span`); on the GPU Gotoh's walk, a local one from the first best cell by row then
+column. A linear-space split crosses its middle row at the first best column, which the walk need not, so
+past `max_memory`, and on the GPU past a lone pair's million cells, which a batch's pairs are not held
+to, another equal alignment may come back.
 
 ### `alignments`
 
@@ -282,7 +290,7 @@ Letters as minimap2 codes them (`seq_nt4_table`): A 0, C 1, G 2, T 3 in either c
 def name_hash(name: StringSpan) -> UInt32
 ```
 
-minimap2's hash of a query's name (khash's `__ac_X31_hash_string`); passed to `LongAligner.align`, it breaks ties among equally scored chains as minimap2 breaks them for a query of that name.
+Minimap2's hash of a query's name (khash's `__ac_X31_hash_string`); passed to `LongAligner.align`, it breaks ties among equally scored chains as minimap2 breaks them for a query of that name.
 
 ## Types
 
@@ -535,6 +543,18 @@ Raises an `AlignmentError` on a preset minimap2 refuses (`LongPreset.check`), a 
 2^31 - 1 letters, a seed outside 1 to 255 letters inside both sequences, or a byte other than the codes 0 to 4
 in the query or in the stretch of the reference an alignment reads.
 
+#### `align_batch`
+
+```mojo
+def LongAligner.align_batch(reference: Span[UInt8], queries: List[List[UInt8]], seeds: List[List[Seed]], preset: LongPreset, name_hashes: List[UInt32] = List(), repeat_lengths: List[Int] = List(), threads: Int = Int(1)) -> List[List[LongAlignment]]
+```
+
+Aligns a batch of long queries against `reference` in parallel across `threads` CPU threads, maintaining byte-for-byte parity with serial `LongAligner.align`.
+
+Queries are scheduled longest-first (`len(query) + len(seeds)`) with dynamic `next_share` work-stealing,
+and each worker thread reuses its own `LongAligner` (`KswBuffers` and `KswResult`). If any query raises,
+the error raised is the earliest one in input order.
+
 ### `LongAlignment`
 
 ```mojo
@@ -603,7 +623,7 @@ A chain as minimap2 keeps it before aligning: its anchors' extent on the query (
 struct LongPreset
 ```
 
-minimap2's mapping options for a long query, by its own names where a field has one. The named constructors are minimap2's presets; a field may be set after, as minimap2's flags set them (`-r` sets `bw` and `bw_long`, `-z` `zdrop` and `zdrop_inv`).
+Minimap2's mapping options for a long query, by its own names where a field has one. The named constructors are minimap2's presets; a field may be set after, as minimap2's flags set them (`-r` sets `bw` and `bw_long`, `-z` `zdrop` and `zdrop_inv`).
 
 | field | type | |
 | :-- | :-- | :-- |
@@ -653,7 +673,7 @@ minimap2's mapping options for a long query, by its own names where a field has 
 def LongPreset.map_ont() -> Self
 ```
 
-minimap2's defaults (`-x map-ont`, `-x lr`): k 15, gaps 5 kb, bands 500 and 20 kb.
+Minimap2's defaults (`-x map-ont`, `-x lr`): k 15, gaps 5 kb, bands 500 and 20 kb.
 
 #### `map_hifi`
 
@@ -693,7 +713,7 @@ def LongPreset.asm20() -> Self
 def LongPreset.dipcall() -> Self
 ```
 
-dipcall's contig alignment, `-x asm5 -z200000,10000 -r2k`: Z-drop only at an inversion, a 2 kb band.
+Dipcall's contig alignment, `-x asm5 -z200000,10000 -r2k`: Z-drop only at an inversion, a 2 kb band.
 
 #### `check`
 
@@ -1182,7 +1202,7 @@ and under `RIGHT` starts and ends as early (see `scored`).
 
 - `Ties.LEFT` = `Ties(UInt8(0))`: Every edit as early as an equally good alignment allows, gaps shifted left through repeats: the rule run from the start over both sequences reversed, as variant callers normalize indels. A substitution beside a gap comes before it, where KSW2 puts the gap first (see `KSW2`).
 - `Ties.RIGHT` = `Ties(UInt8(1))`: Every edit as late as it allows, gaps shifted right: WFA2-lib's own CIGARs, byte for byte.
-- `Ties.KSW2` = `Ties(UInt8(2))`: minimap2's KSW2 and plegma's choice: the walk back from the end takes, at every cell, the diagonal (a match or a substitution) when it is as good as anything, then a reference letter alone, a query letter alone, the second gap piece's of each, a later move only when strictly cheaper; a gap runs on while that costs strictly less than opening it there. Gaps come as early as the cost allows and substitutions as late, as minimap2 writes them and as models trained on its alignments read them. The span with free ends is `LEFT`'s; the letters between are aligned by this rule (see `ksw_ties`).
+- `Ties.KSW2` = `Ties(UInt8(2))`: Minimap2's KSW2 and plegma's choice: the walk back from the end takes, at every cell, the diagonal (a match or a substitution) when it is as good as anything, then a reference letter alone, a query letter alone, the second gap piece's of each, a later move only when strictly cheaper; a gap runs on while that costs strictly less than opening it there. Gaps come as early as the cost allows and substitutions as late, as minimap2 writes them and as models trained on its alignments read them. The span with free ends is `LEFT`'s; the letters between are aligned by this rule (see `ksw_ties`).
 
 ### `LocalScores`
 
@@ -1282,7 +1302,6 @@ The wavefront's costs, if the table holds a single match and a single mismatch s
 
 ## Constants
 
-- `DEFAULT_MAX_MEMORY` = `83886080`: The bytes of kept fronts an alignment may hold by default, about 80 MB (see `HISTORY_LIMIT`).
 - `CIGAR_DELETION` = `2`: A packed CIGAR run's op for reference letters the query lacks (`D`).
 - `CIGAR_INSERTION` = `1`: A packed CIGAR run's op for query letters the reference lacks (`I`).
 - `CIGAR_MATCH` = `0`: A packed CIGAR run's op for aligned letters, match or mismatch (`M`).

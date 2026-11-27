@@ -458,7 +458,15 @@ struct SeedHeuristic(Movable):
         self.spill_y.reserve(self.seeds + 1)
         self.hint = 0
         self.add_sentinel()
-        if self.seeds == 0 or self.rows < self.length + 1:
+        if self.seeds == 0:
+            return
+        if self.rows < self.length + 1:
+            # The scans want a row past a window. With no window of a seed, less one base for inexact seeds,
+            # every seed costs its edit; with one, it may match unseen: the gap heuristic, never over.
+            if self.rows >= self.length - Int(inexact):
+                self.seeds = 0
+                self.counted = 0
+                self.remaining.clear()
             return
         var first = first_codes.unsafe_ptr()
         var second = second_codes.unsafe_ptr()

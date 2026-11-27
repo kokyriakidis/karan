@@ -34,6 +34,15 @@ Found by six reviews of the package and by running every test and fuzzer with al
 - Capped batches raised for a pair outside the band when the cap was `Int.MAX`, failing whole CLI and Python runs
   with `--band`; they answer None, and only the uncapped batches raise.
 - The `Alignment` helpers read the runs of an alignment asked for as `runs`.
+- The two-ended unit-cost search read the last front from freed memory once its rows outgrew the room set aside
+  (`diagonal.grow_to` held a pointer across the list's resize).
+- The seed heuristic counted every seed's edit when the second sequence was one seed long (12 letters for exact
+  seeds, 15 or 16 for inexact ones), 1 or 2 over the cost where a window matched; the gap heuristic stands in
+  there.
+- Batches of `alignments` under the default `Ties.KSW2` traced short pairs in the lanes by `LEFT` and wrote each
+  again by KSW2's rule, 4 to 21 times slower than each pair's own search walking KSW2's order (150 bp at 1%:
+  18.9 to 1.6 µs a pair); global ones skip the lanes, from Mojo and C alike. The CIGARs are the same.
+- `karan --max-memory 0` aligned in no memory at all, where its own message calls zero the default.
 - `Ties.KSW2` returned a CIGAR that did not price to its cost once costs passed about 2^29.
 - `ksw_extd2` set `qe` after swapping the gap pieces, the C before; the lanes and the GPU scored a wildcard of score
   zero `0`, KSW2 `-e2`; a long pair at large mismatch costs passed the lanes' sixteen bits and aligned off its band

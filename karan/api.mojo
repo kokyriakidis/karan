@@ -575,10 +575,17 @@ def align(
     score: both sequences whole for `Mode.GLOBAL`, Needleman-Wunsch, the best-scoring window of each
     for `Mode.local()`, Smith-Waterman, on either device; free ends and extensions, with Z-drop as KSW2
     gauges it, on the host, their span by sweep and the letters between aligned globally (see
-    `scoring.scoring_alignment`). Its rows come back with `Alignment.gapped`. Of equally good
-    alignments, Gotoh's walk picks the CIGAR (see `gotoh.reconstruct`), not `Ties`. A traceback whose
+    `scoring.scoring_alignment`). Its rows come back with `Alignment.gapped`. A traceback whose
     stored matrix would pass `max_memory` bytes recurses in linear space instead (see
-    `scoring.cells_within`)."""
+    `scoring.cells_within`).
+
+    Of equally good alignments, which one comes back is not `Ties`' and may differ by device and by memory,
+    the score never: on the host a table of one match and one mismatch score takes the wavefront's `LEFT`
+    path, any other table Gotoh's walk (see `gotoh.reconstruct`), and a local alignment its span as SSW finds
+    it (`scoring.local_by_span`); on the GPU Gotoh's walk, a local one from the first best cell by row then
+    column. A linear-space split crosses its middle row at the first best column, which the walk need not, so
+    past `max_memory`, and on the GPU past a lone pair's million cells, which a batch's pairs are not held
+    to, another equal alignment may come back."""
     return scoring_alignment(reference, query, scoring, mode, placement, cells_within(max_memory), eqx)
 
 

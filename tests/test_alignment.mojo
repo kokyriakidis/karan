@@ -3495,7 +3495,7 @@ def test_lane_alignments_match_single_pairs() raises:
     ]
     var bands: List[Band] = [Band(), Band.around(6), Band(-3, 40)]
     for costs in all_costs:
-        for ties in [Ties.LEFT, Ties.RIGHT]:
+        for ties in [Ties.LEFT, Ties.RIGHT, Ties.KSW2]:
             for memory in [DEFAULT_MAX_MEMORY, 200000, 20000]:
                 var whole = alignments(references, queries, costs, ties=ties, threads=3, max_memory=memory)
                 for index in range(len(references)):
@@ -4198,6 +4198,19 @@ def test_inexact_seeds_never_overestimate() raises:
         if second.byte_length() < 40:
             continue
         assert_lower_bound(first, second, trial % 3 != 2)
+
+
+def test_seeds_never_overestimate_on_a_second_sequence_a_seed_long() raises:
+    """A second sequence of one seed's letters, 12 for exact seeds, or 15 or 16 for inexact ones, which a window
+    may still match: the scans, which want a row past a window, found none, and every seed counted its edit,
+    1 over the cost where the whole second sequence matched a seed. The gap heuristic stands in there."""
+    seed(29)
+    for rows in range(8, 20):
+        for inexact in [False, True]:
+            for trial in range(4):
+                var second = random_sequence(rows, rows, DNA_ALPHABET)
+                var first = random_sequence(5 * trial, 5 * trial, DNA_ALPHABET) + second + String("T") * (3 * trial)
+                assert_lower_bound(first, second, inexact)
 
 
 def test_tandem_repeats_set_up_quickly() raises:

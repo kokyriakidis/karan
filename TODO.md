@@ -68,9 +68,41 @@ Copies the consolidation of 2026-10-08 left separate, and why.
   genvar reads aligned 25% faster (146 to 110 ms) and ont-500k's distance 30% slower: `INEXACT_CHAINED`
   rebuilds the seeds inexact on reads where the exact ones would win. Find what tells the two apart
   before touching the gate; a cutoff moved for one dataset is a tuned knob.
-- [ ] **The batch on HiFi reads at gap-affine costs.** `alignments` takes 806 µs a pair on the pacbio-hifi
-  sample at (4, 6, 2), where one `Aligner` takes 95 µs a pair; at unit costs the batch keeps pace (16.5
-  against 12.6 µs). Profile where the batch's time goes on 14 kbp pairs before changing anything.
+- [ ] **`Ties.KSW2` on a single pair outside the global wavefront.** Free ends, extensions and local
+  alignments find their span by `LEFT` and write it again by KSW2's rule (`engines.ksw_rewrite`,
+  `ksw_ties.ksw_cigar`), which costs more than the search: on one `Aligner` at (4, 6, 2) (xaros, 2026-11-27)
+  an extension of 150 bp at 1% takes 22.0 µs against 3.8 by `LEFT`, a prefix 19.6 against 1.5, a 5 kbp
+  extension at 2% 871 against 123. It sweeps few cells (4,960 over 301 anti-diagonals for 150 bp with one
+  mismatch); the time is the anti-diagonals' bookkeeping. Walking KSW2's order inside those searches, as the
+  global wavefront does (see `least_costly`'s `walked`), would remove it; `test-ksw-ties` holds the result.
+- [ ] **Batch distances on ten threads.** 200,000 pairs of 150 bp at unit costs take 55 ms on one thread and
+  19 ms on ten (xaros): the CPU time doubles, not a serial stretch: the clock drops 8%, instructions rise 14%
+  (the threads' waits), and IPC falls from 2.14 to 1.46, `side_by_side`'s samples 2.5 times as many. Find the
+  stalls before changing the packing.
+- [ ] **A batch on every core.** `spread` costs 13 to 18 µs a call on up to 9 workers and 90 to 177 µs on
+  10 to 16 (xaros, 10 cores, `max.algorithm.parallelize`): asked for every core, the runtime's pool stalls.
+  A batch makes about ten such calls, so 500 to 8,000 short pairs at unit costs take 1 to 2 ms on ten threads
+  against 0.1 to 1.7 ms on one and 0.2 to 0.6 on nine; 200,000 pairs 24 ms on nine, 25.8 on ten. Heavy
+  batches still gain from the tenth core (affine alignments 6 to 9%). Find what the pool waits on, or make
+  fewer calls, before capping threads by a batch's size, which would be a tuned constant.
+- [ ] **A lone pair on the GPU against a batch's.** `device_batch_alignments` records a lone pair's traceback
+  only up to a million cells (`DEVICE_STORED_CELLS`), a batch's pairs up to `max_memory`, so a pair of 1 to 7
+  million cells may come back as another equal alignment alone than in a batch (see `api.align`). Holding
+  every pair to the million made 64 pairs of 1 to 2 kbp about ten times slower; holding a lone pair to
+  `max_memory` made it 2 to 3.5 times slower (1.0 to 2.3 ms, 1.7 to 6.1). Left as it is, documented.
+- [ ] **Z-drop as KSW2 gauges it.** `Mode.extension`'s docstring says its Z-drop is KSW2's, but KSW2
+  (`ksw_apply_zdrop`) tests an anti-diagonal's best cell only when it lies at or past the best so far in both
+  sequences, and karan's searches (`gap_affine.extend`, `scored.swept_cells`) test every cell they grow, so
+  an extension may stop earlier than minimap2 at the same `-z`. And an empty reference now Z-drops its
+  all-insertion path (171c7ce), where `ksw_extd2` returns at once. Decide which rule `Mode.extension` keeps
+  and say it; `LongAligner` runs `karan.ksw2`, which is KSW2's.
+- [ ] **minimap2's radix sort order.** klib's `rs_sort` (`radix_sort_128x`, `radix_sort_64`) is insertion sort,
+  stable, up to 64 items and an in-place radix sort past that, which is not; the port keeps equal keys in their
+  order (`chaining.stable_sort_by_x`, the seed sort, the backtrack's `z`, `compact`'s `w`, `gen_regs`,
+  `hit_sort`). On a transcribed tandem array 420 of 440 seed positions sort differently, and a transcribed
+  backtrack takes another chain end. No real input has shown it: the parity set's 4,812 HiFi records and 4
+  contigs match minimap2 2.28 line for line. Port `rs_sort` with each site fed the C's input order only with a
+  read that differs.
 - [ ] **Gap-affine pairs costing 33 to 64 on short reads.** On the Illumina sample at (4, 6, 2) these 40
   pairs take 10.6 µs to WFA's 9.6, where the first search hands over to two (see
   `gap_affine.traced_alone`); its model of the two searches leaves out their setup and the far side's

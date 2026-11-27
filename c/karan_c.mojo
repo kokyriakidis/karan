@@ -43,7 +43,7 @@ from karan.lane_local import LocalCosts, lane_local_scores
 from karan.gap_affine import KEPT_BYTES
 from karan.search_space import SearchSpace
 from karan.lanes import SpanTexts, Texts
-from karan.penalties import penalties_of
+from karan.penalties import Penalties, penalties_of
 
 comptime UNSUPPORTED_SYMBOLS = -1
 """A 0xFE or 0xFF byte, which the wavefront's sentinels are and UTF-8 never holds."""
@@ -767,22 +767,25 @@ def alignments_part(
     var limit = asked.max_memory // KEPT_BYTES
     var reference_texts = ByteTexts.of(references, reference_lengths)
     var query_texts = ByteTexts.of(queries, query_lengths)
-    var penalties = alignments_in_lanes(
-        pairs,
-        reference_texts,
-        query_texts,
-        wanted_costs,
-        wanted_mode,
-        asked.band,
-        asked.max_cost if capped else Int.MAX,
-        Ties.LEFT if asked.ties == Ties.KSW2 else asked.ties,
-        workers,
-        limit,
-        found_ptr,
-        path_ptr,
-        span_ptr,
-        settled.unsafe_ptr(),
-    )
+    # A global alignment by `KSW2`'s ties skips the lanes, as `batches.capped_alignments` says why.
+    var penalties: Optional[Penalties] = None
+    if asked.ties != Ties.KSW2 or not wanted_mode.is_global():
+        penalties = alignments_in_lanes(
+            pairs,
+            reference_texts,
+            query_texts,
+            wanted_costs,
+            wanted_mode,
+            asked.band,
+            asked.max_cost if capped else Int.MAX,
+            Ties.LEFT if asked.ties == Ties.KSW2 else asked.ties,
+            workers,
+            limit,
+            found_ptr,
+            path_ptr,
+            span_ptr,
+            settled.unsafe_ptr(),
+        )
     var laned = List[Bool](length=pairs, fill=False)
     for index in range(pairs):
         laned[index] = settled[index] and not before[index]
