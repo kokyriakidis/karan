@@ -14,7 +14,8 @@ for.
 """
 
 from .common import FIRST_SENTINEL, SECOND_SENTINEL
-from .lanes import LocalCosts, StringTexts, Texts, lane_local_scores
+from .lane_local import LocalCosts, lane_local_scores
+from .lanes import SpanTexts, StringTexts
 from .modes import Alignment, Costs
 
 
@@ -26,22 +27,6 @@ struct Hit(Copyable, Movable, Writable):
     var index: Int
     var score: Int
     var alignment: Optional[Alignment]
-
-
-@fieldwise_init
-struct RepeatedText(Texts, TrivialRegisterPassable):
-    """One sequence for every pair: a search's query, against each reference in turn."""
-
-    var start: ImmPointer[UInt8, ImmUntrackedOrigin]
-    var count: Int
-
-    @always_inline
-    def length(self, index: Int) -> Int:
-        return self.count
-
-    @always_inline
-    def letters(self, index: Int) -> ImmPointer[UInt8, ImmUntrackedOrigin]:
-        return self.start
 
 
 def local_scores_by_lane(
@@ -57,7 +42,7 @@ def local_scores_by_lane(
     _ = lane_local_scores(
         count,
         StringTexts.of(references),
-        RepeatedText(query.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](), query.byte_length()),
+        SpanTexts.of(query.as_bytes()),
         LocalCosts.of(costs, match_score),
         (FIRST_SENTINEL, SECOND_SENTINEL),
         max(threads, 1),

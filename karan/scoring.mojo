@@ -63,15 +63,14 @@ from .gap_affine import (
 )
 from .penalties import Penalties, wavefront_penalties
 from .gotoh import AffineGapCosts, AlignmentMode, GappedAlignment, Rectangle, RowPath, linear_path, serial_align
+from .lane_local import LocalCosts, lane_local_scores
 from .lanes import (
     TABLE_ENTRIES,
     CodeTexts,
     LaneCosts,
-    LocalCosts,
     StringTexts,
     lane_alignments,
     lane_distances,
-    lane_local_scores,
 )
 from .modes import Alignment, Anchor, Band, Costs, Mode
 from .score_groups import grouped_scores

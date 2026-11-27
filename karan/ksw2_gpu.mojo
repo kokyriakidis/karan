@@ -636,6 +636,7 @@ struct LanesGpu(Movable):
     var host_shapes: List[Int32]
     """The submitted pairs' numbers (`_SHAPE` a pair), kept for `collect` to launch some again."""
     var host_code_offsets: List[Int64]
+    var host_pair_ids: List[Int32]
     var scores: List[Int]
     """The submitted pairs' scores: a, b, ambi, q, e, q2, e2 (the cheaper gap piece first)."""
     var run_room: Int
@@ -665,6 +666,7 @@ struct LanesGpu(Movable):
         self.submitted = 0
         self.host_shapes = List[Int32]()
         self.host_code_offsets = List[Int64]()
+        self.host_pair_ids = List[Int32]()
         self.scores = List[Int]()
         self.run_room = RUN_ROOM
         self.half = False
@@ -809,6 +811,35 @@ def _grown(have: Int, need: Int) -> Int:
     return max(need, have + have // 2)
 
 
+def _enqueue_group[g: Int, half: Bool](ctx: DeviceContext, gpu: LanesGpu, start: Int, group: Int, room: Int) raises:
+    """Launches one band-width group on `ctx` with `gpu`'s device buffers and score parameters."""
+    comptime kernel = _half_kernel[4 << min(g, 2)] if half else _gpu_kernel[2 * (g + 1)]
+    ctx.enqueue_function[kernel](
+        gpu.pair_ids.unsafe_ptr().unsafe_offset(start).unsafe_origin_cast[MutAnyOrigin](),
+        Int32(group),
+        gpu.targets.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        gpu.queries.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        gpu.shapes.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        gpu.code_offsets.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        gpu.codes.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        gpu.scratch.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        gpu.cigars.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        gpu.cigar_places.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        gpu.used.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        Int32(gpu.scores[0]),
+        Int32(gpu.scores[1]),
+        Int32(gpu.scores[2]),
+        Int32(gpu.scores[3]),
+        Int32(gpu.scores[4]),
+        Int32(gpu.scores[5]),
+        Int32(gpu.scores[6]),
+        Int32(room),
+        Int32(len(gpu.cigars)),
+        grid_dim=ceildiv(group, _WARPS * WARP_SIZE // PAIR_LANES),
+        block_dim=_WARPS * WARP_SIZE,
+    )
+
+
 def _launch(mut gpu: LanesGpu, pairs: List[Int], room: Int) raises:
     """Launches the submitted pairs `pairs` (indices into what `submit` was given): their codes in rounds within the
     budget, each round's pairs by how many diagonals a lane holds, each pair's walk back with room for the less of
@@ -861,7 +892,8 @@ def _launch(mut gpu: LanesGpu, pairs: List[Int], room: Int) raises:
             file=stderr,
         )
     # Round by round, the pairs by how many diagonals a lane holds: the fewest that span its band.
-    var by_slots = List[Int32](capacity=count)
+    gpu.host_pair_ids.clear()
+    gpu.host_pair_ids.reserve(count)
     var group_ends = List[Int]()
     var round_start = 0
     for rnd in range(len(round_ends)):
@@ -869,8 +901,8 @@ def _launch(mut gpu: LanesGpu, pairs: List[Int], room: Int) raises:
             for k in range(round_start, round_ends[rnd]):
                 var l = pairs[k]
                 if _group_of(Int(gpu.host_shapes[_SHAPE * l + 4]), gpu.half) == g:
-                    by_slots.append(Int32(l))
-            group_ends.append(len(by_slots))
+                    gpu.host_pair_ids.append(Int32(l))
+            group_ends.append(len(gpu.host_pair_ids))
         round_start = round_ends[rnd]
     ref ctx = gpu.context
     ctx.enqueue_copy(gpu.shapes.create_sub_buffer[DType.int32](0, len(gpu.host_shapes)), gpu.host_shapes.unsafe_ptr())
@@ -878,66 +910,19 @@ def _launch(mut gpu: LanesGpu, pairs: List[Int], room: Int) raises:
         gpu.code_offsets.create_sub_buffer[DType.int64](0, len(gpu.host_code_offsets)),
         gpu.host_code_offsets.unsafe_ptr(),
     )
-    ctx.enqueue_copy(gpu.pair_ids.create_sub_buffer[DType.int32](0, count), by_slots.unsafe_ptr())
+    ctx.enqueue_copy(gpu.pair_ids.create_sub_buffer[DType.int32](0, count), gpu.host_pair_ids.unsafe_ptr())
     ctx.enqueue_memset(gpu.used, Int32(0))
     # The rounds one after another on the stream, each reusing the codes buffer.
     var start = 0
     for rnd in range(len(round_ends)):
         comptime for g in range(_SLOT_CHOICES):
-            comptime kernel = _gpu_kernel[2 * (g + 1)]
-            comptime half_kernel = _half_kernel[4 << min(g, 2)]
             var end = group_ends[rnd * _SLOT_CHOICES + g]
             var group = end - start
-            if group > 0 and gpu.half:
-                ctx.enqueue_function[half_kernel](
-                    gpu.pair_ids.unsafe_ptr().unsafe_offset(start).unsafe_origin_cast[MutAnyOrigin](),
-                    Int32(group),
-                    gpu.targets.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.queries.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.shapes.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.code_offsets.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.codes.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.scratch.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.cigars.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.cigar_places.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.used.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    Int32(gpu.scores[0]),
-                    Int32(gpu.scores[1]),
-                    Int32(gpu.scores[2]),
-                    Int32(gpu.scores[3]),
-                    Int32(gpu.scores[4]),
-                    Int32(gpu.scores[5]),
-                    Int32(gpu.scores[6]),
-                    Int32(room),
-                    Int32(len(gpu.cigars)),
-                    grid_dim=ceildiv(group, _WARPS * WARP_SIZE // PAIR_LANES),
-                    block_dim=_WARPS * WARP_SIZE,
-                )
-            elif group > 0:
-                ctx.enqueue_function[kernel](
-                    gpu.pair_ids.unsafe_ptr().unsafe_offset(start).unsafe_origin_cast[MutAnyOrigin](),
-                    Int32(group),
-                    gpu.targets.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.queries.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.shapes.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.code_offsets.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.codes.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.scratch.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.cigars.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.cigar_places.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    gpu.used.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
-                    Int32(gpu.scores[0]),
-                    Int32(gpu.scores[1]),
-                    Int32(gpu.scores[2]),
-                    Int32(gpu.scores[3]),
-                    Int32(gpu.scores[4]),
-                    Int32(gpu.scores[5]),
-                    Int32(gpu.scores[6]),
-                    Int32(room),
-                    Int32(len(gpu.cigars)),
-                    grid_dim=ceildiv(group, _WARPS * WARP_SIZE // PAIR_LANES),
-                    block_dim=_WARPS * WARP_SIZE,
-                )
+            if group > 0:
+                if gpu.half:
+                    _enqueue_group[g, True](ctx, gpu, start, group, room)
+                else:
+                    _enqueue_group[g, False](ctx, gpu, start, group, room)
             start = end
 
 

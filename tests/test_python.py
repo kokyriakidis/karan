@@ -167,6 +167,20 @@ def main() -> None:
     assert karan.search(["TTTT", "ACGTACGTACGT"], "ACGTACGTACGT", best=0) == []
     assert len(karan.search(["TTTT", "ACGTACGTACGT"], "ACGTACGTACGT")) == 2
 
+    # Scoring calls reject unsupported keyword arguments rather than silently ignoring them.
+    for bad_call in (
+        lambda: karan.align("ACGT", "ACGT", dna, band=karan.Band.around(2)),
+        lambda: karan.align("ACGT", "ACGT", dna, max_cost=10),
+        lambda: karan.align("ACGT", "ACGT", dna, max_memory=1024),
+        lambda: karan.align("ACGT", "ACGT", dna, ties="bogus"),
+        lambda: karan.score("ACGT", "ACGT", dna, band=karan.Band.around(2)),
+    ):
+        try:
+            bad_call()
+            raise AssertionError("unsupported Scoring argument was silently ignored")
+        except ValueError:
+            pass
+
     print(f"Python package: every check passed, {tried} examples of its own among them")
 
 

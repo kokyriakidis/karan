@@ -22,8 +22,8 @@ From the top down; a module imports only modules below it (no cycles):
   `aligned_within`, the lanes for one pair); `batches` runs many (lanes, threads longest first, the GPU).
 - `search_space`: one thread's memory for every engine (`gap_affine.WavefrontSpace`, `edit_distance.EditSpace`,
   `ksw_ties.TieBuffers`), so no engine holds another's.
-- Engines: `gap_affine` (wavefront), `differences` (sweep), `edit_distance`/`band`/`bit_parallel`/`diagonal`/`seeds`
-  (unit costs), `scored`, `lanes`, `scoring`/`gotoh`/`vector_score` (substitution tables), `ksw2*`/`ksw_ties`.
+- Engines: `gap_affine`/`wavefront` (wavefront), `differences` (sweep), `edit_distance`/`band`/`bit_parallel`/`diagonal`/`seeds`
+  (unit costs), `scored`, `lanes`/`lane_local`, `scoring`/`gotoh`/`vector_score` (substitution tables), `ksw2*`/`ksw_ties`.
 - `penalties`: every conversion from `Costs` to an engine's costs and the checks on them; `modes` (public types),
   `cigar`, `common`, `errors` at the bottom.
 - `long_*` and `chaining`: the minimap2 port, its own island over `ksw2` (see `long_align`'s docstring).

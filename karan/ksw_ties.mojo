@@ -750,7 +750,7 @@ def ksw_cigar(
     # common factor first (the same alignments by the same rule), and a pair whose gap could still wrap, or whose
     # guide already costs past `INF`, keeps its guide, the same cost by WFA's rule.
     var reduced = reduced_costs(costs)
-    if reduced.dearest_step() * (max(n, m) + 1) >= Int(Int32.MAX) // 2 or (
+    if reduced.dearest_step() >= (Int(Int32.MAX) // 2) // (max(n, m) + 1) or (
         _guide_cost(guide, reference, query, reduced) >= INF - 1 and _spans(guide, n, m)
     ):
         return _spelled(guide, reference, query)

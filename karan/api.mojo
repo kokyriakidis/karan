@@ -27,7 +27,8 @@ This module holds the public calls alone. Which engine takes one pair is `engine
 
 from std.atomic import Atomic
 
-from .batches import capped_alignments, capped_distances, gpu_distances
+from .batches import capped_alignments, capped_distances, capped_distances_texts, gpu_distances
+from .lanes import SpanTexts, StringTexts
 from .common import Device, Placement, next_share, spread, thread_count
 from .engines import (
     aligned,
@@ -477,7 +478,7 @@ def score(
             var reaching: Int
             if found[5] >= 0:
                 reaching = penalties.score(found[4], found[5] + rows)
-            elif columns > 0 and rows > 0 and penalties.reward > 0:
+            elif columns > 0 and rows > 0 and (penalties.reward > 0 or (mode.end_bonus > 0 and mode.zdrop >= 0)):
                 # No front point reached the query's end before the search could stop: none comes close.
                 return best
             else:
@@ -899,9 +900,15 @@ def search(
             # A reference the lanes leave, costs under which padding could earn, scored alone.
             scores[index] = laned[index].value() if laned[index] else score(references[index], query, costs, mode)
     elif not mode.is_scored():
-        var queries = List[String](length=count, fill=query)
-        var found = capped_distances(
-            references, queries, costs, mode, Band(), max_cost.or_else(Int.MAX), Optional[Int](workers)
+        var found = capped_distances_texts(
+            count,
+            StringTexts.of(references),
+            SpanTexts.of(query.as_bytes()),
+            costs,
+            mode,
+            Band(),
+            max_cost.or_else(Int.MAX),
+            Optional[Int](workers),
         )
         for index in range(count):
             if found[index]:

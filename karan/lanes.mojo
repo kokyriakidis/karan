@@ -57,12 +57,12 @@ from .ablation import ABLATE_CERTIFIED
 from .cigar import reverse_bytes, reversed_text
 from .substitutions import SHUFFLED_ENTRIES, looked_up
 from .common import next_share, spread
-from .gap_affine import EndsFree
+from .wavefront import EndsFree
 from .penalties import ALIGNED, ENTRY_MASK, Penalties, FIRST_GAP, SECOND_GAP, gap_layer, layer_bit
 from .modes import Band, Costs, Mode
 
 
-trait Texts(ImplicitlyCopyable):
+trait Texts(ImplicitlyCopyable, TrivialRegisterPassable):
     """A batch's sequences, each its bytes and their count: `List[String]`'s, one span's, or a C caller's."""
 
     def length(self, index: Int) -> Int:
@@ -117,6 +117,27 @@ struct SpanTexts(Texts, TrivialRegisterPassable):
         return self.bytes
 
 
+@fieldwise_init
+struct SlicedTexts[T: Texts](Texts, TrivialRegisterPassable):
+    """Zero-copy sub-spans of another `Texts`, each pair `index` sliced to `[spans[4*index+field] :
+    spans[4*index+field+1]]`. Safe for arbitrary non-UTF-8 bytes."""
+
+    var base: Self.T
+    var spans: ImmPointer[Int, ImmUntrackedOrigin]
+    var field: Int
+
+    @always_inline
+    def length(self, index: Int) -> Int:
+        var start = self.spans[unsafe_offset=4 * index + self.field]
+        var end = self.spans[unsafe_offset=4 * index + self.field + 1]
+        return end - start
+
+    @always_inline
+    def letters(self, index: Int) -> ImmPointer[UInt8, ImmUntrackedOrigin]:
+        var start = self.spans[unsafe_offset=4 * index + self.field]
+        return self.base.letters(index).unsafe_offset(start)
+
+
 @always_inline
 def lanes_of[value: DType]() -> Int:
     """Pairs a group: 64 bytes' worth of `value`s, one native register under AVX-512 and several where the
@@ -145,6 +166,21 @@ def added[value: DType, width: Int](left: SIMD[value, width], right: SIMD[value,
 comptime HELD = 16000
 """The dearest path a pair may have for a lane: FAR plus the most any chain of the recurrence adds to
 it stays inside 16 bits."""
+
+comptime UNHELD_END = Int.MAX
+"""Sentinel diagonal in `dealt` for a pair the lanes do not take; cannot collide with any valid diagonal."""
+
+comptime MAX_DISTANCE_LANE_LENGTH = 1536
+"""Longest sequence a lane distance sweep takes: past this length, sparse wavefronts beat row-by-row SIMD DP
+across typical error rates while avoiding wasted saturated byte sweeps on long reads."""
+
+comptime MAX_ALIGNMENT_LANE_LENGTH = 768
+"""Longest sequence a lane alignment sweep takes: byte-only lane tracebacks lose to wavefronts at every error
+rate at 1 kbp and above."""
+
+comptime MAX_UNIT_LANE_LENGTH = 384
+"""Longest sequence a unit-cost lane distance sweep takes when bit-parallel edit distance applies: past this
+length Myers/Hyyro bit-parallel beats 64-lane byte DP at every divergence."""
 
 
 comptime TABLE_ENTRIES = SHUFFLED_ENTRIES
@@ -564,10 +600,10 @@ def extended_bit(layer: Int) -> UInt8:
 
 
 def band_costs[
-    T: Texts, value: DType
+    R: Texts, Q: Texts, value: DType
 ](
-    references: T,
-    queries: T,
+    references: R,
+    queries: Q,
     mut space: LaneSpace[value],
     low: Int,
     high: Int,
@@ -618,8 +654,8 @@ def band_costs[
     comptime WIDTH = lanes_of[value]()
     space.row_letters.resize(unsafe_uninit_length=ceildiv(max(rows, 1), BLOCK) * BLOCK * WIDTH)
     space.column_letters.resize(unsafe_uninit_length=ceildiv(max(columns, 1), BLOCK) * BLOCK * WIDTH)
-    side_by_side[T, WIDTH](references, space.members, rows, space.staging, space.row_letters.unsafe_ptr(), reverse)
-    side_by_side[T, WIDTH](queries, space.members, columns, space.staging, space.column_letters.unsafe_ptr(), reverse)
+    side_by_side[R, WIDTH](references, space.members, rows, space.staging, space.row_letters.unsafe_ptr(), reverse)
+    side_by_side[Q, WIDTH](queries, space.members, columns, space.staging, space.column_letters.unsafe_ptr(), reverse)
     if costs.letters > 0:
         if costs.pieces == 2:
             return pieced_band_costs[value, 2, True](space, low, high, costs, every)
@@ -971,11 +1007,11 @@ def swept[
 
 
 def lane_distances[
-    T: Texts
+    R: Texts, Q: Texts
 ](
     pairs: Int,
-    references: T,
-    queries: T,
+    references: R,
+    queries: Q,
     costs: LaneCosts,
     reference_band: Band,
     max_cost: Int,
@@ -983,6 +1019,7 @@ def lane_distances[
     costs_out: MutPointer[Optional[Int], _],
     settled: MutPointer[Bool, _],
     mode: Mode = Mode.GLOBAL,
+    max_length: Int = MAX_DISTANCE_LANE_LENGTH,
 ) -> Int:
     """Every pair `settled` does not already mark that the lanes hold, its distance within `reference_band`
     with the letters `mode` leaves free at either end into `costs_out`, None past `max_cost` or with no
@@ -994,7 +1031,7 @@ def lane_distances[
         before += Int(settled[unsafe_offset=index])
     var unlocated = List[Int](length=1, fill=0)
     if costs.fits_bytes():
-        lane_stage[T, DType.uint8](
+        lane_stage[R, Q, DType.uint8](
             pairs,
             references,
             queries,
@@ -1006,8 +1043,9 @@ def lane_distances[
             settled,
             mode,
             unlocated.unsafe_ptr(),
+            max_length=max_length,
         )
-    lane_stage[T, DType.int16](
+    lane_stage[R, Q, DType.int16](
         pairs,
         references,
         queries,
@@ -1019,6 +1057,7 @@ def lane_distances[
         settled,
         mode,
         unlocated.unsafe_ptr(),
+        max_length=max_length,
     )
     # A stage leaves what its lanes cannot hold, so the pairs settled are counted, not assumed.
     var after = 0
@@ -1028,28 +1067,30 @@ def lane_distances[
 
 
 def dealt[
-    T: Texts, value: DType
+    R: Texts, Q: Texts, value: DType
 ](
     pairs: Int,
-    references: T,
-    queries: T,
+    references: R,
+    queries: Q,
     costs: LaneCosts,
     workers: Int,
     settled: MutPointer[Bool, _],
     covering: Band,
     whole: Bool,
+    max_length: Int = MAX_DISTANCE_LANE_LENGTH,
 ) -> List[Int]:
     """The pairs `settled` does not mark that lanes of `value` hold, dealt by their end diagonal, columns
     less rows, the batch's order within one; with `whole`, only those both of whose sequences hold a
     letter and whose every diagonal `covering` holds."""
     comptime WIDTH = lanes_of[value]()
     var stretches = max(min(workers, pairs // WIDTH), 1)
-    # Each pair's end diagonal; `HELD` and more for a pair the lanes cannot hold.
+    # Each pair's end diagonal, or `UNHELD_END` for a pair the lanes do not take.
     var ends = List[Int](capacity=pairs)
     ends.resize(unsafe_uninit_length=pairs)
     var end_ptr = ends.unsafe_ptr()
     var extremes = List[Int](length=2 * stretches, fill=0)
     var extreme_ptr = extremes.unsafe_ptr()
+    var cap = min(max_length, Int(Int16.MAX))
 
     def measure(
         stretch: Int,
@@ -1064,6 +1105,7 @@ def dealt[
         imm settled,
         imm covering,
         imm whole,
+        imm cap,
     }:
         """Stretch `stretch`'s end diagonals, and its lowest and highest."""
         var lowest = 0
@@ -1071,9 +1113,9 @@ def dealt[
         for index in range(pairs * stretch // stretches, pairs * (stretch + 1) // stretches):
             var rows = references.length(index)
             var columns = queries.length(index)
-            # A byte holds any pair its lanes' 16-bit coordinates reach, its saturation telling; 16 bits only
-            # a pair whose costs fit, which `fits` keeps far shorter.
-            var held = (value == DType.uint8 and max(rows, columns) <= Int(Int16.MAX)) or costs.fits(rows, columns)
+            # Cap length where sparse wavefronts beat row-by-row SIMD DP; 16-bit lanes also require worst-case
+            # costs to stay below `HELD`.
+            var held = max(rows, columns) <= cap and (value == DType.uint8 or costs.fits(rows, columns))
             if whole:
                 held = held and rows > 0 and columns > 0 and covering.covers(columns, rows)
             if not settled[unsafe_offset=index] and held:
@@ -1082,7 +1124,7 @@ def dealt[
                 lowest = min(lowest, end)
                 highest = max(highest, end)
             else:
-                end_ptr[unsafe_offset=index] = HELD
+                end_ptr[unsafe_offset=index] = UNHELD_END
         extreme_ptr[unsafe_offset=2 * stretch] = lowest
         extreme_ptr[unsafe_offset=2 * stretch + 1] = highest
 
@@ -1102,7 +1144,7 @@ def dealt[
         var counts = start_ptr.unsafe_offset(stretch * span)
         for index in range(pairs * stretch // stretches, pairs * (stretch + 1) // stretches):
             var end = end_ptr[unsafe_offset=index]
-            if end != HELD:
+            if end != UNHELD_END:
                 counts[unsafe_offset=end - lowest] += 1
 
     spread(count, stretches, stretches)
@@ -1121,7 +1163,7 @@ def dealt[
         var next = start_ptr.unsafe_offset(stretch * span)
         for index in range(pairs * stretch // stretches, pairs * (stretch + 1) // stretches):
             var end = end_ptr[unsafe_offset=index]
-            if end != HELD:
+            if end != UNHELD_END:
                 order_ptr[unsafe_offset=next[unsafe_offset=end - lowest]] = index
                 next[unsafe_offset=end - lowest] += 1
 
@@ -1150,11 +1192,11 @@ def widest_last[value: DType](spaces: List[LaneSpace[value]], workers: Int) -> L
 
 
 def lane_stage[
-    T: Texts, value: DType, located: Bool = False
+    R: Texts, Q: Texts, value: DType, located: Bool = False
 ](
     pairs: Int,
-    references: T,
-    queries: T,
+    references: R,
+    queries: Q,
     costs: LaneCosts,
     reference_band: Band,
     max_cost: Int,
@@ -1164,6 +1206,7 @@ def lane_stage[
     mode: Mode,
     ends_out: MutPointer[Int, _],
     lowest_end: Bool = True,
+    max_length: Int = MAX_DISTANCE_LANE_LENGTH,
 ):
     """`lane_distances` in lanes of `value`: every pair `settled` does not mark and the lanes hold settled,
     a pair whose byte saturates left. With `located`, as `lane_ends` needs, each pair's band proves its
@@ -1179,7 +1222,7 @@ def lane_stage[
     if pairs == 0:
         return
     var free = not mode.is_global()
-    var order = dealt[T, value](pairs, references, queries, costs, workers, settled, Band(), free)
+    var order = dealt[R, Q, value](pairs, references, queries, costs, workers, settled, Band(), free, max_length)
     var placed = len(order)
     var order_ptr = order.unsafe_ptr()
 
@@ -1629,8 +1672,16 @@ def lane_alignment_stage[
     # pair whole leaves it whole again.
     var lane_band = Band(-reference_band.high, -reference_band.low)
     var band = Band() if left else lane_band
-    var order = dealt[T, value](
-        pairs, references, queries, costs, workers, settled, lane_band if left else Band(), True
+    var order = dealt[T, T, value](
+        pairs,
+        references,
+        queries,
+        costs,
+        workers,
+        settled,
+        lane_band if left else Band(),
+        True,
+        MAX_ALIGNMENT_LANE_LENGTH,
     )
     var placed = len(order)
     var order_ptr = order.unsafe_ptr()
@@ -1694,7 +1745,7 @@ def lane_alignment_stage[
                 var every = stretch_rows[value](rows, costs.pieces)
                 if traced_bytes[value](rows, high - low + 1, every, costs.pieces) > budget:
                     continue
-                var found = band_costs[T, value](references, queries, space, low, high, costs, left, every)
+                var found = band_costs[T, T, value](references, queries, space, low, high, costs, left, every)
                 walks.clear()
                 for lane in range(len(space.members)):
                     var index = space.members[lane]
@@ -1777,7 +1828,7 @@ def lane_alignment_stage[
                 var every = stretch_rows[value](rows, costs.pieces)
                 if traced_bytes[value](rows, high - low + 1, every, costs.pieces) > budget:
                     continue
-                var found = band_costs[T, value](references, queries, space, low, high, costs, left, every)
+                var found = band_costs[T, T, value](references, queries, space, low, high, costs, left, every)
                 walks.clear()
                 for lane in range(len(space.members)):
                     # The band holds the first one, so its cost is no dearer, and under a byte's 255.
@@ -1815,7 +1866,7 @@ def lane_ends[
     path lies in its band, and the diagonal of the cell its alignment ends on into `ends_out`: of those at
     its least cost, the lowest, or with `lowest_end` off the highest. A pair with an empty side is left."""
     if costs.fits_bytes():
-        lane_stage[T, DType.uint8, True](
+        lane_stage[T, T, DType.uint8, True](
             pairs,
             references,
             queries,
@@ -1828,9 +1879,22 @@ def lane_ends[
             mode,
             ends_out,
             lowest_end,
+            MAX_ALIGNMENT_LANE_LENGTH,
         )
-    lane_stage[T, DType.int16, True](
-        pairs, references, queries, costs, Band(), max_cost, workers, costs_out, settled, mode, ends_out, lowest_end
+    lane_stage[T, T, DType.int16, True](
+        pairs,
+        references,
+        queries,
+        costs,
+        Band(),
+        max_cost,
+        workers,
+        costs_out,
+        settled,
+        mode,
+        ends_out,
+        lowest_end,
+        MAX_ALIGNMENT_LANE_LENGTH,
     )
 
 
@@ -2024,10 +2088,8 @@ def lane_free_alignments[
     else:
         framed = framed_spans(pairs, references, queries, costs, mode, max_cost, workers, costs_out, settled)
 
-    # The span's global alignment, at the same cost, the tie rule its own way.
+    # The span's global alignment, at the same cost, the tie rule its own way, sliced in place without copying.
     ref spans = framed.spans
-    var span_references = List[String](length=pairs, fill=String())
-    var span_queries = List[String](length=pairs, fill=String())
     var span_settled = List[Bool](length=pairs, fill=True)
     for index in range(pairs):
         if not framed.spanning[index]:
@@ -2043,22 +2105,13 @@ def lane_free_alignments[
         spans[4 * index + 1] = row_end
         spans[4 * index + 2] = column_start
         spans[4 * index + 3] = column_end
-        span_references[index] = String(
-            unsafe_from_utf8=Span(
-                unsafe_ptr=references.letters(index).unsafe_offset(row_start), length=row_end - row_start
-            )
-        )
-        span_queries[index] = String(
-            unsafe_from_utf8=Span(
-                unsafe_ptr=queries.letters(index).unsafe_offset(column_start), length=column_end - column_start
-            )
-        )
         span_settled[index] = False
     var span_costs = List[Optional[Int]](length=pairs, fill=None)
+    var span_view = spans.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
     _ = lane_alignments(
         pairs,
-        StringTexts.of(span_references),
-        StringTexts.of(span_queries),
+        SlicedTexts[T](references, span_view, 0),
+        SlicedTexts[T](queries, span_view, 2),
         costs,
         Band(),
         max_cost,
@@ -2069,8 +2122,6 @@ def lane_free_alignments[
         moves_out,
         span_settled.unsafe_ptr(),
     )
-    _ = span_references^
-    _ = span_queries^
     for index in range(pairs):
         if not framed.spanning[index] or not span_settled[index] or not span_costs[index]:
             continue
@@ -2080,290 +2131,3 @@ def lane_free_alignments[
         comptime for field in range(4):
             spans_out[unsafe_offset=4 * index + field] = spans[4 * index + field]
         settled[unsafe_offset=index] = True
-
-
-@fieldwise_init
-struct LocalCosts(ImplicitlyCopyable, TrivialRegisterPassable):
-    """A local alignment's scores for the lanes: a match's and a mismatch's, and each gap piece's first
-    letter's and every further letter's, a deletion's, a reference letter alone, apart from an
-    insertion's; every one below zero but a match's. A table's lanes read their pairs from it, `mismatch`
-    then its least entry."""
-
-    var hit: Int
-    var mismatch: Int
-    var deletion_open: Int
-    var deletion_extend: Int
-    var insertion_open: Int
-    var insertion_extend: Int
-    var pieces: Int
-    var deletion_open2: Int
-    var deletion_extend2: Int
-    var insertion_open2: Int
-    var insertion_extend2: Int
-
-    @staticmethod
-    def symmetric(hit: Int, mismatch: Int, open: Int, extend: Int) -> Self:
-        """One gap piece, a gap of `k` letters `open + (k - 1) extend` either way."""
-        return Self(hit, mismatch, open, extend, open, extend, 1, 0, 0, 0, 0)
-
-    @staticmethod
-    def of(costs: Costs, match_score: Int) -> Self:
-        """`costs` as scores, every match earning `match_score`."""
-        return Self(
-            match_score,
-            -costs.mismatch,
-            -(costs.deletion_opening + costs.deletion_extension),
-            -costs.deletion_extension,
-            -(costs.opening + costs.extension),
-            -costs.extension,
-            costs.pieces(),
-            -(costs.deletion_opening2 + costs.deletion_extension2),
-            -costs.deletion_extension2,
-            -(costs.opening2 + costs.extension2),
-            -costs.extension2,
-        )
-
-    def dearest(self) -> Int:
-        """The dearest single move, a mismatch or a gap's first letter."""
-        var dearest = max(-self.mismatch, max(-self.deletion_open, -self.insertion_open))
-        if self.pieces == 2:
-            dearest = max(dearest, max(-self.deletion_open2, -self.insertion_open2))
-        return dearest
-
-    def pads_lose(self) -> Bool:
-        """Whether no move but a match earns, as padding needs: a cell past a lane's letters then scores no
-        more than the cell it came from, so never more than the lane's best."""
-        var losing = self.mismatch <= 0 and max(self.deletion_open, self.insertion_open) <= 0
-        losing = losing and max(self.deletion_extend, self.insertion_extend) <= 0
-        if self.pieces == 2:
-            losing = losing and max(self.deletion_open2, self.insertion_open2) <= 0
-            losing = losing and max(self.deletion_extend2, self.insertion_extend2) <= 0
-        return losing
-
-
-def lane_local_scores[
-    R: Texts, Q: Texts
-](
-    pairs: Int,
-    references: R,
-    queries: Q,
-    costs: LocalCosts,
-    pads: Tuple[UInt8, UInt8],
-    workers: Int,
-    scores_out: MutPointer[Int32, _],
-    settled: MutPointer[Bool, _],
-    letters: Int = 0,
-    table: SIMD[DType.uint8, TABLE_ENTRIES] = SIMD[DType.uint8, TABLE_ENTRIES](0),
-) -> Int:
-    """Every pair `settled` does not mark, its best local alignment's score into `scores_out` and `settled`
-    set, many pairs at once, a pair a lane, both sequences swept whole, as Smith and Waterman's recurrence
-    with Gotoh's gaps runs, as SWIPE scores a database (Rognes, 2011): first in 16 bits, every pair whose
-    scores they hold, then the rest in 32. The pairs settled are counted.
-
-    A lane past its own letters reads `pads`, a byte for the references and one for the queries that
-    match no letter and not each other, so a cell past them scores no more than the cell it came from and
-    never beats the lane's best; which needs no move but a match to earn. Otherwise every pair is left.
-
-    With `letters`, the sequences are an alphabet's codes and each pair scores `table`'s signed byte at
-    `a letters + b`, `costs.mismatch` its least; a pad is then any code past the alphabet, and scores
-    that."""
-    if not costs.pads_lose() or pairs == 0:
-        return 0
-    var narrow = local_stage[R, Q, DType.int16](
-        pairs, references, queries, costs, pads, workers, scores_out, settled, letters, table
-    )
-    var wide = local_stage[R, Q, DType.int32](
-        pairs, references, queries, costs, pads, workers, scores_out, settled, letters, table
-    )
-    return narrow + wide
-
-
-def local_width[value: DType]() -> Int:
-    """A local score's lanes a group: 32 in 16 bits and 16 in 32, several registers' worth where the CPU's
-    are narrower: on the M2's 128 bits a step of 32 lanes, four registers' work with none waiting on
-    another, scored 20,000 references against a read in 83 ms where one register's 8 took 160, and 20,000
-    pairs under a table in 108 where they took 230."""
-    return max(lanes_of[value](), 32 if value == DType.int16 else 16)
-
-
-def local_stage[
-    R: Texts, Q: Texts, value: DType
-](
-    pairs: Int,
-    references: R,
-    queries: Q,
-    costs: LocalCosts,
-    pads: Tuple[UInt8, UInt8],
-    workers: Int,
-    scores_out: MutPointer[Int32, _],
-    settled: MutPointer[Bool, _],
-    letters: Int,
-    table: SIMD[DType.uint8, TABLE_ENTRIES],
-) -> Int:
-    """`lane_local_scores` in lanes of `value`, for every pair `settled` does not mark whose scores they
-    hold: a match's reward over the shorter sequence and the dearest move each well inside them."""
-    comptime WIDTH = local_width[value]()
-    comptime LIMIT = 16000 if value == DType.int16 else (1 << 29)
-    if costs.dearest() >= LIMIT // 4:
-        return 0
-    # The pairs a lane holds, by their references' lengths, so a group's lanes pad few rows.
-    var keys = List[Int](capacity=pairs)
-    for index in range(pairs):
-        var rows = references.length(index)
-        var columns = queries.length(index)
-        if not settled[unsafe_offset=index] and max(costs.hit, 0) * min(rows, columns) < LIMIT:
-            keys.append((min(rows, (1 << 30) - 1) << 32) | index)
-    sort(keys)
-    var held_pairs = len(keys)
-    if held_pairs == 0:
-        return 0
-    var order = List[Int](capacity=held_pairs)
-    for key in keys:
-        order.append(key & ((1 << 32) - 1))
-    var order_ptr = order.unsafe_ptr()
-    var spaces = List[LaneSpace[value]](capacity=workers)
-    for _ in range(workers):
-        spaces.append(LaneSpace[value]())
-    var space_ptr = spaces.unsafe_ptr()
-    var groups = ceildiv(held_pairs, WIDTH)
-    var taken = Atomic[Int64](0)
-    var group_workers = min(workers, groups)
-
-    def sweep(
-        worker: Int,
-    ) {
-        mut taken,
-        imm references,
-        imm queries,
-        imm costs,
-        imm pads,
-        imm letters,
-        imm table,
-        imm groups,
-        imm group_workers,
-        imm held_pairs,
-        imm order_ptr,
-        imm space_ptr,
-        imm scores_out,
-        imm settled,
-    }:
-        """Takes groups until none is left, scoring each pair."""
-        ref space = space_ptr[unsafe_offset=worker]
-        var last_share = 0
-        while True:
-            var share = next_share(taken, groups, group_workers, last_share)
-            if share[0] >= groups:
-                return
-            for group in range(share[0], share[1]):
-                space.members.clear()
-                for slot in range(group * WIDTH, min(held_pairs, (group + 1) * WIDTH)):
-                    space.members.append(order_ptr[unsafe_offset=slot])
-                var best: SIMD[value, WIDTH]
-                if letters > 0:
-                    if costs.pieces == 2:
-                        best = local_band_scores[R, Q, value, 2, True](
-                            references, queries, space, costs, pads, letters, table
-                        )
-                    else:
-                        best = local_band_scores[R, Q, value, 1, True](
-                            references, queries, space, costs, pads, letters, table
-                        )
-                elif costs.pieces == 2:
-                    best = local_band_scores[R, Q, value, 2](references, queries, space, costs, pads)
-                else:
-                    best = local_band_scores[R, Q, value, 1](references, queries, space, costs, pads)
-                for lane in range(len(space.members)):
-                    scores_out[unsafe_offset=space.members[lane]] = Int32(best[lane])
-                    settled[unsafe_offset=space.members[lane]] = True
-
-    spread(sweep, group_workers, group_workers)
-    return held_pairs
-
-
-def local_band_scores[
-    R: Texts, Q: Texts, value: DType, pieces: Int, tabled: Bool = False
-](
-    references: R,
-    queries: Q,
-    mut space: LaneSpace[value],
-    costs: LocalCosts,
-    pads: Tuple[UInt8, UInt8],
-    letters: Int = 0,
-    table: SIMD[DType.uint8, TABLE_ENTRIES] = SIMD[DType.uint8, TABLE_ENTRIES](0),
-) -> SIMD[value, local_width[value]()]:
-    """The best local score of each of `space.members`'s pairs, the whole matrix swept a row at a time
-    for every lane at once (see `lane_local_scores`): a row a reference letter, so a step down a row is a
-    deletion and one across an insertion. Its rows of each layer are its own, `local_width` lanes wide."""
-    comptime WIDTH = local_width[value]()
-    comptime Lanes = SIMD[value, WIDTH]
-    comptime two = pieces == 2
-    var rows = 0
-    var columns = 0
-    for lane in range(len(space.members)):
-        rows = max(rows, references.length(space.members[lane]))
-        columns = max(columns, queries.length(space.members[lane]))
-    space.row_letters.resize(unsafe_uninit_length=ceildiv(max(rows, 1), BLOCK) * BLOCK * WIDTH)
-    space.column_letters.resize(unsafe_uninit_length=ceildiv(max(columns, 1), BLOCK) * BLOCK * WIDTH)
-    side_by_side[R, WIDTH](
-        references, space.members, rows, space.staging, space.row_letters.unsafe_ptr(), False, Int(pads[0])
-    )
-    side_by_side[Q, WIDTH](
-        queries, space.members, columns, space.staging, space.column_letters.unsafe_ptr(), False, Int(pads[1])
-    )
-    # A gap layer no path has entered: below any score a gap opened from a cell, which is at least the
-    # dearest gap's first letter.
-    comptime NONE = -16000 if value == DType.int16 else -(1 << 29)
-    var none = Lanes(Scalar[value](NONE))
-    var score_row = List[Lanes](length=columns + 1, fill=Lanes(0))
-    var deletion_row = List[Lanes](length=columns + 1, fill=none)
-    var deletion2_row = List[Lanes](length=columns + 1 if two else 0, fill=none)
-    var scores = score_row.unsafe_ptr()
-    var deletions = deletion_row.unsafe_ptr()
-    var deletions2 = deletion2_row.unsafe_ptr()
-    var matched = Lanes(Scalar[value](costs.hit))
-    var mismatched = Lanes(Scalar[value](costs.mismatch))
-    var delete_open = Lanes(Scalar[value](costs.deletion_open))
-    var delete_extend = Lanes(Scalar[value](costs.deletion_extend))
-    var insert_open = Lanes(Scalar[value](costs.insertion_open))
-    var insert_extend = Lanes(Scalar[value](costs.insertion_extend))
-    var delete_open2 = Lanes(Scalar[value](costs.deletion_open2))
-    var delete_extend2 = Lanes(Scalar[value](costs.deletion_extend2))
-    var insert_open2 = Lanes(Scalar[value](costs.insertion_open2))
-    var insert_extend2 = Lanes(Scalar[value](costs.insertion_extend2))
-    var zero = Lanes(0)
-    var best = Lanes(0)
-    var row_source = space.row_letters.unsafe_ptr()
-    var column_source = space.column_letters.unsafe_ptr()
-    var alphabet = SIMD[DType.uint8, WIDTH](UInt8(letters))
-    for row in range(1, rows + 1):
-        var letter = row_source.unsafe_offset((row - 1) * WIDTH).unsafe_load[width=WIDTH]()
-        var row_entries = letter * UInt8(letters)
-        var row_padded = letter.ge(alphabet)
-        var diagonal = Lanes(0)
-        var left = Lanes(0)
-        var insertion = none
-        var insertion2 = none
-        for column in range(1, columns + 1):
-            var other = column_source.unsafe_offset((column - 1) * WIDTH).unsafe_load[width=WIDTH]()
-            var above = scores[unsafe_offset=column]
-            var deletion = max(above + delete_open, deletions[unsafe_offset=column] + delete_extend)
-            insertion = max(left + insert_open, insertion + insert_extend)
-            var paired: Lanes
-            comptime if tabled:
-                paired = (row_padded | other.ge(alphabet)).select(
-                    mismatched, looked_up[value, WIDTH](table, row_entries + other)
-                )
-            else:
-                paired = letter.eq(other).select(matched, mismatched)
-            var score = max(max(diagonal + paired, deletion), max(insertion, zero))
-            comptime if two:
-                var deletion2 = max(above + delete_open2, deletions2[unsafe_offset=column] + delete_extend2)
-                insertion2 = max(left + insert_open2, insertion2 + insert_extend2)
-                deletions2[unsafe_offset=column] = deletion2
-                score = max(score, max(deletion2, insertion2))
-            deletions[unsafe_offset=column] = deletion
-            scores[unsafe_offset=column] = score
-            best = max(best, score)
-            diagonal = above
-            left = score
-    return best

@@ -106,7 +106,7 @@ def chain_seeds(
     mut regs: List[Region],
     mut a: List[Packed],
 ):
-    """minimap2's `mm_map_frag` up to its alignment: the seeds chained, re-chained across long gaps, the chains
+    """Minimap2's `mm_map_frag` up to its alignment: the seeds chained, re-chained across long gaps, the chains
     ranked, primaries chosen, and secondaries on the other strand filtered by divergence."""
     var keys = List[Tuple[UInt64, Int, Int]](capacity=len(seeds))
     var packed = List[Packed](capacity=len(seeds))

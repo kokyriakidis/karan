@@ -51,7 +51,8 @@ from karan.gotoh import (
 )
 from karan.scoring import DNA_ALPHABET, tabulated_end
 from karan.vector_score import reach_back
-from karan.cigar import cigar_runs, runs_of
+from karan.cigar import cigar_runs, reversed_text as cigar_reversed_text, runs_of
+from karan.engines import alignment_in_lanes
 from karan.cigar import reversed_text as reversed_bytes
 from karan.edit_distance import edit_distance as bit_parallel_distance
 from karan.scored import ANYWHERE, best_end, end_of
@@ -4471,6 +4472,107 @@ def test_dear_costs_keep_the_cigar() raises:
     var dear = align(reference, query, Costs.affine(40_000_000, 60_000_000, 20_000_000), Mode.INFIX)
     assert_equal(dear.cost, small.cost * 10_000_000)
     assert_equal(dear.cigar, small.cigar)
+
+
+def test_extension_zdrop_honored_on_empty_reference_and_zero_match_score() raises:
+    """Z-drop applies even when the reference is empty or `match_score == 0`, so `end_bonus > 0`
+    cannot bypass a violated Z-drop."""
+    var costs = Costs.affine(4, 6, 2)
+    for anchor in [Anchor.START, Anchor.END]:
+        # Empty reference, 8-bp query: gap of 8 costs 6 + 16 = 22 > zdrop = 0, so Z-drop stops at 0.
+        var dropped_mode = Mode.extension(2, anchor, zdrop=0, end_bonus=100)
+        var dropped = align("", "ACGTACGT", costs, dropped_mode)
+        assert_equal(dropped.score, 0)
+        assert_equal(dropped.cigar, "")
+        assert_equal(score("", "ACGTACGT", costs, dropped_mode), 0)
+        # With zdrop large enough (22), no drop occurs and end_bonus=100 reaches the end (score -22).
+        var kept_mode = Mode.extension(2, anchor, zdrop=22, end_bonus=100)
+        var kept = align("", "ACGTACGT", costs, kept_mode)
+        assert_equal(kept.score, -22)
+        assert_equal(kept.cigar, "8I")
+        assert_equal(score("", "ACGTACGT", costs, kept_mode), -22)
+        # Non-empty pair with match_score == 0 and zdrop == 0: mismatches/indels drop immediately.
+        var zero_drop = Mode.extension(0, anchor, zdrop=0, end_bonus=100)
+        var z_aln = align("AAAAAAAA", "CCCCCCCC", costs, zero_drop)
+        assert_equal(z_aln.score, 0)
+        assert_equal(z_aln.cigar, "")
+        assert_equal(score("AAAAAAAA", "CCCCCCCC", costs, zero_drop), 0)
+        # Identical pair with match_score == 0 never drops, so end_bonus reaches the end.
+        var eq_aln = align("ACGTACGT", "ACGTACGT", costs, zero_drop)
+        assert_equal(eq_aln.score, 0)
+        assert_equal(eq_aln.query_end - eq_aln.query_start, 8)
+        assert_equal(score("ACGTACGT", "ACGTACGT", costs, zero_drop), 0)
+
+
+def test_extension_beyond_handles_large_match_and_end_bonus() raises:
+    """Huge `match_score` combined with `end_bonus = Int.MAX` does not overflow 64-bit arithmetic in `extend`."""
+    var costs = Costs.affine(2_000_000_000, 3_000_000_000, 1_000_000_000)
+    var mode = Mode.extension(1_000_000_000, Anchor.START, end_bonus=Int.MAX)
+    var found = align("ACGTACGT", "ACGTACGT", costs, mode)
+    assert_equal(found.score, 8_000_000_000)
+    assert_equal(found.cigar, "8=")
+    assert_equal(score("ACGTACGT", "ACGTACGT", costs, mode), 8_000_000_000)
+
+
+def test_non_utf8_bytes_through_free_ends_and_reversed() raises:
+    """Arbitrary non-UTF-8 bytes (excluding 0xFE/0xFF sentinels) work through `cigar.reversed_text`,
+    single free-ends alignment, and `alignment_in_lanes` without UTF-8 assertion failures."""
+    var ref_bytes: List[UInt8] = [0x80, 0x81, 0xA0, 0xB5, 0xC2, 0xD3, 0xE4, 0xFD, 0x90, 0x91]
+    var qry_bytes: List[UInt8] = [0xA0, 0xB5, 0xC2, 0xD3, 0xE4, 0xFD]
+    var rev = cigar_reversed_text(Span(qry_bytes))
+    assert_equal(rev.byte_length(), len(qry_bytes))
+    assert_equal(rev.as_bytes()[0], UInt8(0xFD))
+    assert_equal(rev.as_bytes()[5], UInt8(0xA0))
+    var aligner = Aligner()
+    var costs = Costs.affine(4, 6, 2)
+    for ties in [Ties.LEFT, Ties.RIGHT]:
+        var found = aligner.align(Span(ref_bytes), Span(qry_bytes), costs, Mode.INFIX, ties=ties)
+        assert_equal(found.cost, 0)
+        assert_equal(found.reference_start, 2)
+        assert_equal(found.reference_end, 8)
+        assert_equal(found.cigar, "6=")
+        var laned = alignment_in_lanes(
+            Span(ref_bytes), Span(qry_bytes), costs, Mode.INFIX, Band(), Int.MAX, ties, True, 1 << 20
+        )
+        assert_true(Bool(laned) and Bool(laned.value()))
+        assert_equal(laned.value().value().cigar, "6=")
+
+
+def test_search_zero_copy_matches_individual_distances() raises:
+    """Database `search` without a match reward matches individual `distance`/`align` across short
+    (lane-settled) and long (wavefront-settled) references."""
+    var costs = Costs.affine(4, 6, 2)
+    var short_q = String("ACGTACGTACGTACGT")
+    var long_ref = String("ACGT") * 600
+    var references: List[String] = [
+        String("ACGTACGTACGTACGT"),
+        String("ACGTTCGTACGTACGT"),
+        long_ref,
+        String("TTTT") * 4,
+    ]
+    var hits = search(references, short_q, costs, Mode.INFIX, best=3, aligned=True, threads=2)
+    assert_equal(len(hits), 3)
+    for hit in hits:
+        var expected = align(references[hit.index], short_q, costs, Mode.INFIX)
+        assert_equal(hit.score, -expected.cost)
+        assert_equal(hit.alignment.value().cigar, expected.cigar)
+
+
+def test_ksw_ties_overflow_safe_at_huge_scale() raises:
+    """Very large scaled and near-window unreduced costs do not wrap multiplication in `ksw_ties`."""
+    var reference = "ACGTACGTACGT"
+    var query = "ACGTTCGTACGT"
+    var scaled = Costs.affine(2_000_000_000, 3_000_000_000, 1_000_000_000)
+    var found = align(reference, query, scaled)
+    assert_equal(found.cost, 2_000_000_000)
+    assert_equal(found.cigar, "4=1X7=")
+    var found_infix = align(reference, query, scaled, Mode.INFIX)
+    assert_equal(found_infix.cost, 2_000_000_000)
+    assert_equal(found_infix.cigar, "4=1X7=")
+    var unreduced = Costs.affine(500, 500, 1)
+    var found2 = align(reference, query, unreduced, Mode.INFIX)
+    assert_equal(found2.cost, 500)
+    assert_equal(found2.cigar, "4=1X7=")
 
 
 def main() raises:

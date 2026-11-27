@@ -35,14 +35,13 @@ from karan import (
     score,
     search,
 )
-from karan.batches import alignment_from_lanes, alignments_in_lanes, distances_in_lanes, each_pair, longest_first
-from karan.engines import aligned, aligned_within, cost_within, ksw_rewrite, rewarded_costs
+from karan.batches import alignments_in_lanes, distances_in_lanes, each_pair, longest_first
+from karan.engines import aligned, aligned_within, cost_within, holds_sentinel, spelled_from_lanes
 from karan.cigar import text_of
-from karan.common import FIRST_SENTINEL, spread
-from karan.gap_affine import KEPT_BYTES, cigar_of
-from karan.penalties import Penalties, penalties_of
+from karan.common import spread
+from karan.gap_affine import KEPT_BYTES
 from karan.search_space import SearchSpace
-from karan.lanes import LaneCosts, Texts, lane_alignments, lane_distances, lane_free_alignments
+from karan.lanes import Texts
 
 comptime UNSUPPORTED_SYMBOLS = -1
 """A 0xFE or 0xFF byte, which the wavefront's sentinels are and UTF-8 never holds."""
@@ -81,10 +80,9 @@ def sequence(bytes: ImmPointer[UInt8, MutAnyOrigin], length: Int) -> String:
 
 def plain_bytes(bytes: ImmPointer[UInt8, MutAnyOrigin], length: Int) -> Bool:
     """Whether no byte is one of the two UTF-8 never holds, which the wavefront's sentinels are."""
-    for index in range(length):
-        if bytes[unsafe_offset=index] >= FIRST_SENTINEL:
-            return False
-    return True
+    if length <= 0:
+        return True
+    return not holds_sentinel(Span(unsafe_ptr=bytes, length=length))
 
 
 def pair_code(
@@ -784,35 +782,25 @@ def alignments_part(
                 return
             var moves = List[UInt8]()
             swap(moves, path_ptr[unsafe_offset=index])
-            var spelled = alignment_from_lanes(
+            var spelled = spelled_from_lanes(
                 Span(unsafe_ptr=references[unsafe_offset=index], length=reference_lengths[unsafe_offset=index]),
                 Span(unsafe_ptr=queries[unsafe_offset=index], length=query_lengths[unsafe_offset=index]),
                 found_ptr[unsafe_offset=index].value(),
                 moves^,
                 span_ptr.unsafe_offset(4 * index),
                 penalties.value(),
+                wanted_costs,
+                wanted_mode,
+                asked.band,
+                asked.ties,
                 asked.eqx,
                 limit,
+                space,
             )
             if spelled:
-                var found = spelled.take()
-                if asked.ties == Ties.KSW2:
-                    ksw_rewrite(
-                        found,
-                        Span(unsafe_ptr=references[unsafe_offset=index], length=reference_lengths[unsafe_offset=index]),
-                        Span(unsafe_ptr=queries[unsafe_offset=index], length=query_lengths[unsafe_offset=index]),
-                        rewarded_costs(
-                            wanted_costs, wanted_mode.match_score
-                        ) if wanted_mode.is_scored() else wanted_costs,
-                        asked.eqx,
-                        False,
-                        space.ties,
-                        asked.band,
-                        wanted_mode.match_score if wanted_mode.is_scored() else 0,
-                        wanted_mode.kind == Mode.EXTENSION and wanted_mode.anchor == Anchor.END,
-                        limit * KEPT_BYTES,
-                    )
-                statuses[unsafe_offset=index] = written(found, alignments.unsafe_offset(index * ALIGNMENT_FIELDS))
+                statuses[unsafe_offset=index] = written(
+                    spelled.take(), alignments.unsafe_offset(index * ALIGNMENT_FIELDS)
+                )
                 return
         statuses[unsafe_offset=index] = align_into(
             references[unsafe_offset=index],

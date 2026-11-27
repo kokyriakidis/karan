@@ -26,7 +26,7 @@ comptime PROBES = is_defined["KARAN_PROBES"]()
 """Whether this build records probes."""
 
 comptime FORCE = get_defined_string["KARAN_FORCE", ""]()
-"""A policy forced on the engines' choices, every one of which keeps the answer exact, or none:
+"""A policy forced on the engines' choices, every one of which keeps the answer exact, or none.
 
 - `band`: no diagonal transition settles a pair; band doubling takes it from the one front's projection.
 - `diagonal`: diagonal transition never hands over on a projection, only at its own limit.

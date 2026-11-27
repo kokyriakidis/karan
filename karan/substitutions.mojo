@@ -124,7 +124,7 @@ struct SubstitutionLookup(Copyable, Movable):
         var lookup = Self(table, 1)
         lookup.reward = reward
         lookup.mismatch = mismatch
-        lookup.best = reward
+        lookup.best = max(reward, mismatch)
         return lookup^
 
     def lanes[

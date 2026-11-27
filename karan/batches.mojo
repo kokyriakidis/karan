@@ -17,19 +17,18 @@ from .engines import (
     alignments_in_lanes,
     cost_within,
     distances_in_lanes,
-    ksw_rewrite,
     optional,
-    rewarded_costs,
+    spelled_from_lanes,
 )
 from .errors import AlignmentError
-from .gap_affine import KEPT_BYTES, outside
+from .gap_affine import outside
 from .lanes import StringTexts, Texts
-from .modes import Alignment, Anchor, Band, Costs, Mode, Ties
+from .modes import Alignment, Band, Costs, Mode, Ties
 from .scoring import pair_count
 from .search_space import SearchSpace
 
 
-def longest_first[T: Texts](pairs: Int, references: T, queries: T, workers: Int) -> List[Int]:
+def longest_first[R: Texts, Q: Texts](pairs: Int, references: R, queries: Q, workers: Int) -> List[Int]:
     """The pairs' indices, the longest pair first: taken in that order by whichever thread is free, the
     long pairs start first and the short ones fill in around them, so none is left alone at the end
     holding up the rest.
@@ -150,6 +149,86 @@ def gpu_distances(
     return results^
 
 
+def capped_distances_texts[
+    R: Texts, Q: Texts
+](
+    pairs: Int,
+    reference_texts: R,
+    query_texts: Q,
+    costs: Costs,
+    mode: Mode,
+    band: Band,
+    max_cost: Int,
+    threads: Optional[Int],
+    raise_outside: Bool = False,
+) raises AlignmentError -> List[Optional[Int]]:
+    """Every pair's `cost_within` over arbitrary `Texts` views (e.g. `StringTexts` or a single repeated query
+    via `SpanTexts`), on every thread asked for, longest first."""
+    var results = List[Optional[Int]](length=pairs, fill=None)
+    if pairs == 0:
+        return results^
+    var workers = thread_count(threads.or_else(1), pairs)
+    var out = results.unsafe_ptr()
+    var failed = List[Bool](length=pairs, fill=False)
+    var flags = failed.unsafe_ptr()
+    # The lanes first (see `distances_in_lanes`); the pairs left over, one at a time.
+    var settled = List[Bool](length=pairs, fill=False)
+    var settled_ptr = settled.unsafe_ptr()
+    if (
+        distances_in_lanes(pairs, reference_texts, query_texts, costs, mode, band, max_cost, workers, out, settled_ptr)
+        == pairs
+    ):
+        for index in range(pairs):
+            if not results[index] and raise_outside:
+                raise outside(band)
+        return results^
+
+    def distance_one(
+        index: Int, mut space: SearchSpace
+    ) {
+        imm reference_texts,
+        imm query_texts,
+        imm out,
+        imm flags,
+        imm settled_ptr,
+        imm costs,
+        imm mode,
+        imm band,
+        imm max_cost,
+    }:
+        """Pair `index`'s capped cost, or a flag that it raised; a pair the lanes settled it leaves."""
+        if settled_ptr[unsafe_offset=index]:
+            return
+        try:
+            out[unsafe_offset=index] = cost_within(
+                Span(unsafe_ptr=reference_texts.letters(index), length=reference_texts.length(index)),
+                Span(unsafe_ptr=query_texts.letters(index), length=query_texts.length(index)),
+                costs,
+                mode,
+                band,
+                max_cost,
+                space,
+            )
+        except:
+            flags[unsafe_offset=index] = True
+
+    each_pair(distance_one, longest_first(pairs, reference_texts, query_texts, workers), workers)
+
+    for index in range(pairs):
+        if failed[index]:
+            results[index] = cost_within(
+                Span(unsafe_ptr=reference_texts.letters(index), length=reference_texts.length(index)),
+                Span(unsafe_ptr=query_texts.letters(index), length=query_texts.length(index)),
+                costs,
+                mode,
+                band,
+                max_cost,
+            )
+        if not results[index] and raise_outside:
+            raise outside(band)
+    return results^
+
+
 def capped_distances(
     references: List[String],
     queries: List[String],
@@ -164,51 +243,18 @@ def capped_distances(
     `distances`', a pair no alignment inside `band` fits raises as a failed pair does, in the batch's order; else
     it is None, as one past `max_cost` is, whatever the cap (`Int.MAX` included)."""
     var pairs = pair_count(references, queries)
-    var results = List[Optional[Int]](length=pairs, fill=None)
-    if pairs == 0:
-        return results^
-    var workers = thread_count(threads.or_else(1), pairs)
-    var out = results.unsafe_ptr()
-    var failed = List[Bool](length=pairs, fill=False)
-    var flags = failed.unsafe_ptr()
-    # The lanes first (see `distances_in_lanes`); the pairs too long for their 16 bits, a pair with an empty side
-    # and free ends, and every pair of a mode with a reward, one at a time.
-    var settled = List[Bool](length=pairs, fill=False)
-    var settled_ptr = settled.unsafe_ptr()
-    var reference_texts = StringTexts.of(references)
-    var query_texts = StringTexts.of(queries)
-    if (
-        distances_in_lanes(pairs, reference_texts, query_texts, costs, mode, band, max_cost, workers, out, settled_ptr)
-        == pairs
-    ):
-        for index in range(pairs):
-            if not results[index] and raise_outside:
-                raise outside(band)
-        return results^
-
-    def distance_one(
-        index: Int, mut space: SearchSpace
-    ) {imm references, imm queries, imm out, imm flags, imm settled_ptr, imm costs, imm mode, imm band, imm max_cost}:
-        """Pair `index`'s capped cost, or a flag that it raised; a pair the lanes settled it leaves."""
-        if settled_ptr[unsafe_offset=index]:
-            return
-        try:
-            out[unsafe_offset=index] = cost_within(
-                references[index].as_bytes(), queries[index].as_bytes(), costs, mode, band, max_cost, space
-            )
-        except:
-            flags[unsafe_offset=index] = True
-
-    each_pair(distance_one, longest_first(pairs, reference_texts, query_texts, workers), workers)
-
-    for index in range(pairs):
-        if failed[index]:
-            results[index] = cost_within(
-                references[index].as_bytes(), queries[index].as_bytes(), costs, mode, band, max_cost
-            )
-        if not results[index] and raise_outside:
-            raise outside(band)
-    return results^
+    var found = capped_distances_texts(
+        pairs,
+        StringTexts.of(references),
+        StringTexts.of(queries),
+        costs,
+        mode,
+        band,
+        max_cost,
+        threads,
+        raise_outside,
+    )
+    return found^
 
 
 def capped_alignments(
@@ -297,33 +343,23 @@ def capped_alignments(
                 return
             var moves = List[UInt8]()
             swap(moves, path_ptr[unsafe_offset=index])
-            var spelled = alignment_from_lanes(
+            var spelled = spelled_from_lanes(
                 references[index].as_bytes(),
                 queries[index].as_bytes(),
                 laned_ptr[unsafe_offset=index].value(),
                 moves^,
                 span_ptr.unsafe_offset(4 * index),
                 penalties.value(),
+                costs,
+                mode,
+                band,
+                ties,
                 eqx,
                 limit,
+                space,
             )
             if spelled:
-                var found = spelled.take()
-                if ties == Ties.KSW2:
-                    ksw_rewrite(
-                        found,
-                        references[index].as_bytes(),
-                        queries[index].as_bytes(),
-                        rewarded_costs(costs, mode.match_score) if mode.is_scored() else costs,
-                        eqx,
-                        False,
-                        space.ties,
-                        band,
-                        mode.match_score if mode.is_scored() else 0,
-                        mode.kind == Mode.EXTENSION and mode.anchor == Anchor.END,
-                        limit * KEPT_BYTES,
-                    )
-                out[unsafe_offset=index] = Optional(found^)
+                out[unsafe_offset=index] = spelled^
                 return
         try:
             out[unsafe_offset=index] = optional(

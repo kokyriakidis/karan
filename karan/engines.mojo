@@ -28,7 +28,16 @@ from .gap_affine import (
     wavefront_distance,
 )
 from .ksw_ties import TieBuffers, ksw_cigar
-from .lanes import LaneCosts, SpanTexts, Texts, lane_alignments, lane_distances, lane_free_alignments
+from .lanes import (
+    LaneCosts,
+    MAX_DISTANCE_LANE_LENGTH,
+    MAX_UNIT_LANE_LENGTH,
+    SpanTexts,
+    Texts,
+    lane_alignments,
+    lane_distances,
+    lane_free_alignments,
+)
 from .modes import ANY_LENGTH, Alignment, Anchor, Band, Costs, Mode, Ties
 from .penalties import Penalties, penalties_of, rewarded_penalties
 from .probes import ENGINE, ENGINE_LANES, ENGINE_SCORED, ENGINE_SEARCH, SCORED_NS, SEARCH_NS
@@ -641,7 +650,9 @@ def extended_alignment(
     )
     # The search weighs the end bonus itself (see `extension_of`), but for an empty side or no reward,
     # where it does not run: there the free ends' own alignment through the query is weighed against it.
-    var searched = len(reference) > 0 and len(query) > 0 and penalties.reward > 0
+    var searched = (
+        len(reference) > 0 and len(query) > 0 and (penalties.reward > 0 or (mode.end_bonus > 0 and mode.zdrop >= 0))
+    )
     if mode.end_bonus > 0 and not found.dropped and not searched:
         var reaching = aligned_within(
             reference,
@@ -678,11 +689,11 @@ def extended_alignment(
 
 
 def distances_in_lanes[
-    T: Texts
+    R: Texts, Q: Texts
 ](
     pairs: Int,
-    references: T,
-    queries: T,
+    references: R,
+    queries: Q,
     costs: Costs,
     mode: Mode,
     band: Band,
@@ -702,7 +713,10 @@ def distances_in_lanes[
         _ = penalties_of(costs)
     except:
         return 0
-    return lane_distances(pairs, references, queries, lane_costs.value(), band, max_cost, workers, found, settled, mode)
+    var max_length = MAX_UNIT_LANE_LENGTH if bits_serve(costs, mode, band, max_cost) else MAX_DISTANCE_LANE_LENGTH
+    return lane_distances(
+        pairs, references, queries, lane_costs.value(), band, max_cost, workers, found, settled, mode, max_length
+    )
 
 
 def alignments_in_lanes[
@@ -805,3 +819,41 @@ def alignment_from_lanes(
         reference[first_start:first_end], query[second_start:second_end], moves^, units, penalties, eqx
     )
     return Alignment(cost, -cost, cigar^, first_start, first_end, second_start, second_end)
+
+
+def spelled_from_lanes(
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    cost: Int,
+    var moves: List[UInt8],
+    span: ImmPointer[Int, _],
+    penalties: Penalties,
+    costs: Costs,
+    mode: Mode,
+    band: Band,
+    ties: Ties,
+    eqx: Bool,
+    limit: Int,
+    mut space: SearchSpace,
+) -> Optional[Alignment]:
+    """Spells a lane-settled pair's alignment and, when `ties == Ties.KSW2`, rewrites its CIGAR under KSW2's tie
+    rule. Shared by Mojo batches and the C API."""
+    var spelled = alignment_from_lanes(reference, query, cost, moves^, span, penalties, eqx, limit)
+    if not spelled:
+        return None
+    var found = spelled.take()
+    if ties == Ties.KSW2:
+        ksw_rewrite(
+            found,
+            reference,
+            query,
+            rewarded_costs(costs, mode.match_score) if mode.is_scored() else costs,
+            eqx,
+            False,
+            space.ties,
+            band,
+            mode.match_score if mode.is_scored() else 0,
+            mode.kind == Mode.EXTENSION and mode.anchor == Anchor.END,
+            limit * KEPT_BYTES,
+        )
+    return Optional(found^)

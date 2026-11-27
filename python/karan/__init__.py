@@ -465,6 +465,10 @@ def align(
     fronts kept for the traceback stay within `max_memory` bytes, about 80 MB by default. Under a
     `Scoring`, which takes no band, cap, tie rule or memory, Gotoh's walk picks among equals."""
     if isinstance(costs, Scoring):
+        if band is not None or max_cost is not None or max_memory is not None:
+            raise ValueError("a Scoring takes no band, max_cost or max_memory")
+        if ties not in ("ksw2", "left", "right"):
+            raise ValueError("ties: 'ksw2', 'left' or 'right'")
         found = _call(_karan.scoring_align, _text(reference), _text(query), costs._fields(), mode._fields(), eqx)
         return Alignment(*found)
     options = _options(band, max_cost, eqx, ties, max_memory)
@@ -527,6 +531,8 @@ def score(
     """The score `align` would return, with no alignment traced: the matches' reward less the costs,
     or minus the least cost with no reward; under a `Scoring`, its score."""
     if isinstance(costs, Scoring):
+        if band is not None:
+            raise ValueError("a Scoring takes no band")
         return _call(_karan.scoring_score, _text(reference), _text(query), costs._fields(), mode._fields())
     options = _options(band, None, True, "left", None)
     return _call(_karan.score, _text(reference), _text(query), costs._fields(), mode._fields(), options)

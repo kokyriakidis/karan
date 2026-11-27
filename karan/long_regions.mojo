@@ -1,7 +1,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
 # MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
-minimap2's regions (`hit.c`, `esterr.c`; MIT, Heng Li), ported for `long_align`: a chain as `mm_reg1_t` holds it, then
+Minimap2's regions (`hit.c`, `esterr.c`; MIT, Heng Li), ported for `long_align`: a chain as `mm_reg1_t` holds it, then
 its alignment; regions made from chains, primaries and secondaries chosen by query overlap, divergence estimated,
 regions split, filtered, re-ranked and given mapping qualities. Internal: the bodies keep the C's shape and names so
 that each function reads against its namesake.
@@ -17,7 +17,7 @@ comptime PARENT_TMP_PRI = -2
 
 
 struct Region(Copyable, Movable):
-    """minimap2's `mm_reg1_t` and its `mm_extra_t`: a chain, then its alignment."""
+    """Minimap2's `mm_reg1_t` and its `mm_extra_t`: a chain, then its alignment."""
 
     var id: Int
     var parent: Int
@@ -130,7 +130,7 @@ def hash64(key_in: UInt64) -> UInt64:
 
 @always_inline
 def wang32(key_in: UInt32) -> UInt32:
-    """khash's `__ac_Wang_hash`."""
+    """Khash's `__ac_Wang_hash`."""
     var key = key_in
     key += ~(key << 15)
     key ^= key >> 10

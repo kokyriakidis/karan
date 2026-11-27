@@ -47,7 +47,7 @@ struct Seed(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable, Writ
 
 @fieldwise_init
 struct LongPreset(Copyable, ImplicitlyCopyable, Movable, Writable):
-    """minimap2's mapping options for a long query, by its own names where a field has one. The named constructors
+    """Minimap2's mapping options for a long query, by its own names where a field has one. The named constructors
     are minimap2's presets; a field may be set after, as minimap2's flags set them (`-r` sets `bw` and `bw_long`,
     `-z` `zdrop` and `zdrop_inv`)."""
 
@@ -118,7 +118,7 @@ struct LongPreset(Copyable, ImplicitlyCopyable, Movable, Writable):
 
     @staticmethod
     def map_ont() -> Self:
-        """minimap2's defaults (`-x map-ont`, `-x lr`): k 15, gaps 5 kb, bands 500 and 20 kb."""
+        """Minimap2's defaults (`-x map-ont`, `-x lr`): k 15, gaps 5 kb, bands 500 and 20 kb."""
         return Self(
             k=15,
             bw=500,
@@ -226,7 +226,7 @@ struct LongPreset(Copyable, ImplicitlyCopyable, Movable, Writable):
 
     @staticmethod
     def dipcall() -> Self:
-        """dipcall's contig alignment, `-x asm5 -z200000,10000 -r2k`: Z-drop only at an inversion, a 2 kb band."""
+        """Dipcall's contig alignment, `-x asm5 -z200000,10000 -r2k`: Z-drop only at an inversion, a 2 kb band."""
         var preset = Self.asm5()
         preset.zdrop = 200000
         preset.zdrop_inv = 10000
@@ -344,7 +344,7 @@ struct LongChain(Copyable, Movable, Writable):
 
 
 def name_hash(name: StringSlice) -> UInt32:
-    """minimap2's hash of a query's name (khash's `__ac_X31_hash_string`); passed to `LongAligner.align`, it breaks
+    """Minimap2's hash of a query's name (khash's `__ac_X31_hash_string`); passed to `LongAligner.align`, it breaks
     ties among equally scored chains as minimap2 breaks them for a query of that name."""
     var bytes = name.as_bytes()
     if len(bytes) == 0:

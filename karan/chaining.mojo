@@ -34,7 +34,7 @@ comptime NO_SCORE = Int32.MIN
 
 @fieldwise_init
 struct Packed(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
-    """minimap2's `mm128_t`: an anchor's two words."""
+    """Minimap2's `mm128_t`: an anchor's two words."""
 
     var x: UInt64
     var y: UInt64
@@ -62,7 +62,7 @@ struct Packed(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
 
 @always_inline
 def mg_log2(x: Float32) -> Float32:
-    """minimap2's fast `log2` (for `x >= 2`): the exponent's bits and a quadratic in the mantissa, so chain scores
+    """Minimap2's fast `log2` (for `x >= 2`): the exponent's bits and a quadratic in the mantissa, so chain scores
     round as minimap2's do."""
     var bits = bitcast[DType.uint32](x)
     var log_2 = Float32(Int((bits >> 23) & 255) - 128)

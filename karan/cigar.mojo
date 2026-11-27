@@ -35,12 +35,12 @@ def joined_cigar(letters: List[UInt8], lengths: List[Int]) -> String:
 def reversed_cigar(cigar: String) -> String:
     """A CIGAR's runs in the other order: the alignment of both sequences reversed."""
     var runs = cigar_runs(cigar)
-    var letters = List[UInt8](capacity=len(runs[0]))
-    var lengths = List[Int](capacity=len(runs[1]))
+    var writer = CigarWriter(21 * len(runs[0]) + 1)
     for index in range(len(runs[0]) - 1, -1, -1):
-        letters.append(runs[0][index])
-        lengths.append(runs[1][index])
-    return joined_cigar(letters, lengths)
+        var length = runs[1][index]
+        if length > 0:
+            writer.add(runs[0][index], length)
+    return writer^.finish()
 
 
 def text_of(bytes: ImmSpan[UInt8, _]) -> String:
@@ -49,8 +49,9 @@ def text_of(bytes: ImmSpan[UInt8, _]) -> String:
 
 
 def reversed_text(bytes: ImmSpan[UInt8, _]) -> String:
-    """`bytes` back to front."""
-    return String(unsafe_from_utf8=reversed_list(bytes))
+    """`bytes` back to front, whatever they hold (a C caller's bytes need not be UTF-8)."""
+    var out = reversed_list(bytes)
+    return text_of(Span(out))
 
 
 def reversed_list(bytes: ImmSpan[UInt8, _]) -> List[UInt8]:
@@ -173,12 +174,14 @@ def run_length(run: UInt64) -> Int:
 
 def runs_of(cigar: String) -> List[UInt64]:
     """A CIGAR string's runs as numbers (see `run_of`)."""
-    var runs = cigar_runs(cigar)
-    var letters = runs[0].copy()
-    var lengths = runs[1].copy()
-    var out = List[UInt64](capacity=len(letters))
-    for index in range(len(letters)):
-        out.append(run_of(letters[index], lengths[index]))
+    var out = List[UInt64]()
+    var length = 0
+    for byte in cigar.as_bytes():
+        if byte >= UInt8(ord("0")) and byte <= UInt8(ord("9")):
+            length = length * 10 + Int(byte - UInt8(ord("0")))
+            continue
+        out.append(run_of(byte, length))
+        length = 0
     return out^
 
 

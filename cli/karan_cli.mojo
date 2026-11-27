@@ -580,7 +580,7 @@ def run() raises:
                 counted.matches,
                 columns,
                 255,
-                String("NM:i:", hit.edit_distance(references[pair], query)),
+                String("NM:i:", counted.mismatches + counted.deleted + counted.inserted),
                 String("AS:i:", hit.score),
                 String("cg:Z:", hit.cigar),
                 sep="\t",
