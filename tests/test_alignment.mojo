@@ -15,7 +15,6 @@ alignment, and compare the device to the host pair by pair.
 """
 
 from std.random import random_float64, random_ui64, seed
-from std.sys import has_accelerator
 from std.testing import TestSuite, assert_equal, assert_false, assert_raises, assert_true
 
 from karan import (
@@ -4620,7 +4619,7 @@ def test_gpu_mixed_length_batches_match_host() raises:
             assert_equal(cpu_scores[index], expected_s)
             assert_equal(cpu_alns[index].score, expected_a.score)
             assert_equal(cpu_alns[index].cigar, expected_a.cigar)
-    comptime if has_accelerator():
+    if gpu_available():
         var gpu_place = Placement.on_gpu(0, 4)
         # GPU Myers edit distances (length-sorted + pinned DMA).
         var gpu_edit = distances(references, queries, Costs.edit(), placement=gpu_place)
@@ -4652,6 +4651,95 @@ def test_gpu_mixed_length_batches_match_host() raises:
             assert_true("Z" in String(e))
             raised_a = True
         assert_true(raised_a)
+
+
+def test_parallel_search_and_infix_match_serial() raises:
+    """Parallel `search(..., aligned=True)` across modes (local, global, infix, overlap, extension) and
+    parallel `INFIX` alignments (`framed_spans` prefix reversal) match single-threaded results exactly."""
+    var query = String("ACGTACGTACGTTTAGGCCTAACCGGTTACGTACGT")
+    var references = List[String]()
+    for i in range(64):
+        var body = String("ACGT") * (8 + (i % 17) * 3)
+        if i % 3 == 0:
+            body = String("TTAA") + body + String("CCGG")
+        elif i % 3 == 1:
+            body = body + String("GCTA") * (i % 5)
+        references.append(body)
+    var costs = Costs.affine(4, 6, 2)
+    var modes: List[Mode] = [
+        Mode.GLOBAL,
+        Mode.INFIX,
+        Mode.local(2),
+        Mode.overlap(2),
+        Mode.extension(2),
+    ]
+    for mode in modes:
+        var serial_hits = search(references, query, costs, mode, best=24, aligned=True, threads=1)
+        var parallel_hits = search(references, query, costs, mode, best=24, aligned=True, threads=4)
+        assert_equal(len(parallel_hits), len(serial_hits))
+        for rank in range(len(serial_hits)):
+            assert_equal(parallel_hits[rank].index, serial_hits[rank].index)
+            assert_equal(parallel_hits[rank].score, serial_hits[rank].score)
+            assert_true(Bool(parallel_hits[rank].alignment) == Bool(serial_hits[rank].alignment))
+            if serial_hits[rank].alignment:
+                assert_equal(parallel_hits[rank].alignment.value().cigar, serial_hits[rank].alignment.value().cigar)
+                assert_equal(parallel_hits[rank].alignment.value().cost, serial_hits[rank].alignment.value().cost)
+    # Parallel INFIX alignments (exercises parallel `framed_spans` + stack-local `LaneSpace`).
+    var queries = List[String]()
+    for _ in range(len(references)):
+        queries.append(query)
+    var infix_serial = alignments(references, queries, costs, Mode.INFIX, threads=1)
+    var infix_parallel = alignments(references, queries, costs, Mode.INFIX, threads=4)
+    assert_equal(len(infix_parallel), len(infix_serial))
+    for i in range(len(references)):
+        assert_equal(infix_parallel[i].cost, infix_serial[i].cost)
+        assert_equal(infix_parallel[i].cigar, infix_serial[i].cigar)
+        assert_equal(infix_parallel[i].reference_start, infix_serial[i].reference_start)
+        assert_equal(infix_parallel[i].reference_end, infix_serial[i].reference_end)
+
+
+def test_parallel_linear_path_matches_serial() raises:
+    """Multi-threaded single-pair Hirschberg `linear_path` under `Scoring` produces byte-for-byte
+    identical scores and CIGARs to single-threaded `linear_path`."""
+    # Non-uniform substitution table (forces banded/linear Gotoh rather than wavefront) with tight max_memory.
+    var matrix: List[Int8] = [
+        4,
+        -2,
+        -1,
+        -3,
+        -2,
+        5,
+        -3,
+        -1,
+        -1,
+        -3,
+        4,
+        -2,
+        -3,
+        -1,
+        -2,
+        5,
+    ]
+    var scoring = Scoring("ACGT", matrix^, AffineGapCosts(-6, -2))
+    var first = String()
+    var second = String()
+    var state: UInt64 = 0x123456789ABCDEF0
+    comptime LETTERS = "ACGT"
+    for i in range(900):
+        state = state * 6364136223846793005 + 1442695040888963407
+        first += LETTERS[byte=Int(state >> 62)]
+        state = state * 6364136223846793005 + 1442695040888963407
+        if i % 11 != 0:
+            second += LETTERS[byte=Int(state >> 62)]
+    # Tiny max_memory forces `linear_global` -> `gotoh.linear_path` directly.
+    var serial_g = align(first, second, scoring, Mode.GLOBAL, placement=Placement.on_cpu(1), max_memory=1024)
+    var parallel_g = align(first, second, scoring, Mode.GLOBAL, placement=Placement.on_cpu(4), max_memory=1024)
+    assert_equal(parallel_g.score, serial_g.score)
+    assert_equal(parallel_g.cigar, serial_g.cigar)
+    var serial_l = align(first, second, scoring, Mode.local(), placement=Placement.on_cpu(1), max_memory=1024)
+    var parallel_l = align(first, second, scoring, Mode.local(), placement=Placement.on_cpu(4), max_memory=1024)
+    assert_equal(parallel_l.score, serial_l.score)
+    assert_equal(parallel_l.cigar, serial_l.cigar)
 
 
 def main() raises:

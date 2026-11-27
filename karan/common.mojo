@@ -73,8 +73,18 @@ def next_share(mut taken: Atomic[Int64], count: Int, workers: Int, mut last: Int
     while the others finished: on the Skylake-X half again the batch's time. Doubling from one spreads
     them over every worker, and a worker reaches the guided size within a few shares, each one taking
     the counter's cache line once."""
-    var left = count - Int(taken.load())
-    var share = max(min(left // (2 * max(workers, 1)), 2 * last), 1)
+    if workers <= 1:
+        var first = Int(taken.fetch_add(Int64(count)))
+        return (first, min(first + count, count))
+    var share: Int
+    if last == 0:
+        # First share is always 1: skip the redundant load before fetch_add.
+        share = 1
+    else:
+        var left = count - Int(taken.load())
+        if left <= 0:
+            return (count, count)
+        share = max(min(left // (2 * workers), 2 * last), 1)
     last = share
     var first = Int(taken.fetch_add(Int64(share)))
     return (first, min(first + share, count))
@@ -250,6 +260,9 @@ struct DeviceScope(Copyable, Movable):
 
     def __init__(out self, gpu_id: Int) raises:
         """The GPU numbered `gpu_id`."""
+        var available = DeviceContext.number_of_devices()
+        if gpu_id < 0 or gpu_id >= available:
+            raise AlignmentError(ErrorKind.INVALID_ARGUMENT, String("no GPU ", gpu_id, " (", available, " available)"))
         self.context = DeviceContext(device_id=gpu_id)
         self.specs = GpuSpecs.of(self.context)
 

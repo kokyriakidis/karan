@@ -404,12 +404,13 @@ def host_alignment[
     second: ImmSpan[Scalar[SymbolDType], _],
     scoring: Scoring,
     stored_cells: Int,
+    threads: Int = 1,
 ) raises -> GappedAlignment:
     """An optimal alignment on the host, in memory that grows with the alignment rather than the matrix: a
     local one by its span (see `local_by_span`), a global one as `global_on_host` routes it."""
     comptime if mode == AlignmentMode.LOCAL:
-        return local_by_span(first, second, scoring, stored_cells)
-    return global_on_host(first, second, scoring, stored_cells)
+        return local_by_span(first, second, scoring, stored_cells, threads)
+    return global_on_host(first, second, scoring, stored_cells, threads=threads)
 
 
 def global_on_host(
@@ -418,6 +419,7 @@ def global_on_host(
     scoring: Scoring,
     stored_cells: Int,
     known: Optional[Int] = None,
+    threads: Int = 1,
 ) raises -> GappedAlignment:
     """An optimal global alignment on the host.
 
@@ -458,7 +460,7 @@ def global_on_host(
     # Counted with its indexes and its diagonals of scores, which a narrow band's decisions are fewer than; past
     # the memory allowed for every decision, its kept diagonals and one stretch's (see `vector_score.vector_bytes`).
     if vector_bytes(len(first), len(second), (len(first) + 1) * width) > cells_bytes(stored_cells):
-        return linear_global(first, second, scoring)
+        return linear_global(first, second, scoring, threads)
     return vector_align(
         first_codes,
         second_codes,
@@ -522,7 +524,10 @@ def certified_alignment(
 
 
 def linear_global(
-    first: ImmSpan[Scalar[SymbolDType], _], second: ImmSpan[Scalar[SymbolDType], _], scoring: Scoring
+    first: ImmSpan[Scalar[SymbolDType], _],
+    second: ImmSpan[Scalar[SymbolDType], _],
+    scoring: Scoring,
+    threads: Int = 1,
 ) raises -> GappedAlignment:
     """An optimal global alignment in memory linear in the pair (see `gotoh.linear_path`)."""
     var rows = len(first)
@@ -536,6 +541,7 @@ def linear_global(
         scoring.gaps,
         DEFAULT_LEAF_CELLS,
         path,
+        threads,
     )
     var score = path.score(first, second, scoring.substitutions, scoring.alphabet_size(), scoring.gaps)
     var gapped = path.gapped(first, second, scoring.alphabet, AlignmentMode.GLOBAL, 0, rows)
@@ -543,7 +549,11 @@ def linear_global(
 
 
 def local_by_span(
-    first: ImmSpan[Scalar[SymbolDType], _], second: ImmSpan[Scalar[SymbolDType], _], scoring: Scoring, stored_cells: Int
+    first: ImmSpan[Scalar[SymbolDType], _],
+    second: ImmSpan[Scalar[SymbolDType], _],
+    scoring: Scoring,
+    stored_cells: Int,
+    threads: Int = 1,
 ) raises -> GappedAlignment:
     """An optimal local alignment by its span, as SSW finds one. The forward sweep's best cell ends it, in
     lanes of 16 bits while the scores fit (see `tabulated_end`); a sweep back from that cell to where the
@@ -558,7 +568,7 @@ def local_by_span(
     var lookup = SubstitutionLookup(scoring.substitutions, scoring.alphabet_size())
     var narrow = table_bits[FROM_EDGE](scoring, end[1], end[2]) == 16
     var start = reach_back(first_codes, second_codes, end[1], end[2], lookup, scoring.gaps, Int32(best), narrow)
-    return global_on_host(first[start[0] : end[1]], second[start[1] : end[2]], scoring, stored_cells, best)
+    return global_on_host(first[start[0] : end[1]], second[start[1] : end[2]], scoring, stored_cells, best, threads)
 
 
 # endregion Host Pairs
@@ -810,8 +820,13 @@ def scoring_alignment(
     var second_start = span[2]
     var first_end = span[3]
     var second_end = span[4]
+    var host_threads = placement.value().threads if placement else 1
     var inner = host_alignment[AlignmentMode.GLOBAL](
-        Span(first_codes)[first_start:first_end], Span(second_codes)[second_start:second_end], scoring, stored_cells
+        Span(first_codes)[first_start:first_end],
+        Span(second_codes)[second_start:second_end],
+        scoring,
+        stored_cells,
+        host_threads,
     )
     return Alignment(-score, score, inner.cigar(eqx), first_start, first_end, second_start, second_end)
 
@@ -897,7 +912,7 @@ def pair_alignment[
     var first_codes = translate(first, scoring.alphabet)
     var second_codes = translate(second, scoring.alphabet)
     if resolved.device != Device.GPU:
-        return host_alignment[mode](first_codes, second_codes, scoring, stored_cells)
+        return host_alignment[mode](first_codes, second_codes, scoring, stored_cells, resolved.threads)
     return device_pair_alignment[mode](
         DeviceScope(resolved.gpu_id), first_codes, second_codes, scoring, stored_cells, resolved
     )

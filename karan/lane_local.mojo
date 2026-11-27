@@ -6,6 +6,7 @@ query) per lane, sweeping the whole matrix a row at a time as SWIPE does (Rognes
 """
 
 from std.atomic import Atomic
+from std.bit import count_leading_zeros
 from std.math import ceildiv
 
 from .common import next_share, spread
@@ -163,24 +164,66 @@ def local_stage[
     if costs.dearest() >= LIMIT // 4:
         return 0
     # The pairs a lane holds, by their references' lengths, so a group's lanes pad few rows.
-    var keys = List[Int](capacity=pairs)
+    # Collect unsettled pairs whose maximum possible score fits in `value`, ordered longest reference
+    # first so similar row lengths pack into the same SIMD groups AND the heaviest groups run first.
+    var eligible = List[Int](capacity=pairs)
+    var hit_pos = max(costs.hit, 0)
     for index in range(pairs):
-        var rows = references.length(index)
-        var columns = queries.length(index)
-        if not settled[unsafe_offset=index] and max(costs.hit, 0) * min(rows, columns) < LIMIT:
-            keys.append((min(rows, (1 << 30) - 1) << 32) | index)
-    sort(keys)
-    var held_pairs = len(keys)
+        if not settled[unsafe_offset=index] and hit_pos * min(references.length(index), queries.length(index)) < LIMIT:
+            eligible.append(index)
+    var held_pairs = len(eligible)
     if held_pairs == 0:
         return 0
     var order = List[Int](capacity=held_pairs)
-    for key in keys:
-        order.append(key & ((1 << 32) - 1))
+    if held_pairs > 2048 and workers > 1:
+        comptime CLASSES = 8 * 62
+        var stretches = max(min(workers, held_pairs // CLASSES), 1)
+        var classes = List[Int](unsafe_uninit_length=held_pairs)
+        order.resize(unsafe_uninit_length=held_pairs)
+        var starts = List[Int](length=stretches * CLASSES, fill=0)
+        var eligible_ptr = eligible.unsafe_ptr()
+        var class_ptr = classes.unsafe_ptr()
+        var order_out_ptr = order.unsafe_ptr()
+        var start_ptr = starts.unsafe_ptr()
+
+        def count_rows(
+            stretch: Int,
+        ) {imm references, imm held_pairs, imm stretches, imm eligible_ptr, imm class_ptr, imm start_ptr}:
+            var counts = start_ptr.unsafe_offset(stretch * CLASSES)
+            for slot in range(held_pairs * stretch // stretches, held_pairs * (stretch + 1) // stretches):
+                var length = references.length(eligible_ptr[unsafe_offset=slot])
+                var shift = max(60 - Int(count_leading_zeros(UInt64(length))), 0)
+                var found = CLASSES - 1 - (8 * shift + (length >> shift))
+                class_ptr[unsafe_offset=slot] = found
+                counts[unsafe_offset=found] += 1
+
+        def place_rows(
+            stretch: Int,
+        ) {imm held_pairs, imm stretches, imm eligible_ptr, imm class_ptr, imm order_out_ptr, imm start_ptr}:
+            var next = start_ptr.unsafe_offset(stretch * CLASSES)
+            for slot in range(held_pairs * stretch // stretches, held_pairs * (stretch + 1) // stretches):
+                var found = class_ptr[unsafe_offset=slot]
+                order_out_ptr[unsafe_offset=next[unsafe_offset=found]] = eligible_ptr[unsafe_offset=slot]
+                next[unsafe_offset=found] += 1
+
+        spread(count_rows, stretches, stretches)
+        var placed = 0
+        for found in range(CLASSES):
+            for stretch in range(stretches):
+                var counted = starts[stretch * CLASSES + found]
+                starts[stretch * CLASSES + found] = placed
+                placed += counted
+        spread(place_rows, stretches, stretches)
+    else:
+        comptime MAX_R = (1 << 30) - 1
+        var keys = List[Int](capacity=held_pairs)
+        for index in eligible:
+            keys.append(((MAX_R - min(references.length(index), MAX_R)) << 32) | index)
+        if held_pairs > 1:
+            sort(keys)
+        for key in keys:
+            order.append(key & ((1 << 32) - 1))
     var order_ptr = order.unsafe_ptr()
-    var spaces = List[LocalSpace[value]](capacity=workers)
-    for _ in range(workers):
-        spaces.append(LocalSpace[value]())
-    var space_ptr = spaces.unsafe_ptr()
     var groups = ceildiv(held_pairs, WIDTH)
     var taken = Atomic[Int64](0)
     var group_workers = min(workers, groups)
@@ -199,12 +242,11 @@ def local_stage[
         imm group_workers,
         imm held_pairs,
         imm order_ptr,
-        imm space_ptr,
         imm scores_out,
         imm settled,
     }:
         """Takes groups until none is left, scoring each pair."""
-        ref space = space_ptr[unsafe_offset=worker]
+        var space = LocalSpace[value]()
         var last_share = 0
         while True:
             var share = next_share(taken, groups, group_workers, last_share)

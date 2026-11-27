@@ -35,7 +35,7 @@ from .batches import (
     gpu_distances,
     longest_first,
 )
-from .lanes import SpanTexts, StringTexts
+from .lanes import IndexedTexts, SpanTexts, StringTexts
 from .common import Device, Placement, next_share, spread, thread_count
 from .engines import (
     aligned,
@@ -901,17 +901,70 @@ def search(
         raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "a mode with a match score takes no cost cap")
     var workers = thread_count(threads.or_else(1), count)
     var scores = List[Int](length=count, fill=Int.MIN)
+    var ref_texts = StringTexts.of(references)
+    var query_texts = SpanTexts.of(query.as_bytes())
     if mode.kind == Mode.SMITH_WATERMAN and mode.match_score > 0:
         _ = penalties_of(costs)
         var laned = local_scores_by_lane(query, references, costs, mode.match_score, workers)
+        var unsettled = List[Int]()
         for index in range(count):
-            # A reference the lanes leave, costs under which padding could earn, scored alone.
-            scores[index] = laned[index].value() if laned[index] else score(references[index], query, costs, mode)
+            if laned[index]:
+                scores[index] = laned[index].value()
+            else:
+                unsettled.append(index)
+        var u_count = len(unsettled)
+        if u_count > 0:
+            if workers <= 1 or u_count == 1:
+                for index in unsettled:
+                    scores[index] = score(references[index], query, costs, mode)
+            else:
+                var u_ptr = unsettled.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+                var u_order = longest_first(u_count, IndexedTexts(ref_texts, u_ptr), query_texts, workers)
+                var u_order_ptr = u_order.unsafe_ptr()
+                var out = scores.unsafe_ptr()
+                var failed = List[Bool](length=u_count, fill=False)
+                var flags = failed.unsafe_ptr()
+                var taken = Atomic[Int64](0)
+                var u_workers = min(workers, u_count)
+
+                def sw_fallback(
+                    slot: Int,
+                ) {
+                    mut taken,
+                    imm references,
+                    imm query,
+                    imm costs,
+                    imm mode,
+                    imm u_count,
+                    imm u_workers,
+                    imm u_ptr,
+                    imm u_order_ptr,
+                    imm out,
+                    imm flags,
+                }:
+                    var last = 0
+                    while True:
+                        var share = next_share(taken, u_count, u_workers, last)
+                        if share[0] >= u_count:
+                            return
+                        for pos in range(share[0], share[1]):
+                            var u_slot = u_order_ptr[unsafe_offset=pos]
+                            var index = u_ptr[unsafe_offset=u_slot]
+                            try:
+                                out[unsafe_offset=index] = score(references[index], query, costs, mode)
+                            except:
+                                flags[unsafe_offset=u_slot] = True
+
+                spread(sw_fallback, u_workers, u_workers)
+                for u_slot in range(u_count):
+                    if failed[u_slot]:
+                        var index = unsettled[u_slot]
+                        scores[index] = score(references[index], query, costs, mode)
     elif not mode.is_scored():
         var found = capped_distances_texts(
             count,
-            StringTexts.of(references),
-            SpanTexts.of(query.as_bytes()),
+            ref_texts,
+            query_texts,
             costs,
             mode,
             Band(),
@@ -921,27 +974,44 @@ def search(
         for index in range(count):
             if found[index]:
                 scores[index] = -found[index].value()
-    else:
+    elif count > 0:
         var out = scores.unsafe_ptr()
         var failed = List[Bool](length=count, fill=False)
         var flags = failed.unsafe_ptr()
+        var score_order = longest_first(count, ref_texts, query_texts, workers)
+        var score_order_ptr = score_order.unsafe_ptr()
         var taken = Atomic[Int64](0)
+        var s_workers = min(workers, count)
 
-        def work(slot: Int) {mut taken, imm}:
-            """Scores the next unclaimed references against the query until none is left, flagging any that
-            raised."""
+        def work(
+            slot: Int,
+        ) {
+            mut taken,
+            imm references,
+            imm query,
+            imm costs,
+            imm mode,
+            imm count,
+            imm s_workers,
+            imm score_order_ptr,
+            imm out,
+            imm flags,
+        }:
+            """Scores the next unclaimed references against the query longest-first until none is left,
+            flagging any that raised."""
             var last = 0
             while True:
-                var share = next_share(taken, count, workers, last)
+                var share = next_share(taken, count, s_workers, last)
                 if share[0] >= count:
                     return
-                for index in range(share[0], share[1]):
+                for pos in range(share[0], share[1]):
+                    var index = score_order_ptr[unsafe_offset=pos]
                     try:
                         out[unsafe_offset=index] = score(references[index], query, costs, mode)
                     except:
                         flags[unsafe_offset=index] = True
 
-        spread(work, min(workers, max(count, 1)), min(workers, max(count, 1)))
+        spread(work, s_workers, s_workers)
         for index in range(count):
             if failed[index]:
                 scores[index] = score(references[index], query, costs, mode)
@@ -960,12 +1030,83 @@ def search(
     sort(order, ahead)
     var kept = min(len(order), best.or_else(len(order)))
     var hits = List[Hit](capacity=kept)
+    if not aligned or kept == 0:
+        for rank in range(kept):
+            var index = order[rank]
+            hits.append(Hit(index, scores[index], None))
+        return hits^
+    var max_fronts = DEFAULT_MAX_MEMORY // KEPT_BYTES
+    if workers <= 1 or kept == 1:
+        var space = SearchSpace()
+        for rank in range(kept):
+            var index = order[rank]
+            var found = optional(
+                aligned_within(
+                    references[index].as_bytes(),
+                    query.as_bytes(),
+                    costs,
+                    mode,
+                    Band(),
+                    Int.MAX,
+                    ties,
+                    True,
+                    max_fronts,
+                    space,
+                )
+            )
+            if not found:
+                raise outside(Band())
+            hits.append(Hit(index, scores[index], found^))
+        return hits^
+    var order_ptr = order.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var rank_order = longest_first(kept, IndexedTexts(ref_texts, order_ptr), query_texts, workers)
+    var alns = List[Optional[Alignment]](length=kept, fill=None)
+    var failed = List[Bool](length=kept, fill=False)
+    var alns_ptr = alns.unsafe_ptr()
+    var failed_ptr = failed.unsafe_ptr()
+
+    def align_hit(
+        rank: Int, mut space: SearchSpace
+    ) {
+        imm references,
+        imm query,
+        imm costs,
+        imm mode,
+        imm ties,
+        imm max_fronts,
+        imm order_ptr,
+        imm alns_ptr,
+        imm failed_ptr,
+    }:
+        var index = order_ptr[unsafe_offset=rank]
+        try:
+            var found = optional(
+                aligned_within(
+                    references[index].as_bytes(),
+                    query.as_bytes(),
+                    costs,
+                    mode,
+                    Band(),
+                    Int.MAX,
+                    ties,
+                    True,
+                    max_fronts,
+                    space,
+                )
+            )
+            if found:
+                alns_ptr[unsafe_offset=rank] = found^
+            else:
+                failed_ptr[unsafe_offset=rank] = True
+        except:
+            failed_ptr[unsafe_offset=rank] = True
+
+    each_pair(align_hit, rank_order, min(workers, kept))
     for rank in range(kept):
         var index = order[rank]
-        var alignment = Optional[Alignment]()
-        if aligned:
-            alignment = align(references[index], query, costs, mode, ties=ties)
-        hits.append(Hit(index, scores[index], alignment^))
+        if failed[rank]:
+            alns[rank] = align(references[index], query, costs, mode, ties=ties)
+        hits.append(Hit(index, scores[index], Optional[Alignment](alns[rank].take())))
     return hits^
 
 

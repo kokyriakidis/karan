@@ -118,6 +118,22 @@ struct SpanTexts(Texts, TrivialRegisterPassable):
 
 
 @fieldwise_init
+struct IndexedTexts[T: Texts](Texts, TrivialRegisterPassable):
+    """Zero-copy indexed view over another `Texts`: item `index` reads `base[indices[index]]`."""
+
+    var base: Self.T
+    var indices: ImmPointer[Int, ImmUntrackedOrigin]
+
+    @always_inline
+    def length(self, index: Int) -> Int:
+        return self.base.length(self.indices[unsafe_offset=index])
+
+    @always_inline
+    def letters(self, index: Int) -> ImmPointer[UInt8, ImmUntrackedOrigin]:
+        return self.base.letters(self.indices[unsafe_offset=index])
+
+
+@fieldwise_init
 struct SlicedTexts[T: Texts](Texts, TrivialRegisterPassable):
     """Zero-copy sub-spans of another `Texts`, each pair `index` sliced to `[spans[4*index+field] :
     spans[4*index+field+1]]`. Safe for arbitrary non-UTF-8 bytes."""
@@ -1171,17 +1187,21 @@ def dealt[
     return order^
 
 
-def widest_last[value: DType](spaces: List[LaneSpace[value]], workers: Int) -> List[Int]:
-    """Every worker's unproven pairs, four numbers a pair (see `proof`), the narrowest band first, so a
-    second-pass group's lanes need bands alike and its band, the widest of theirs, wastes little: by the
-    bands' bit lengths alone, a group swept up to twice the band most of its lanes needed."""
+def widest_first(all_retries: List[List[List[Int]]], workers: Int) -> List[Int]:
+    """Every worker's unproven pairs, four numbers a pair (see `proof`), sorted widest band first:
+    similar band widths still pack into the same SIMD groups (minimal wasted diagonals), while the
+    heaviest retry groups start first for better multi-threaded load balancing."""
     var gathered = List[Int]()
     for bucket in range(BUCKETS):
         for worker in range(workers):
-            gathered.extend(Span(spaces[worker].retries[bucket]))
-    var keys = List[Int](capacity=len(gathered) // 4)
-    for slot in range(len(gathered) // 4):
-        keys.append(((gathered[4 * slot + 3] - gathered[4 * slot + 2]) << 32) | slot)
+            if len(all_retries[worker]) > bucket:
+                gathered.extend(Span(all_retries[worker][bucket]))
+    var count = len(gathered) // 4
+    var keys = List[Int](capacity=count)
+    comptime MAX_W = (1 << 30) - 1
+    for slot in range(count):
+        var width = min(max(gathered[4 * slot + 3] - gathered[4 * slot + 2], 0), MAX_W)
+        keys.append(((MAX_W - width) << 32) | slot)
     sort(keys)
     var retries = List[Int](capacity=len(gathered))
     for key in keys:
@@ -1227,14 +1247,15 @@ def lane_stage[
     var order_ptr = order.unsafe_ptr()
 
     # First pass: each group over the band between its starts' and its ends' diagonals and one diagonal
-    # more either side, within `band`.
-    var spaces = List[LaneSpace[value]](capacity=workers)
-    for _ in range(workers):
-        spaces.append(LaneSpace[value]())
-    var space_ptr = spaces.unsafe_ptr()
+    # more either side, within `band`. Each worker keeps its `LaneSpace` on its own stack to avoid
+    # cache-line false sharing, transferring only its retry buckets once on exit.
     var groups = ceildiv(placed, WIDTH)
     var taken = Atomic[Int64](0)
     var first_workers = min(workers, groups)
+    var all_retries = List[List[List[Int]]](capacity=first_workers)
+    for _ in range(first_workers):
+        all_retries.append(List[List[Int]]())
+    var retry_slots = all_retries.unsafe_ptr()
 
     def first_pass(
         worker: Int,
@@ -1252,12 +1273,12 @@ def lane_stage[
         imm order_ptr,
         imm costs_out,
         imm settled,
-        imm space_ptr,
+        imm retry_slots,
         imm ends_out,
         imm lowest_end,
     }:
         """Takes groups until none is left, settling every pair its band proves."""
-        ref space = space_ptr[unsafe_offset=worker]
+        var space = LaneSpace[value]()
         space.lowest_end = lowest_end
         # A byte is done at its 255; 16 bits at the cap's next cost, if there is a cap they hold.
         space.stop = far_of[value]() if value == DType.uint8 or max_cost >= far_of[value]() - 1 else max_cost + 1
@@ -1265,6 +1286,7 @@ def lane_stage[
         while True:
             var share = next_share(taken, groups, first_workers, last_share)
             if share[0] >= groups:
+                swap(retry_slots[unsafe_offset=worker], space.retries)
                 return
             for group in range(share[0], share[1]):
                 space.members.clear()
@@ -1318,9 +1340,8 @@ def lane_stage[
     spread(first_pass, first_workers, first_workers)
 
     # Second pass: every pair the first band did not prove, over every diagonal a cheaper path than its
-    # first cost could visit, which proves itself; gathered from the workers' buckets by the width of
-    # that band, so a group's lanes need bands alike.
-    var retries = widest_last(spaces, workers)
+    # first cost could visit, which proves itself; gathered from the workers' buckets widest band first.
+    var retries = widest_first(all_retries, first_workers)
     var unproven = len(retries) // 4
     if unproven == 0:
         return
@@ -1345,12 +1366,11 @@ def lane_stage[
         imm retry_ptr,
         imm costs_out,
         imm settled,
-        imm space_ptr,
         imm ends_out,
         imm lowest_end,
     }:
         """Takes groups of unproven pairs until none is left, settling each."""
-        ref space = space_ptr[unsafe_offset=worker]
+        var space = LaneSpace[value]()
         space.lowest_end = lowest_end
         # A byte is done at its 255; 16 bits at the cap's next cost, if there is a cap they hold.
         space.stop = far_of[value]() if value == DType.uint8 or max_cost >= far_of[value]() - 1 else max_cost + 1
@@ -1685,14 +1705,13 @@ def lane_alignment_stage[
     )
     var placed = len(order)
     var order_ptr = order.unsafe_ptr()
-    var spaces = List[LaneSpace[value]](capacity=workers)
-    for _ in range(workers):
-        spaces.append(LaneSpace[value]())
-    var space_ptr = spaces.unsafe_ptr()
-
     var groups = ceildiv(placed, WIDTH)
     var taken = Atomic[Int64](0)
     var first_workers = min(workers, groups)
+    var all_retries = List[List[List[Int]]](capacity=first_workers)
+    for _ in range(first_workers):
+        all_retries.append(List[List[Int]]())
+    var retry_slots = all_retries.unsafe_ptr()
 
     def first_pass(
         worker: Int,
@@ -1711,11 +1730,11 @@ def lane_alignment_stage[
         imm order_ptr,
         imm costs_out,
         imm settled,
-        imm space_ptr,
+        imm retry_slots,
         imm moves_out,
     }:
         """Takes groups until none is left, settling and tracing every pair its band proves."""
-        ref space = space_ptr[unsafe_offset=worker]
+        var space = LaneSpace[value]()
         # A byte is done at its 255; 16 bits at the cap's next cost, if there is a cap they hold.
         space.stop = far_of[value]() if value == DType.uint8 or max_cost >= far_of[value]() - 1 else max_cost + 1
         var walks = List[Walk]()
@@ -1723,6 +1742,7 @@ def lane_alignment_stage[
         while True:
             var share = next_share(taken, groups, first_workers, last_share)
             if share[0] >= groups:
+                swap(retry_slots[unsafe_offset=worker], space.retries)
                 return
             for group in range(share[0], share[1]):
                 space.members.clear()
@@ -1776,7 +1796,7 @@ def lane_alignment_stage[
 
     # Second pass: every pair the first band did not prove, over every diagonal a path as cheap as its
     # first cost could visit, which proves itself and holds every optimal path.
-    var retries = widest_last(spaces, workers)
+    var retries = widest_first(all_retries, first_workers)
     var unproven = len(retries) // 4
     if unproven == 0:
         return
@@ -1801,11 +1821,10 @@ def lane_alignment_stage[
         imm second_workers,
         imm unproven,
         imm retry_ptr,
-        imm space_ptr,
         imm moves_out,
     }:
         """Takes groups of unproven pairs until none is left, settling and tracing each."""
-        ref space = space_ptr[unsafe_offset=worker]
+        var space = LaneSpace[value]()
         # A byte is done at its 255; 16 bits at the cap's next cost, if there is a cap they hold.
         space.stop = far_of[value]() if value == DType.uint8 or max_cost >= far_of[value]() - 1 else max_cost + 1
         var walks = List[Walk]()
@@ -1948,27 +1967,84 @@ def framed_spans[
     var back_references = List[String](length=pairs, fill=String())
     var back_queries = List[String](length=pairs, fill=String())
     var backed = List[Bool](length=pairs, fill=True)
-    for index in range(pairs):
-        if not reached[index]:
-            continue
-        if not found[index]:
-            costs_out[unsafe_offset=index] = None
-            settled[unsafe_offset=index] = True
-            continue
-        var rows = firsts.length(index)
-        var columns = seconds.length(index)
-        var diagonal = ends[index]
-        var end_row = rows if diagonal <= columns - rows else columns - diagonal
-        var end_column = rows + diagonal if diagonal <= columns - rows else columns
-        if end_row == 0 or end_column == 0:
-            continue
-        spanning[index] = True
-        spans[4 * index + 1] = end_row
-        spans[4 * index + 3] = end_column
-        if starts_free:
-            back_references[index] = reversed_text(Span(unsafe_ptr=firsts.letters(index), length=end_row))
-            back_queries[index] = reversed_text(Span(unsafe_ptr=seconds.letters(index), length=end_column))
-            backed[index] = False
+    if starts_free and workers > 1 and pairs > 1:
+        var rev_workers = min(workers, pairs)
+        var reached_ptr = reached.unsafe_ptr()
+        var found_ptr = found.unsafe_ptr()
+        var ends_ptr = ends.unsafe_ptr()
+        var spans_ptr = spans.unsafe_ptr()
+        var spanning_ptr = spanning.unsafe_ptr()
+        var back_ref_ptr = back_references.unsafe_ptr()
+        var back_query_ptr = back_queries.unsafe_ptr()
+        var backed_ptr = backed.unsafe_ptr()
+
+        def prepare_backs(
+            stretch: Int,
+        ) {
+            imm pairs,
+            imm rev_workers,
+            imm firsts,
+            imm seconds,
+            imm reached_ptr,
+            imm found_ptr,
+            imm ends_ptr,
+            imm costs_out,
+            imm settled,
+            imm spans_ptr,
+            imm spanning_ptr,
+            imm back_ref_ptr,
+            imm back_query_ptr,
+            imm backed_ptr,
+        }:
+            """Records endpoints and reverses prefixes for stretch `stretch` in parallel."""
+            for index in range(pairs * stretch // rev_workers, pairs * (stretch + 1) // rev_workers):
+                if not reached_ptr[unsafe_offset=index]:
+                    continue
+                if not found_ptr[unsafe_offset=index]:
+                    costs_out[unsafe_offset=index] = None
+                    settled[unsafe_offset=index] = True
+                    continue
+                var rows = firsts.length(index)
+                var columns = seconds.length(index)
+                var diagonal = ends_ptr[unsafe_offset=index]
+                var end_row = rows if diagonal <= columns - rows else columns - diagonal
+                var end_column = rows + diagonal if diagonal <= columns - rows else columns
+                if end_row == 0 or end_column == 0:
+                    continue
+                spanning_ptr[unsafe_offset=index] = True
+                spans_ptr[unsafe_offset=4 * index + 1] = end_row
+                spans_ptr[unsafe_offset=4 * index + 3] = end_column
+                back_ref_ptr[unsafe_offset=index] = reversed_text(
+                    Span(unsafe_ptr=firsts.letters(index), length=end_row)
+                )
+                back_query_ptr[unsafe_offset=index] = reversed_text(
+                    Span(unsafe_ptr=seconds.letters(index), length=end_column)
+                )
+                backed_ptr[unsafe_offset=index] = False
+
+        spread(prepare_backs, rev_workers, rev_workers)
+    else:
+        for index in range(pairs):
+            if not reached[index]:
+                continue
+            if not found[index]:
+                costs_out[unsafe_offset=index] = None
+                settled[unsafe_offset=index] = True
+                continue
+            var rows = firsts.length(index)
+            var columns = seconds.length(index)
+            var diagonal = ends[index]
+            var end_row = rows if diagonal <= columns - rows else columns - diagonal
+            var end_column = rows + diagonal if diagonal <= columns - rows else columns
+            if end_row == 0 or end_column == 0:
+                continue
+            spanning[index] = True
+            spans[4 * index + 1] = end_row
+            spans[4 * index + 3] = end_column
+            if starts_free:
+                back_references[index] = reversed_text(Span(unsafe_ptr=firsts.letters(index), length=end_row))
+                back_queries[index] = reversed_text(Span(unsafe_ptr=seconds.letters(index), length=end_column))
+                backed[index] = False
 
     # The start, back from the end over its reversed prefixes, the frame's free starts their free ends: of
     # the cells an optimal alignment leaves from, the one on the lowest diagonal in the frame, the highest
