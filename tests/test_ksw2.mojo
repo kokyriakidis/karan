@@ -419,93 +419,93 @@ def test_gpu_half_kernel_divergent_and_dropped_segments() raises:
     """`_half_kernel` with `-inf` sentinel matches CPU `ksw_lanes` on divergent stretches (no sentinel drift),
     falls back cleanly when penalties exceed fp16 exact integer range, and `submit` keeps copies safe even if
     the caller drops `segments` immediately."""
-    comptime if not has_accelerator():
-        return
-    seed(99)
-    var targets = List[List[UInt8]]()
-    var queries = List[List[UInt8]]()
-    var bands = List[Int]()
-    for trial in range(40):
-        var n = 200 + (trial % 5) * 180
-        var m = n + (trial % 7) - 3
-        var t = List[UInt8](capacity=n)
-        var q = List[UInt8](capacity=m)
-        for _ in range(n):
-            t.append(UInt8(random_ui64(0, 3)))
-        # High divergence so scores drop deeply negative across many re-centrings.
-        for _ in range(m):
-            q.append(UInt8(random_ui64(0, 3)))
-        targets.append(t^)
-        queries.append(q^)
-        bands.append(32 + (trial % 4) * 24)
-    var tp = List[ImmPointer[UInt8, ImmUntrackedOrigin]]()
-    var qp = List[ImmPointer[UInt8, ImmUntrackedOrigin]]()
-    var tn = List[Int]()
-    var qn = List[Int]()
-    for i in range(len(targets)):
-        tp.append(targets[i].unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]())
-        qp.append(queries[i].unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]())
-        tn.append(len(targets[i]))
-        qn.append(len(queries[i]))
-    var gpu = LanesGpu()
-    gpu.half = True
-    # Submit from a temporary segments list and immediately drop it before collect().
-    var tmp_segs = List[GpuSegment]()
-    tmp_segs.append(GpuSegment())
-    for i in range(len(targets)):
-        tmp_segs[0].add(tp[i], tn[i], qp[i], qn[i], bands[i])
-    submit(gpu, Span(tmp_segs), 2, 4, 1, 4, 2, 24, 1)
-    tmp_segs.clear()
-    var gpu_cigars = List[List[UInt32]]()
-    collect(gpu, gpu_cigars)
-    var cpu_buf = LaneBuffers[16]()
-    var cpu_cigars = List[List[UInt32]]()
-    for start in range(0, len(targets), 16):
-        var stop = min(start + 16, len(targets))
-        var max_w = 0
-        var sub_tp = List[ImmPointer[UInt8, ImmUntrackedOrigin]]()
-        var sub_qp = List[ImmPointer[UInt8, ImmUntrackedOrigin]]()
-        var sub_tn = List[Int]()
-        var sub_qn = List[Int]()
-        var sub_w = List[Int]()
-        for i in range(start, stop):
-            sub_tp.append(tp[i])
-            sub_qp.append(qp[i])
-            sub_tn.append(tn[i])
-            sub_qn.append(qn[i])
-            sub_w.append(bands[i])
-            max_w = max(max_w, bands[i])
-        ksw_lanes[16](sub_tp, sub_tn, sub_qp, sub_qn, 2, 4, 1, 4, 2, 24, 1, max_w, cpu_buf, cpu_cigars, sub_w)
-        for i in range(stop - start):
-            assert_true(gpu_cigars[start + i] == cpu_cigars[i])
-    # High-penalty batch exceeding fp16 exact integer range still matches CPU via automatic fallback.
-    var hi_cigars = List[List[UInt32]]()
-    var short_tp: List[ImmPointer[UInt8, ImmUntrackedOrigin]] = [tp[0]]
-    var short_qp: List[ImmPointer[UInt8, ImmUntrackedOrigin]] = [qp[0]]
-    var short_tn: List[Int] = [min(tn[0], 64)]
-    var short_qn: List[Int] = [min(qn[0], 64)]
-    var short_w: List[Int] = [64]
-    ksw_lanes_gpu(
-        gpu,
-        Span(short_tp),
-        Span(short_tn),
-        Span(short_qp),
-        Span(short_qn),
-        Span(short_w),
-        20,
-        40,
-        10,
-        40,
-        20,
-        240,
-        10,
-        hi_cigars,
-    )
-    var hi_cpu = List[List[UInt32]]()
-    ksw_lanes[16](short_tp, short_tn, short_qp, short_qn, 20, 40, 10, 40, 20, 240, 10, 64, cpu_buf, hi_cpu, short_w)
-    assert_true(hi_cigars[0] == hi_cpu[0])
-    _ = targets^
-    _ = queries^
+    # The kernel compiles only for a GPU target: guarded whole, as an early return still compiles the rest.
+    comptime if has_accelerator():
+        seed(99)
+        var targets = List[List[UInt8]]()
+        var queries = List[List[UInt8]]()
+        var bands = List[Int]()
+        for trial in range(40):
+            var n = 200 + (trial % 5) * 180
+            var m = n + (trial % 7) - 3
+            var t = List[UInt8](capacity=n)
+            var q = List[UInt8](capacity=m)
+            for _ in range(n):
+                t.append(UInt8(random_ui64(0, 3)))
+            # High divergence so scores drop deeply negative across many re-centrings.
+            for _ in range(m):
+                q.append(UInt8(random_ui64(0, 3)))
+            targets.append(t^)
+            queries.append(q^)
+            bands.append(32 + (trial % 4) * 24)
+        var tp = List[ImmPointer[UInt8, ImmUntrackedOrigin]]()
+        var qp = List[ImmPointer[UInt8, ImmUntrackedOrigin]]()
+        var tn = List[Int]()
+        var qn = List[Int]()
+        for i in range(len(targets)):
+            tp.append(targets[i].unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]())
+            qp.append(queries[i].unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]())
+            tn.append(len(targets[i]))
+            qn.append(len(queries[i]))
+        var gpu = LanesGpu()
+        gpu.half = True
+        # Submit from a temporary segments list and immediately drop it before collect().
+        var tmp_segs = List[GpuSegment]()
+        tmp_segs.append(GpuSegment())
+        for i in range(len(targets)):
+            tmp_segs[0].add(tp[i], tn[i], qp[i], qn[i], bands[i])
+        submit(gpu, Span(tmp_segs), 2, 4, 1, 4, 2, 24, 1)
+        tmp_segs.clear()
+        var gpu_cigars = List[List[UInt32]]()
+        collect(gpu, gpu_cigars)
+        var cpu_buf = LaneBuffers[16]()
+        var cpu_cigars = List[List[UInt32]]()
+        for start in range(0, len(targets), 16):
+            var stop = min(start + 16, len(targets))
+            var max_w = 0
+            var sub_tp = List[ImmPointer[UInt8, ImmUntrackedOrigin]]()
+            var sub_qp = List[ImmPointer[UInt8, ImmUntrackedOrigin]]()
+            var sub_tn = List[Int]()
+            var sub_qn = List[Int]()
+            var sub_w = List[Int]()
+            for i in range(start, stop):
+                sub_tp.append(tp[i])
+                sub_qp.append(qp[i])
+                sub_tn.append(tn[i])
+                sub_qn.append(qn[i])
+                sub_w.append(bands[i])
+                max_w = max(max_w, bands[i])
+            ksw_lanes[16](sub_tp, sub_tn, sub_qp, sub_qn, 2, 4, 1, 4, 2, 24, 1, max_w, cpu_buf, cpu_cigars, sub_w)
+            for i in range(stop - start):
+                assert_true(gpu_cigars[start + i] == cpu_cigars[i])
+        # High-penalty batch exceeding fp16 exact integer range still matches CPU via automatic fallback.
+        var hi_cigars = List[List[UInt32]]()
+        var short_tp: List[ImmPointer[UInt8, ImmUntrackedOrigin]] = [tp[0]]
+        var short_qp: List[ImmPointer[UInt8, ImmUntrackedOrigin]] = [qp[0]]
+        var short_tn: List[Int] = [min(tn[0], 64)]
+        var short_qn: List[Int] = [min(qn[0], 64)]
+        var short_w: List[Int] = [64]
+        ksw_lanes_gpu(
+            gpu,
+            Span(short_tp),
+            Span(short_tn),
+            Span(short_qp),
+            Span(short_qn),
+            Span(short_w),
+            20,
+            40,
+            10,
+            40,
+            20,
+            240,
+            10,
+            hi_cigars,
+        )
+        var hi_cpu = List[List[UInt32]]()
+        ksw_lanes[16](short_tp, short_tn, short_qp, short_qn, 20, 40, 10, 40, 20, 240, 10, 64, cpu_buf, hi_cpu, short_w)
+        assert_true(hi_cigars[0] == hi_cpu[0])
+        _ = targets^
+        _ = queries^
 
 
 def main() raises:
