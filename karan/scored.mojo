@@ -161,7 +161,13 @@ def swept_cells[
         comptime if anywhere_end:
             comptime if columns_kept:
                 kept = List[Int](length=len(reference) + 1, fill=0)
-            return (0, 0, 0, False)
+            var empty_dropped = False
+            comptime if kind == FROM_ORIGIN:
+                var length = rows + columns
+                if zdrop >= 0 and length > 0:
+                    var along_reference = (rows > 0) != transposed
+                    empty_dropped = costs.gap(length, along_reference) > zdrop + slack * length
+            return (0, 0, 0, empty_dropped)
         # One sequence empty: the alignment lies along the other's edge, ending within its free letters,
         # the furthest such end on a tie.
         var length = rows + columns

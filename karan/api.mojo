@@ -27,7 +27,14 @@ This module holds the public calls alone. Which engine takes one pair is `engine
 
 from std.atomic import Atomic
 
-from .batches import capped_alignments, capped_distances, capped_distances_texts, gpu_distances
+from .batches import (
+    capped_alignments,
+    capped_distances,
+    capped_distances_texts,
+    each_pair,
+    gpu_distances,
+    longest_first,
+)
 from .lanes import SpanTexts, StringTexts
 from .common import Device, Placement, next_share, spread, thread_count
 from .engines import (
@@ -55,6 +62,7 @@ from .scoring import (
     first_past_32_bits,
     laned_alignments,
     pair_count,
+    refuse_span_modes_on_gpu,
     scoring_alignment,
     scoring_score,
 )
@@ -620,19 +628,19 @@ def scores(
         var resolved = placement.or_else(Placement.default())
         var workers = thread_count(resolved.threads, pairs)
         var single = Placement(resolved.device, resolved.gpu_id, 1)
-        var chunks = max(min(pairs, workers * 8), 1)
+        var reference_texts = StringTexts.of(references)
+        var query_texts = StringTexts.of(queries)
 
-        def score_chunk(
-            chunk: Int,
-        ) {imm references, imm queries, imm scoring, imm mode, imm single, imm out, imm flags, imm pairs, imm chunks}:
-            """Scores chunk `chunk` of the pairs, flagging any pair that raised for the serial retry below."""
-            for index in range(pairs * chunk // chunks, pairs * (chunk + 1) // chunks):
-                try:
-                    out[unsafe_offset=index] = score(references[index], queries[index], scoring, mode, placement=single)
-                except:
-                    flags[unsafe_offset=index] = True
+        def score_one(
+            index: Int, mut space: SearchSpace
+        ) {imm references, imm queries, imm scoring, imm mode, imm single, imm out, imm flags}:
+            """Scores pair `index`, flagging any pair that raised for the serial retry below."""
+            try:
+                out[unsafe_offset=index] = score(references[index], queries[index], scoring, mode, placement=single)
+            except:
+                flags[unsafe_offset=index] = True
 
-        spread(score_chunk, chunks, workers)
+        each_pair(score_one, longest_first(pairs, reference_texts, query_texts, workers), workers)
         for index in range(pairs):
             if failed[index]:
                 results[index] = score(references[index], queries[index], scoring, mode, placement=single)
@@ -668,16 +676,18 @@ def alignments(
         var flags = failed.unsafe_ptr()
         var single = Placement.on_cpu(1)
         var workers = thread_count(resolved.threads, pairs)
-        var chunks = max(min(pairs, workers * 8), 1)
         # Global alignments under a table of one match and one mismatch score: many pairs at once in the
-        # lanes (see `scoring.laned_alignments`); the rest one at a time.
+        # lanes (see `scoring.laned_alignments`); the rest one at a time, longest first with one SearchSpace
+        # reused per worker thread.
         var settled = List[Bool](length=pairs, fill=False)
         if mode.is_global() and mode.match_score == 0:
             settled = laned_alignments(references, queries, scoring, eqx, workers, max_memory, out)
         var settled_ptr = settled.unsafe_ptr()
+        var reference_texts = StringTexts.of(references)
+        var query_texts = StringTexts.of(queries)
 
-        def align_chunk(
-            chunk: Int,
+        def align_one(
+            index: Int, mut space: SearchSpace
         ) {
             imm references,
             imm queries,
@@ -688,23 +698,19 @@ def alignments(
             imm eqx,
             imm out,
             imm flags,
-            imm pairs,
-            imm chunks,
             imm settled_ptr,
         }:
-            """Aligns chunk `chunk` of the pairs, flagging any pair that raised for the serial retry below."""
-            var space = SearchSpace()
-            for index in range(pairs * chunk // chunks, pairs * (chunk + 1) // chunks):
-                if settled_ptr[unsafe_offset=index]:
-                    continue
-                try:
-                    out[unsafe_offset=index] = scoring_alignment(
-                        references[index], queries[index], scoring, mode, single, stored_cells, eqx, space
-                    )
-                except:
-                    flags[unsafe_offset=index] = True
+            """Aligns pair `index` reusing this worker's `SearchSpace`, flagging failures for serial retry."""
+            if settled_ptr[unsafe_offset=index]:
+                return
+            try:
+                out[unsafe_offset=index] = scoring_alignment(
+                    references[index], queries[index], scoring, mode, single, stored_cells, eqx, space
+                )
+            except:
+                flags[unsafe_offset=index] = True
 
-        spread(align_chunk, chunks, workers)
+        each_pair(align_one, longest_first(pairs, reference_texts, query_texts, workers), workers)
         # A pair that failed raises here, the same error a serial loop would have raised first.
         for index in range(pairs):
             if failed[index]:
@@ -718,6 +724,8 @@ def alignments(
     elif mode.is_global() and mode.match_score == 0:
         gapped = device_batch_alignments[AlignmentMode.GLOBAL](references, queries, scoring, resolved, stored_cells)
     else:
+        if pairs > 0:
+            refuse_span_modes_on_gpu(placement)
         var results = List[Alignment](capacity=pairs)
         for index in range(pairs):
             results.append(

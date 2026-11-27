@@ -359,5 +359,50 @@ def test_degenerate_inputs() raises:
     assert_equal(len(aligner.align(Span(reference), Span(ns), Span(tandem), preset)), 0)
 
 
+def test_align_batch_matches_serial() raises:
+    """`LongAligner.align_batch` across multiple threads matches serial `LongAligner.align` byte-for-byte."""
+    seed(42)
+    var text = random_dna(12000)
+    var reference = encode_nt4(Span(text))
+    var preset = LongPreset.map_hifi()
+    var queries = List[List[UInt8]]()
+    var all_seeds = List[List[Seed]]()
+    var hashes = List[UInt32]()
+    for i in range(24):
+        var start = 500 + (i * 317) % 6000
+        var qlen = 600 + (i % 6) * 400
+        var q = encode_nt4(Span(text)[start : start + qlen])
+        # Introduce small substitutions/indels on alternating reads.
+        if i % 3 == 1 and len(q) > 100:
+            q[50] = (q[50] + 1) % 4
+            q[200] = (q[200] + 2) % 4
+        var s = List[Seed]()
+        if i % 7 != 0:
+            for pos in range(0, qlen - 40, 25):
+                s.append(Seed(start + pos, pos, 19, False, False))
+        queries.append(q^)
+        all_seeds.append(s^)
+        hashes.append(UInt32(i * 101 + 7))
+    var batch = LongAligner.align_batch(Span(reference), queries, all_seeds, preset, hashes, threads=4)
+    assert_equal(len(batch), len(queries))
+    var serial = LongAligner()
+    for i in range(len(queries)):
+        var expected = serial.align(Span(reference), Span(queries[i]), Span(all_seeds[i]), preset, hashes[i])
+        assert_equal(len(batch[i]), len(expected))
+        for j in range(len(expected)):
+            assert_equal(batch[i][j].query_start, expected[j].query_start)
+            assert_equal(batch[i][j].query_end, expected[j].query_end)
+            assert_equal(batch[i][j].reference_start, expected[j].reference_start)
+            assert_equal(batch[i][j].reference_end, expected[j].reference_end)
+            assert_equal(batch[i][j].reverse, expected[j].reverse)
+            assert_equal(batch[i][j].cigar_string(), expected[j].cigar_string())
+            assert_equal(batch[i][j].chain_score, expected[j].chain_score)
+            assert_equal(batch[i][j].score, expected[j].score)
+            assert_equal(batch[i][j].dp_max, expected[j].dp_max)
+            assert_equal(batch[i][j].mapq, expected[j].mapq)
+            assert_equal(batch[i][j].matches, expected[j].matches)
+            assert_equal(batch[i][j].block_length, expected[j].block_length)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

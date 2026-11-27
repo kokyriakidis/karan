@@ -17,7 +17,7 @@ from std.math import ceildiv
 
 from max.gpu import global_idx
 
-from .common import DeviceScope, allocate, spread, upload, zeroed
+from .common import DeviceScope, allocate, spread, zeroed
 
 comptime MAX_PATTERN_WORDS = 64
 """Words of the longest pattern a thread holds, 4,096 letters: its two vectors stay in its own memory."""
@@ -81,20 +81,36 @@ def device_edit_distances(
     scope: DeviceScope, patterns: List[String], texts: List[String], threads: Int = 1
 ) raises -> List[Int]:
     """Every pair's edit distance on the device, `patterns[i]` against `texts[i]`, each pattern of one
-    to `64 * MAX_PATTERN_WORDS` letters, its rows laid out on the host over `threads` threads."""
+    to `64 * MAX_PATTERN_WORDS` letters, ordered by `(text_length, pattern_words)` so every warp's threads
+    finish together, packed directly into page-locked host memory over `threads` threads."""
     var pairs = len(patterns)
-    # First each pair's symbols, which size its rows, then where its rows and its text go, then both
-    # written, every pair on its own, over the threads asked for.
+    if pairs == 0:
+        return List[Int]()
+    # Order by text length (and pattern words) so every 32-thread warp runs pairs of matched length.
+    var order = List[Int](capacity=pairs)
+    if pairs <= 32:
+        for pair in range(pairs):
+            order.append(pair)
+    else:
+        var keys = List[Int](capacity=pairs)
+        for pair in range(pairs):
+            var tlen = min(texts[pair].byte_length(), (1 << 24) - 1)
+            var words = ceildiv(patterns[pair].byte_length(), 64)
+            keys.append((tlen << 39) | (words << 32) | pair)
+        sort(keys)
+        for key in keys:
+            order.append(key & ((1 << 32) - 1))
+    var order_ptr = order.unsafe_ptr()
+
     var symbols = List[Int](length=pairs, fill=0)
     var counts = symbols.unsafe_ptr()
-
     var workers = max(threads, 1)
-    # Chunks of pairs, several a thread, so a thread is never a task a pair.
     var chunks = max(min(pairs, workers * 8), 1)
 
-    def count_symbols(chunk: Int) {imm patterns, imm counts, imm pairs, imm chunks}:
-        """Counts the distinct symbols in each pattern of chunk `chunk` of the pairs, one bit a byte value."""
-        for pair in range(pairs * chunk // chunks, pairs * (chunk + 1) // chunks):
+    def count_symbols(chunk: Int) {imm patterns, imm order_ptr, imm counts, imm pairs, imm chunks}:
+        """Counts the distinct symbols in each pattern of chunk `chunk` of the ordered pairs."""
+        for slot in range(pairs * chunk // chunks, pairs * (chunk + 1) // chunks):
+            var pair = order_ptr[unsafe_offset=slot]
             var seen = SIMD[DType.uint64, 4](0)
             var count = 0
             for letter in patterns[pair].as_bytes():
@@ -103,56 +119,84 @@ def device_edit_distances(
                 if seen[lane] & bit == 0:
                     seen[lane] |= bit
                     count += 1
-            counts[unsafe_offset=pair] = count
+            counts[unsafe_offset=slot] = count
 
     spread(count_symbols, chunks, workers)
-    var row_offsets = List[Int64](capacity=pairs + 1)
-    var words_of = List[Int32](capacity=pairs)
-    var lengths = List[Int32](capacity=pairs)
-    var text_offsets = List[Int64](capacity=pairs + 1)
+
+    # Pack directly into page-locked host buffers for full-rate PCIe DMA.
+    var host_row_offsets = scope.context.enqueue_create_host_buffer[DType.int64](pairs + 1)
+    var host_text_offsets = scope.context.enqueue_create_host_buffer[DType.int64](pairs + 1)
+    var host_words = scope.context.enqueue_create_host_buffer[DType.int32](pairs)
+    var host_lengths = scope.context.enqueue_create_host_buffer[DType.int32](pairs)
+    var ro_ptr = host_row_offsets.unsafe_ptr()
+    var to_ptr = host_text_offsets.unsafe_ptr()
+    var w_ptr = host_words.unsafe_ptr()
+    var l_ptr = host_lengths.unsafe_ptr()
     var row_total = 0
     var text_total = 0
-    for pair in range(pairs):
-        var words = ceildiv(patterns[pair].byte_length(), 64)
-        row_offsets.append(Int64(row_total))
-        text_offsets.append(Int64(text_total))
-        words_of.append(Int32(words))
-        lengths.append(Int32(patterns[pair].byte_length()))
-        row_total += (symbols[pair] + 1) * words
+    for slot in range(pairs):
+        var pair = order[slot]
+        var plen = patterns[pair].byte_length()
+        var words = ceildiv(plen, 64)
+        ro_ptr[unsafe_offset=slot] = Int64(row_total)
+        to_ptr[unsafe_offset=slot] = Int64(text_total)
+        w_ptr[unsafe_offset=slot] = Int32(words)
+        l_ptr[unsafe_offset=slot] = Int32(plen)
+        row_total += (symbols[slot] + 1) * words
         text_total += texts[pair].byte_length()
-    row_offsets.append(Int64(row_total))
-    text_offsets.append(Int64(text_total))
-    var rows = List[UInt64](length=row_total, fill=UInt64(0))
-    var text = List[UInt8](length=text_total, fill=0)
-    var rows_at = rows.unsafe_ptr()
-    var text_at = text.unsafe_ptr()
+    ro_ptr[unsafe_offset=pairs] = Int64(row_total)
+    to_ptr[unsafe_offset=pairs] = Int64(text_total)
+
+    var host_rows = scope.context.enqueue_create_host_buffer[DType.uint64](max(row_total, 1))
+    var host_text = scope.context.enqueue_create_host_buffer[DType.uint8](max(text_total, 1))
+    var rows_at = host_rows.unsafe_ptr()
+    var text_at = host_text.unsafe_ptr()
 
     def fill(
         chunk: Int,
     ) {
         imm patterns,
         imm texts,
+        imm order_ptr,
         imm rows_at,
         imm text_at,
-        imm row_offsets,
-        imm text_offsets,
-        imm words_of,
+        imm ro_ptr,
+        imm to_ptr,
+        imm w_ptr,
+        imm counts,
         imm pairs,
         imm chunks,
     }:
-        """Writes the match rows and text codes of chunk `chunk` of the pairs (see `fill_pair`)."""
-        for pair in range(pairs * chunk // chunks, pairs * (chunk + 1) // chunks):
-            fill_pair(pair, patterns, texts, rows_at, text_at, row_offsets, text_offsets, words_of)
+        """Writes the match rows and text codes of chunk `chunk` of the ordered pairs (see `fill_pair`)."""
+        for slot in range(pairs * chunk // chunks, pairs * (chunk + 1) // chunks):
+            fill_pair(
+                order_ptr[unsafe_offset=slot],
+                Int(ro_ptr[unsafe_offset=slot]),
+                Int(to_ptr[unsafe_offset=slot]),
+                Int(w_ptr[unsafe_offset=slot]),
+                counts[unsafe_offset=slot],
+                patterns,
+                texts,
+                rows_at,
+                text_at,
+            )
 
     spread(fill, chunks, workers)
 
-    var rows_buffer = upload(scope, rows)
-    var offsets_buffer = upload(scope, row_offsets)
-    var words_buffer = upload(scope, words_of)
-    var lengths_buffer = upload(scope, lengths)
-    var text_buffer = upload(scope, text)
-    var text_offsets_buffer = upload(scope, text_offsets)
+    var rows_buffer = allocate[DType.uint64](scope, max(row_total, 1))
+    var offsets_buffer = allocate[DType.int64](scope, pairs + 1)
+    var words_buffer = allocate[DType.int32](scope, pairs)
+    var lengths_buffer = allocate[DType.int32](scope, pairs)
+    var text_buffer = allocate[DType.uint8](scope, max(text_total, 1))
+    var text_offsets_buffer = allocate[DType.int64](scope, pairs + 1)
     var results_buffer = zeroed[DType.int32](scope, pairs)
+    var host_results = scope.context.enqueue_create_host_buffer[DType.int32](pairs)
+    scope.context.enqueue_copy(rows_buffer, host_rows)
+    scope.context.enqueue_copy(offsets_buffer, host_row_offsets)
+    scope.context.enqueue_copy(words_buffer, host_words)
+    scope.context.enqueue_copy(lengths_buffer, host_lengths)
+    scope.context.enqueue_copy(text_buffer, host_text)
+    scope.context.enqueue_copy(text_offsets_buffer, host_text_offsets)
     scope.context.enqueue_function[myers_kernel](
         rows_buffer.unsafe_ptr(),
         offsets_buffer.unsafe_ptr(),
@@ -165,32 +209,31 @@ def device_edit_distances(
         grid_dim=ceildiv(pairs, THREADS_PER_BLOCK),
         block_dim=THREADS_PER_BLOCK,
     )
+    scope.context.enqueue_copy(host_results, results_buffer)
     scope.context.synchronize()
-    var results = List[Int](capacity=pairs)
-    with results_buffer.map_to_host() as host:
-        for index in range(pairs):
-            results.append(Int(host[index]))
+    var results = List[Int](length=pairs, fill=0)
+    var out_ptr = host_results.unsafe_ptr()
+    for slot in range(pairs):
+        results[order[slot]] = Int(out_ptr[unsafe_offset=slot])
     return results^
 
 
 def fill_pair(
     pair: Int,
+    start: Int,
+    text_start: Int,
+    words: Int,
+    symbol_count: Int,
     patterns: List[String],
     texts: List[String],
     rows_at: MutPointer[UInt64, _],
     text_at: MutPointer[UInt8, _],
-    row_offsets: List[Int64],
-    text_offsets: List[Int64],
-    words_of: List[Int32],
 ):
     """One pair's match rows and its text's codes, in their places."""
     var pattern = patterns[pair].as_bytes()
-    var words = Int(words_of[pair])
-    var start = Int(row_offsets[pair])
-    # Each symbol the pattern holds a code, in the order met; every other symbol the last code. Unseen is
-    # -1, not a code: a pattern holding all 256 byte values gives its last one code 255, which as the
-    # mark of an unseen byte coded it again as zero. Then every byte is seen, and no text letter takes
-    # the code past them, which would not fit a byte.
+    # Zero this pair's slice of page-locked match rows in parallel on its own thread.
+    for offset in range((symbol_count + 1) * words):
+        rows_at[unsafe_offset=start + offset] = UInt64(0)
     var codes = Array[Int16, 256](fill=-1)
     var count = 0
     for letter in pattern:
@@ -200,7 +243,7 @@ def fill_pair(
     for index in range(len(pattern)):
         var at = start + Int(codes[Int(pattern[index])]) * words + index // 64
         rows_at[unsafe_offset=at] = rows_at[unsafe_offset=at] | (UInt64(1) << UInt64(index % 64))
-    var position = Int(text_offsets[pair])
+    var position = text_start
     for letter in texts[pair].as_bytes():
         var code = Int(codes[Int(letter)])
         text_at[unsafe_offset=position] = UInt8(count if code < 0 else code)

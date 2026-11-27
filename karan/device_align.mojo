@@ -22,6 +22,7 @@ from std.memory.pointer import AddressSpace
 from std.sys.info import size_of
 
 from max.gpu import WARP_SIZE, barrier, block_dim, block_idx, lane_id, thread_idx
+from max.gpu.sync import syncwarp
 from max.gpu.primitives.warp import shuffle_down, shuffle_up, shuffle_xor
 from max.gpu.host import DeviceBuffer, FuncAttribute
 from max.gpu.memory import external_memory
@@ -44,6 +45,7 @@ from .common import (
     upload,
     zeroed,
 )
+from .cigar import reversed_into, text_of
 from .errors import AlignmentError, ErrorKind
 from .gotoh import (
     AffineGapCosts,
@@ -82,8 +84,13 @@ comptime MIN_TILE_HEIGHT = STRIP_LANES
 
 comptime CARRY_LAYERS = 2
 """A batch strip carries the score and insertion layers of the column to its left, a row each."""
-comptime STATIC_SHARED_BYTES = MAX_ALPHABET_SIZE * MAX_ALPHABET_SIZE + 16
-"""A block's shared memory beside its carry: the substitution table and one score's aligned slot."""
+comptime MAX_BATCH_WARPS = 4
+"""Maximum warps packed into one batch block (128 threads): lifts RTX 2070 SM occupancy from 50% to 100%
+while sharing one copy of the staged substitution table across all warps in the block."""
+comptime STATIC_SHARED_BYTES = MAX_ALPHABET_SIZE * MAX_ALPHABET_SIZE + MAX_BATCH_WARPS * size_of[
+    Scalar[ScoreDType]
+]() + 16
+"""A block's shared memory beside its carry: the substitution table and one aligned corner slot per warp."""
 
 comptime DEFAULT_LEAF_CELLS = 4096
 """Cells from which a linear-space frame is split rather than solved over its whole matrix."""
@@ -293,39 +300,47 @@ def batch_kernel[
     alphabet_size: Int32,
     open: Int32,
     extend: Int32,
+    pairs: Int32,
 ):
-    """Pair `block_idx.x` of a batch, its score into `results`; with `record`, its decisions packed into
-    `changes` and walked back by lane zero into its gapped rows, reversed.
+    """Up to `MAX_BATCH_WARPS` pairs per block, one warp per pair, sharing one staged substitution table:
+    each warp writes its score to `results`, and with `record`, packs its decisions into `changes` and walks
+    them back by its lane 0 into its gapped rows, reversed. Only the initial table staging uses a block
+    barrier; per-warp strips synchronize with `syncwarp` so warps run independently without blocking each other."""
+    var size = Int(alphabet_size)
+    var table = staged_table(substitutions, size)
+    # Every thread in the block participates in staging the table before idle tail warps exit.
+    barrier()
 
-    A word of decisions is stored at its strip's step rather than its row, so a warp's 32 stores of one step
-    land side by side; the walk finds a cell's word from its row and column in closed form."""
-    var pair = Int(block_idx.x)
+    var warps = Int(block_dim.x) // STRIP_LANES
+    var warp = Int(thread_idx.x) // STRIP_LANES
+    var lane = Int(lane_id())
+    var pair = Int(block_idx.x) * warps + warp
+    if pair >= Int(pairs):
+        return
+
     var first_start = Int(offsets[unsafe_offset=2 * pair])
     var second_start = Int(offsets[unsafe_offset=2 * pair + 1])
     var rows = second_start - first_start
     var columns = Int(offsets[unsafe_offset=2 * pair + 2]) - second_start
-    var size = Int(alphabet_size)
     var gaps = AffineGapCosts(open, extend)
-    var lane = Int(lane_id())
     var stride = Int64(columns + 1)
     var strip_words = (rows + STRIP_LANES) * STRIP_LANES
     var decisions_at = 0
     comptime if record:
         decisions_at = Int(change_offsets[unsafe_offset=pair])
 
-    var table = staged_table(substitutions, size)
-    # The last cell's lane is not lane zero, which reports, so the score crosses the warp in shared memory.
-    var corner = stack_allocation[1, Scalar[ScoreDType], address_space=AddressSpace.SHARED]()
-    if thread_idx.x == 0:
-        corner[unsafe_offset=0] = gaps.run(rows + columns) if mode == AlignmentMode.GLOBAL else 0
+    # One corner slot per warp in shared memory, and this warp's own disjoint carry slice.
+    var corner = stack_allocation[MAX_BATCH_WARPS, Scalar[ScoreDType], address_space=AddressSpace.SHARED]()
+    if lane == 0:
+        corner[unsafe_offset=warp] = gaps.run(rows + columns) if mode == AlignmentMode.GLOBAL else 0
     var carry = external_memory[Scalar[ScoreDType], address_space=AddressSpace.SHARED, alignment=16, name="carry"]()
-    var carry_scores = carry
-    var carry_insertions = carry.unsafe_offset(Int(carry_stride))
-    for row in range(Int(thread_idx.x), rows + 1, Int(block_dim.x)):
+    var carry_scores = carry.unsafe_offset(warp * CARRY_LAYERS * Int(carry_stride))
+    var carry_insertions = carry_scores.unsafe_offset(Int(carry_stride))
+    for row in range(lane, rows + 1, STRIP_LANES):
         var border = global_border(row, gaps) if mode == AlignmentMode.GLOBAL else Int32(0)
         carry_scores[unsafe_offset=row] = border
         carry_insertions[unsafe_offset=row] = border + gaps.open + gaps.extend
-    barrier()
+    syncwarp()
 
     var best = Int32(0)
     var best_place = Int64(0)
@@ -380,15 +395,15 @@ def batch_kernel[
                 carry_insertions[unsafe_offset=row] = done.insertion
             comptime if mode == AlignmentMode.GLOBAL:
                 if row == rows and owned > 0 and first_column + owned == columns:
-                    corner[unsafe_offset=0] = scores[owned - 1]
-        barrier()
+                    corner[unsafe_offset=warp] = scores[owned - 1]
+        syncwarp()
 
     comptime if mode == AlignmentMode.LOCAL:
         warp_best[False](best, best_place)
-    if thread_idx.x != 0:
+    if lane != 0:
         return
 
-    var score = corner[unsafe_offset=0]
+    var score = corner[unsafe_offset=warp]
     var row = rows
     var column = columns
     comptime if mode == AlignmentMode.LOCAL:
@@ -472,9 +487,21 @@ struct BatchLaunch(Movable):
         self.offsets = upload(scope, offsets)
         self.substitutions = upload(scope, substitutions)
 
-    def shared_bytes(self) -> Int:
-        """A block's carry, in bytes."""
-        return CARRY_LAYERS * self.carry_stride * size_of[Scalar[ScoreDType]]()
+    def warps(self, specs: GpuSpecs) -> Int:
+        """Warps packed into one block (1, 2 or `MAX_BATCH_WARPS`), sized to fit each warp's carry
+        inside the device's dynamic shared memory."""
+        var usable = specs.shared_memory_per_multiprocessor - specs.reserved_memory_per_block - STATIC_SHARED_BYTES
+        var per_warp = CARRY_LAYERS * self.carry_stride * size_of[Scalar[ScoreDType]]()
+        var fit = usable // max(per_warp, 1)
+        if fit >= MAX_BATCH_WARPS and self.pairs >= MAX_BATCH_WARPS:
+            return MAX_BATCH_WARPS
+        if fit >= 2 and self.pairs >= 2:
+            return 2
+        return 1
+
+    def shared_bytes(self, warps: Int = 1) -> Int:
+        """A block's carry for `warps` warps, in bytes."""
+        return warps * CARRY_LAYERS * self.carry_stride * size_of[Scalar[ScoreDType]]()
 
 
 def device_scores[
@@ -496,6 +523,8 @@ def device_scores[
     var changes = allocate[ChangeDType](scope, 1)
     var change_offsets = zeroed[DType.int64](scope, 1)
     var lengths = zeroed[ScoreDType](scope, 1)
+    var warps = batch.warps(scope.specs)
+    var shared = batch.shared_bytes(warps)
     scope.context.enqueue_function[batch_kernel[mode, False]](
         batch.sequences.unsafe_ptr(),
         batch.offsets.unsafe_ptr(),
@@ -512,10 +541,11 @@ def device_scores[
         Int32(alphabet_size),
         gaps.open,
         gaps.extend,
-        grid_dim=batch.pairs,
-        block_dim=STRIP_LANES,
-        shared_mem_bytes=batch.shared_bytes(),
-        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(UInt32(batch.shared_bytes())),
+        Int32(batch.pairs),
+        grid_dim=ceildiv(batch.pairs, warps),
+        block_dim=warps * STRIP_LANES,
+        shared_mem_bytes=shared,
+        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(UInt32(shared)),
     )
     scope.context.synchronize()
     var out = List[Int32](capacity=batch.pairs)
@@ -534,6 +564,7 @@ def device_alignments[
     substitutions: ImmSpan[Scalar[SubstitutionDType], _],
     alphabet: String,
     gaps: AffineGapCosts,
+    threads: Int = 1,
 ) raises -> List[GappedAlignment]:
     """Every pair's optimal alignment, a warp each, its decisions recorded and walked back on the device."""
     var alphabet_bytes = alphabet.as_bytes()
@@ -559,6 +590,8 @@ def device_alignments[
     var first_rows = allocate[SymbolDType](scope, batch.pairs * widest)
     var second_rows = allocate[SymbolDType](scope, batch.pairs * widest)
     var lengths = zeroed[ScoreDType](scope, batch.pairs)
+    var warps = batch.warps(scope.specs)
+    var shared = batch.shared_bytes(warps)
     scope.context.enqueue_function[batch_kernel[mode, True]](
         batch.sequences.unsafe_ptr(),
         batch.offsets.unsafe_ptr(),
@@ -575,26 +608,54 @@ def device_alignments[
         Int32(len(alphabet_bytes)),
         gaps.open,
         gaps.extend,
-        grid_dim=batch.pairs,
-        block_dim=STRIP_LANES,
-        shared_mem_bytes=batch.shared_bytes(),
-        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(UInt32(batch.shared_bytes())),
+        Int32(batch.pairs),
+        grid_dim=ceildiv(batch.pairs, warps),
+        block_dim=warps * STRIP_LANES,
+        shared_mem_bytes=shared,
+        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(UInt32(shared)),
     )
     scope.context.synchronize()
 
     var aligned = List[GappedAlignment](capacity=batch.pairs)
+    for _ in range(batch.pairs):
+        aligned.append(GappedAlignment(0, String(), String()))
+    var aligned_ptr = aligned.unsafe_ptr()
+    var pairs_count = batch.pairs
+    var workers = max(min(threads, pairs_count), 1)
     with results.map_to_host() as scores, lengths.map_to_host() as written:
         with first_rows.map_to_host() as first_host, second_rows.map_to_host() as second_host:
-            for pair in range(batch.pairs):
-                # The walk wrote each pair's columns last first.
-                var top = List[UInt8](capacity=Int(written[pair]))
-                var bottom = List[UInt8](capacity=Int(written[pair]))
-                for column in range(pair * widest + Int(written[pair]) - 1, pair * widest - 1, -1):
-                    top.append(UInt8(first_host[column]))
-                    bottom.append(UInt8(second_host[column]))
-                aligned.append(
-                    GappedAlignment(scores[pair], String(unsafe_from_utf8=top), String(unsafe_from_utf8=bottom))
-                )
+            var scores_ptr = scores.unsafe_ptr()
+            var written_ptr = written.unsafe_ptr()
+            var first_ptr = first_host.unsafe_ptr()
+            var second_ptr = second_host.unsafe_ptr()
+
+            def unpack_share(
+                share: Int,
+            ) {
+                imm pairs_count,
+                imm workers,
+                imm widest,
+                imm scores_ptr,
+                imm written_ptr,
+                imm first_ptr,
+                imm second_ptr,
+                imm aligned_ptr,
+            }:
+                """Reverses each pair's gapped rows in `share` using SIMD `reversed_into`."""
+                var top = List[UInt8]()
+                var bottom = List[UInt8]()
+                for pair in range(pairs_count * share // workers, pairs_count * (share + 1) // workers):
+                    var count = Int(written_ptr[unsafe_offset=pair])
+                    top.resize(unsafe_uninit_length=count)
+                    bottom.resize(unsafe_uninit_length=count)
+                    var base = pair * widest
+                    reversed_into(top.unsafe_ptr(), first_ptr.unsafe_offset(base), count)
+                    reversed_into(bottom.unsafe_ptr(), second_ptr.unsafe_offset(base), count)
+                    aligned_ptr[unsafe_offset=pair] = GappedAlignment(
+                        scores_ptr[unsafe_offset=pair], text_of(Span(top)), text_of(Span(bottom))
+                    )
+
+            spread(unpack_share, workers, workers)
     return aligned^
 
 
@@ -1004,19 +1065,19 @@ def cut_kernel(
     var forward_base = Int(joins[unsafe_offset=3 * split])
     var reverse_base = Int(joins[unsafe_offset=3 * split + 1])
     var width = Int(joins[unsafe_offset=3 * split + 2])
-    var aligned = NEGATIVE_INFINITY
-    var aligned_at = Int64(0)
-    var straddling = NEGATIVE_INFINITY
-    var straddling_at = Int64(0)
+    var aligned = Int32.MIN
+    var aligned_at = Int64.MAX
+    var straddling = Int32.MIN
+    var straddling_at = Int64.MAX
     for offset in range(Int(thread_idx.x), width + 1, Int(block_dim.x)):
         var near = forward_base + offset
         var far = reverse_base + width - offset
         var through = forward_scores[unsafe_offset=near] + reverse_scores[unsafe_offset=far]
-        if through > aligned:
+        if through > aligned or (through == aligned and Int64(offset) < aligned_at):
             aligned = through
             aligned_at = Int64(offset)
         var across = forward_deletes[unsafe_offset=near] + reverse_deletes[unsafe_offset=far] + refund
-        if across > straddling:
+        if across > straddling or (across == straddling and Int64(offset) < straddling_at):
             straddling = across
             straddling_at = Int64(offset)
     var scores = stack_allocation[THREADS_PER_BLOCK, Scalar[ScoreDType], address_space=AddressSpace.SHARED]()

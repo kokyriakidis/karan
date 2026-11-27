@@ -15,6 +15,7 @@ alignment, and compare the device to the host pair by pair.
 """
 
 from std.random import random_float64, random_ui64, seed
+from std.sys import has_accelerator
 from std.testing import TestSuite, assert_equal, assert_false, assert_raises, assert_true
 
 from karan import (
@@ -4573,6 +4574,84 @@ def test_ksw_ties_overflow_safe_at_huge_scale() raises:
     var found2 = align(reference, query, unreduced, Mode.INFIX)
     assert_equal(found2.cost, 500)
     assert_equal(found2.cigar, "4=1X7=")
+
+
+def test_scoring_extension_zdrop_honored_on_empty_reference() raises:
+    """A `Scoring` extension honors `zdrop >= 0` even when the reference is empty, so `end_bonus > 0`
+    cannot bypass a violated Z-drop."""
+    var scoring = Scoring.dna()
+    for anchor in [Anchor.START, Anchor.END]:
+        var dropped_mode = Mode.extension(0, anchor, zdrop=0, end_bonus=100)
+        var dropped = align("", "ACGTACGT", scoring, dropped_mode)
+        assert_equal(dropped.score, 0)
+        assert_equal(dropped.cigar, "")
+        assert_equal(score("", "ACGTACGT", scoring, dropped_mode), 0)
+        # Gap of 8 at DNA default -(4 + 2*8) = -20: with zdrop=20, no drop occurs and end_bonus reaches the end.
+        var kept_mode = Mode.extension(0, anchor, zdrop=20, end_bonus=100)
+        var kept = align("", "ACGTACGT", scoring, kept_mode)
+        assert_equal(kept.score, -20)
+        assert_equal(kept.cigar, "8I")
+        assert_equal(score("", "ACGTACGT", scoring, kept_mode), -20)
+
+
+def test_gpu_mixed_length_batches_match_host() raises:
+    """Mixed-length GPU batches (spanning multiple row buckets, score_groups lane tiers, multi-warp
+    batch_kernel, conditional unpack, and length-sorted GPU Myers edit) and work-stealing CPU Scoring
+    batches match single-pair host results and preserve input-order error reporting."""
+    seed(137)
+    var references = List[String]()
+    var queries = List[String]()
+    var lengths: List[Int] = [48, 120, 180, 320, 480, 900, 1500, 64, 240, 110, 500, 1300]
+    for trial in range(48):
+        var length = lengths[trial % len(lengths)]
+        var reference = random_sequence(length, length, DNA_ALPHABET)
+        var query = mutated(reference, [0.0, 0.02, 0.10, 0.25][trial % 4], 8)
+        references.append(reference)
+        queries.append(query)
+    var scoring = Scoring.dna()
+    var cpu_place = Placement.on_cpu(4)
+    # Multi-threaded CPU Scoring batches (longest-first work-stealing).
+    for mode in [Mode.GLOBAL, Mode.local(), Mode.INFIX]:
+        var cpu_scores = scores(references, queries, scoring, mode, placement=cpu_place)
+        var cpu_alns = alignments(references, queries, scoring, mode, placement=cpu_place)
+        for index in range(len(references)):
+            var expected_s = score(references[index], queries[index], scoring, mode)
+            var expected_a = align(references[index], queries[index], scoring, mode)
+            assert_equal(cpu_scores[index], expected_s)
+            assert_equal(cpu_alns[index].score, expected_a.score)
+            assert_equal(cpu_alns[index].cigar, expected_a.cigar)
+    comptime if has_accelerator():
+        var gpu_place = Placement.on_gpu(0, 4)
+        # GPU Myers edit distances (length-sorted + pinned DMA).
+        var gpu_edit = distances(references, queries, Costs.edit(), placement=gpu_place)
+        for index in range(len(references)):
+            assert_equal(gpu_edit[index], distance(references[index], queries[index], Costs.edit()))
+        # GPU Scoring global & local scores and alignments (tier-bucketed + multi-warp + row-bucketed).
+        for mode in [Mode.GLOBAL, Mode.local()]:
+            var gpu_scores = scores(references, queries, scoring, mode, placement=gpu_place)
+            var gpu_alns = alignments(references, queries, scoring, mode, placement=gpu_place)
+            for index in range(len(references)):
+                var expected_s = score(references[index], queries[index], scoring, mode)
+                assert_equal(gpu_scores[index], expected_s)
+                assert_equal(gpu_alns[index].score, expected_s)
+        # Verify input-order error reporting across different length buckets/tiers.
+        var bad_refs: List[String] = [String("ACGT") * 100 + "Z", String("ACGT") * 20 + "Q"]
+        var bad_qs: List[String] = [String("ACGT") * 100, String("ACGT") * 20]
+        var local_mode = Mode.local()
+        var raised_s = False
+        try:
+            _ = scores(bad_refs, bad_qs, scoring, local_mode, placement=gpu_place)
+        except e:
+            assert_true("Z" in String(e))
+            raised_s = True
+        assert_true(raised_s)
+        var raised_a = False
+        try:
+            _ = alignments(bad_refs, bad_qs, scoring, Mode.GLOBAL, placement=gpu_place)
+        except e:
+            assert_true("Z" in String(e))
+            raised_a = True
+        assert_true(raised_a)
 
 
 def main() raises:

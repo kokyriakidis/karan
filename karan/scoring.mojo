@@ -16,12 +16,15 @@ Free ends and extensions find their span by sweep (see `scored.sweep`) and align
 globally, which scores the same.
 """
 
+from std.atomic import Atomic
 from std.math import gcd
 
 from .anti_diagonals import lane_bits
 from .band_groups import banded_scores
 from .cigar import reversed_list
 from .common import (
+    free_memory,
+    next_share,
     GAP_BYTE,
     MAX_ALPHABET_SIZE,
     UNKNOWN_SYMBOL,
@@ -1309,28 +1312,49 @@ def host_batch_scores[
     mode: AlignmentMode
 ](firsts: List[String], seconds: List[String], scoring: Scoring, threads: Int) raises -> List[Int32]:
     """Every pair's score on the host: as many as the lanes take many at once (see `lane_scores`), and each of
-    the rest whole on one thread, in contiguous chunks over `threads` threads. A pair that raises is scored
-    again afterwards, in order, so the batch raises the error a serial loop would have raised first."""
+    the rest whole on one thread, longest first with dynamic work-stealing over `threads` threads. A pair that
+    raises is scored again afterwards, in order, so the batch raises the error a serial loop would have raised
+    first."""
     var pairs = len(firsts)
     var results = List[Int32](length=pairs, fill=0)
     var out = results.unsafe_ptr()
     var settled = lane_scores[mode](firsts, seconds, scoring, threads, out)
+    var keys = List[Int]()
+    for index in range(pairs):
+        if not settled[index]:
+            var length = firsts[index].byte_length() + seconds[index].byte_length()
+            # Longest first (invert length in top bits); tie-break by original index.
+            keys.append(((Int(Int32.MAX) - min(length, Int(Int32.MAX))) << 32) | index)
+    var remaining = len(keys)
+    if remaining == 0:
+        return results^
+    if remaining > 1:
+        sort(keys)
+    var order = List[Int](capacity=remaining)
+    for key in keys:
+        order.append(key & ((1 << 32) - 1))
     var failed = List[Bool](length=pairs, fill=False)
-    var settled_ptr = settled.unsafe_ptr()
     var failed_ptr = failed.unsafe_ptr()
-    var chunks = chunk_count(pairs, threads)
+    var workers = min(max(threads, 1), remaining)
+    var taken = Atomic[Int64](0)
 
-    def score_chunk(chunk: Int) {imm}:
-        """Scores the unsettled pairs of chunk `chunk`, flagging each that raises."""
-        for index in range(pairs * chunk // chunks, pairs * (chunk + 1) // chunks):
-            if settled_ptr[unsafe_offset=index]:
-                continue
-            try:
-                out[unsafe_offset=index] = host_text_score[mode](firsts[index], seconds[index], scoring)
-            except:
-                failed_ptr[unsafe_offset=index] = True
+    def score_worker(
+        slot: Int,
+    ) {mut taken, imm firsts, imm seconds, imm scoring, imm order, imm remaining, imm workers, imm out, imm failed_ptr}:
+        """Dynamically steals unsettled pairs in longest-first order until none remain."""
+        var last = 0
+        while True:
+            var share = next_share(taken, remaining, workers, last)
+            if share[0] >= remaining:
+                return
+            for pos in range(share[0], share[1]):
+                var index = order[pos]
+                try:
+                    out[unsafe_offset=index] = host_text_score[mode](firsts[index], seconds[index], scoring)
+                except:
+                    failed_ptr[unsafe_offset=index] = True
 
-    spread(score_chunk, chunks, max(threads, 1))
+    spread(score_worker, workers, workers)
     for index in range(pairs):
         if failed[index]:
             results[index] = host_text_score[mode](firsts[index], seconds[index], scoring)
@@ -1398,34 +1422,72 @@ def device_batch_scores[
                 scope, first_codes, second_codes, scoring.substitutions, scoring.alphabet_size(), scoring.gaps
             )
     if len(launched) > 0:
-        var tape = PairTape.of(firsts, seconds, launched, scoring.alphabet, placement.threads)
-        var scored = device_scores[mode](
-            scope, tape.codes, tape.starts, scoring.substitutions, scoring.alphabet_size(), scoring.gaps
-        )
-        for slot in range(len(launched)):
-            results[launched[slot]] = scored[slot]
+        # Bucket by power-of-2 row length so a few long pairs do not inflate shared-memory carry_stride
+        # and tank SM occupancy for every short pair in the batch.
+        var buckets = row_buckets(firsts, launched)
+        for b in range(len(buckets)):
+            ref chosen = buckets[b]
+            if len(chosen) == 0:
+                continue
+            var tape: PairTape
+            try:
+                tape = PairTape.of(firsts, seconds, chosen, scoring.alphabet, placement.threads)
+            except err:
+                # Re-raise on the earliest invalid pair in input order.
+                for index in launched:
+                    _ = translate(firsts[index], scoring.alphabet)
+                    _ = translate(seconds[index], scoring.alphabet)
+                raise err
+            var scored = device_scores[mode](
+                scope, tape.codes, tape.starts, scoring.substitutions, scoring.alphabet_size(), scoring.gaps
+            )
+            for slot in range(len(chosen)):
+                results[chosen[slot]] = scored[slot]
     return results^
 
 
-def launch_cuts(firsts: List[String], seconds: List[String], launched: List[Int], largest: Int) -> List[Int]:
-    """Where to cut `launched` into launches, each within the device's `largest` allocation: its pairs' recorded
-    decisions, and their gapped rows at its widest pair's length each. The cuts run from 0 to `len(launched)`,
-    and every launch holds at least one pair. A single launch asked 16 GB at once of a batch of 700,000 short
-    reads, and as much of each pair as one long pair among many short ones needed."""
+def row_buckets(firsts: List[String], launched: List[Int]) -> List[List[Int]]:
+    """Groups `launched` indices by power-of-2 ceiling of `firsts[idx].byte_length()` (64, 128, 256, ...),
+    preserving order within each bucket. Prevents one long pair from sizing shared memory or gapped-row strides
+    for thousands of short pairs."""
+    comptime BUCKETS = 16
+    var buckets = List[List[Int]](capacity=BUCKETS)
+    for _ in range(BUCKETS):
+        buckets.append(List[Int]())
+    for index in launched:
+        var rows = firsts[index].byte_length()
+        var bucket = 0
+        var bound = 64
+        while rows > bound and bucket + 1 < BUCKETS:
+            bound *= 2
+            bucket += 1
+        buckets[bucket].append(index)
+    return buckets^
+
+
+def launch_cuts(firsts: List[String], seconds: List[String], launched: List[Int], budget: Int) -> List[Int]:
+    """Where to cut `launched` into launches whose combined live buffers (packed decisions `changes`, both
+    gapped-row arrays `first_rows` + `second_rows`, sequence tape, and per-pair offsets) stay within `budget`
+    bytes. Cuts run from 0 to `len(launched)` and every launch holds at least one pair."""
     var cuts: List[Int] = [0]
     var recorded = 0
+    var tape_bytes = 0
     var widest = 1
     for slot in range(len(launched)):
         var rows = firsts[launched[slot]].byte_length()
         var columns = seconds[launched[slot]].byte_length()
         var more = launch_bytes(rows, columns)
+        var more_tape = rows + columns + 32
         var wider = max(widest, rows + columns)
         var held = slot - cuts[len(cuts) - 1]
-        if held > 0 and (recorded + more > largest or (held + 1) * wider > largest):
+        var combined = (recorded + more) + 2 * (held + 1) * wider + (tape_bytes + more_tape)
+        if held > 0 and combined > budget:
             cuts.append(slot)
             recorded = 0
+            tape_bytes = 0
             wider = max(rows + columns, 1)
         recorded += more
+        tape_bytes += more_tape
         widest = wider
     cuts.append(len(launched))
     return cuts^
@@ -1437,7 +1499,7 @@ def device_batch_alignments[
     firsts: List[String], seconds: List[String], scoring: Scoring, placement: Placement, stored_cells: Int
 ) raises -> List[GappedAlignment]:
     """An optimal global or local alignment of every pair on the device. Each pair a block can carry and whose
-    decisions fit `stored_cells` joins a batch launch, cut into as many as the device's buffers need (see
+    decisions fit `stored_cells` joins row-bucketed batch launches sized to free GPU memory (see `row_buckets`,
     `launch_cuts`); every other pair is aligned alone (see `device_pair_alignment`)."""
     var pairs = pair_count(firsts, seconds)
     var results = List[GappedAlignment](capacity=pairs)
@@ -1458,18 +1520,40 @@ def device_batch_alignments[
         var first_codes = translate(firsts[index], scoring.alphabet)
         var second_codes = translate(seconds[index], scoring.alphabet)
         results[index] = device_pair_alignment[mode](scope, first_codes, second_codes, scoring, stored_cells, placement)
-    var cuts = launch_cuts(firsts, seconds, launched, scope.specs.largest_allocation)
-    for launch in range(len(cuts) - 1):
-        var chosen = List[Int](launched[cuts[launch] : cuts[launch + 1]])
-        if len(chosen) == 0:
+    if len(launched) == 0:
+        return results^
+    var free = free_memory(scope)
+    var budget = min(scope.specs.largest_allocation, max(free * 3 // 4, 1 << 24))
+    var buckets = row_buckets(firsts, launched)
+    for b in range(len(buckets)):
+        ref bucket = buckets[b]
+        if len(bucket) == 0:
             continue
-        var tape = PairTape.of(firsts, seconds, chosen, scoring.alphabet, placement.threads)
-        var aligned = device_alignments[mode](
-            scope, tape.codes, tape.starts, scoring.substitutions, scoring.alphabet, scoring.gaps
-        )
-        # Moved out rather than copied, last first, as `pop` gives them.
-        for slot in reversed(range(len(chosen))):
-            results[chosen[slot]] = aligned.pop()
+        var cuts = launch_cuts(firsts, seconds, bucket, budget)
+        for launch in range(len(cuts) - 1):
+            var chosen = List[Int](bucket[cuts[launch] : cuts[launch + 1]])
+            if len(chosen) == 0:
+                continue
+            var tape: PairTape
+            try:
+                tape = PairTape.of(firsts, seconds, chosen, scoring.alphabet, placement.threads)
+            except err:
+                for index in launched:
+                    _ = translate(firsts[index], scoring.alphabet)
+                    _ = translate(seconds[index], scoring.alphabet)
+                raise err
+            var aligned = device_alignments[mode](
+                scope,
+                tape.codes,
+                tape.starts,
+                scoring.substitutions,
+                scoring.alphabet,
+                scoring.gaps,
+                placement.threads,
+            )
+            # Moved out rather than copied, last first, as `pop` gives them.
+            for slot in reversed(range(len(chosen))):
+                results[chosen[slot]] = aligned.pop()
     return results^
 
 

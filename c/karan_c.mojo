@@ -35,13 +35,15 @@ from karan import (
     score,
     search,
 )
-from karan.batches import alignments_in_lanes, distances_in_lanes, each_pair, longest_first
+from karan.batches import alignments_in_lanes, capped_distances_texts, distances_in_lanes, longest_first
 from karan.engines import aligned, aligned_within, cost_within, holds_sentinel, spelled_from_lanes
 from karan.cigar import text_of
-from karan.common import spread
+from karan.common import FIRST_SENTINEL, IeeeFloats, SECOND_SENTINEL, spread
+from karan.lane_local import LocalCosts, lane_local_scores
 from karan.gap_affine import KEPT_BYTES
 from karan.search_space import SearchSpace
-from karan.lanes import Texts
+from karan.lanes import SpanTexts, Texts
+from karan.penalties import penalties_of
 
 comptime UNSUPPORTED_SYMBOLS = -1
 """A 0xFE or 0xFF byte, which the wavefront's sentinels are and UTF-8 never holds."""
@@ -577,8 +579,18 @@ def karan_distances(
         return 0
     var workers = workers_for(pairs, threads)
     if workers == 1:
+        var space = SearchSpace()
         distances_part(
-            pairs, references, reference_lengths, queries, query_lengths, wanted_costs, wanted_mode, asked, results
+            pairs,
+            references,
+            reference_lengths,
+            queries,
+            query_lengths,
+            wanted_costs,
+            wanted_mode,
+            asked,
+            results,
+            space,
         )
         return 0
     var job = SharedBatch(
@@ -608,6 +620,7 @@ def distances_part(
     wanted_mode: Mode,
     asked: Options,
     results: MutPointer[Int, MutAnyOrigin],
+    mut space: SearchSpace,
 ):
     """`karan_distances` of `pairs` pairs on the caller's thread alone."""
     var workers = 1
@@ -638,15 +651,15 @@ def distances_part(
         laned[index] = settled[index] and not before[index]
     var laned_ptr = laned.unsafe_ptr()
 
-    def one(index: Int, mut space: SearchSpace) {imm}:
-        """Pair `index`'s least cost or its code, from the lanes where they settled it."""
+    var order = longest_first(pairs, reference_texts, query_texts, workers)
+    for index in order:
         if laned_ptr[unsafe_offset=index]:
             var cost = found_ptr[unsafe_offset=index]
             # Under a cap, a band no alignment fits also leaves nothing within it.
             results[unsafe_offset=index] = cost.value() if cost else (
                 ABOVE_MAX if asked.max_cost >= 0 else OUTSIDE_BAND
             )
-            return
+            continue
         results[unsafe_offset=index] = distance_code(
             references[unsafe_offset=index],
             reference_lengths[unsafe_offset=index],
@@ -657,8 +670,6 @@ def distances_part(
             asked,
             space,
         )
-
-    each_pair(one, longest_first(pairs, reference_texts, query_texts, workers), workers)
 
 
 @export("karan_alignments")
@@ -691,6 +702,7 @@ def karan_alignments(
         return 0
     var workers = workers_for(pairs, threads)
     if workers == 1:
+        var space = SearchSpace()
         alignments_part(
             pairs,
             references,
@@ -702,6 +714,7 @@ def karan_alignments(
             asked,
             alignments,
             statuses,
+            space,
         )
         return 0
     var job = SharedBatch(
@@ -732,6 +745,7 @@ def alignments_part(
     asked: Options,
     alignments: MutPointer[Int, MutAnyOrigin],
     statuses: MutPointer[Int, MutAnyOrigin],
+    mut space: SearchSpace,
 ):
     """`karan_alignments` of `pairs` pairs on the caller's thread alone."""
     var workers = 1
@@ -774,12 +788,12 @@ def alignments_part(
         laned[index] = settled[index] and not before[index]
     var laned_ptr = laned.unsafe_ptr()
 
-    def one(index: Int, mut space: SearchSpace) {imm}:
-        """Pair `index`'s alignment and status, a pair the lanes settled spelled from their path."""
+    var order = longest_first(pairs, reference_texts, query_texts, workers)
+    for index in order:
         if laned_ptr[unsafe_offset=index]:
             if not found_ptr[unsafe_offset=index]:
                 statuses[unsafe_offset=index] = ABOVE_MAX if capped else OUTSIDE_BAND
-                return
+                continue
             var moves = List[UInt8]()
             swap(moves, path_ptr[unsafe_offset=index])
             var spelled = spelled_from_lanes(
@@ -801,7 +815,7 @@ def alignments_part(
                 statuses[unsafe_offset=index] = written(
                     spelled.take(), alignments.unsafe_offset(index * ALIGNMENT_FIELDS)
                 )
-                return
+                continue
         statuses[unsafe_offset=index] = align_into(
             references[unsafe_offset=index],
             reference_lengths[unsafe_offset=index],
@@ -813,8 +827,6 @@ def alignments_part(
             alignments.unsafe_offset(index * ALIGNMENT_FIELDS),
             space,
         )
-
-    each_pair(one, longest_first(pairs, reference_texts, query_texts, workers), workers)
 
 
 comptime DISTANCES = 0
@@ -916,8 +928,8 @@ struct SharedBatch(Movable):
         self.results = Int(results)
         self.statuses = Int(statuses)
 
-    def run(self, chunk: Int):
-        """Chunk `chunk`'s pairs, its own batch."""
+    def run(self, chunk: Int, mut space: SearchSpace):
+        """Chunk `chunk`'s pairs, reusing the worker thread's `SearchSpace`."""
         var first = self.bounds[2 * chunk]
         var pairs = self.bounds[2 * chunk + 1] - first
         if pairs <= 0:
@@ -938,6 +950,7 @@ struct SharedBatch(Movable):
                 self.mode,
                 self.asked,
                 results.unsafe_offset(first),
+                space,
             )
         else:
             alignments_part(
@@ -951,6 +964,7 @@ struct SharedBatch(Movable):
                 self.asked,
                 results.unsafe_offset(first * ALIGNMENT_FIELDS),
                 MutPointer[Int, MutAnyOrigin](unsafe_from_address=self.statuses).unsafe_offset(first),
+                space,
             )
 
 
@@ -959,13 +973,16 @@ comptime Raw = MutPointer[NoneType, MutAnyOrigin]
 
 def batch_worker(argument: Raw) abi("C") -> Raw:
     """A thread's share of a `SharedBatch`: the next chunk until none is left."""
+    var floats = IeeeFloats()
+    var space = SearchSpace()
     ref job = argument.unsafe_bitcast[SharedBatch]()[]
     var chunks = len(job.bounds) // 2
     while True:
         var chunk = Int(job.next.fetch_add(1))
         if chunk >= chunks:
+            _ = floats^
             return argument
-        job.run(chunk)
+        job.run(chunk, space)
 
 
 def shared_out(mut job: SharedBatch, workers: Int):
@@ -1059,17 +1076,16 @@ def karan_search(
     if not asked.band.covers_any():
         # A search takes no band: its hits would come from outside it without a word.
         return INVALID_MODE
-    var texts = List[String](capacity=count)
-    for index in range(count):
-        texts.append(sequence(references[unsafe_offset=index], reference_lengths[unsafe_offset=index]))
     var workers = workers_for(count, threads)
     var weights = List[Int](capacity=count)
     for index in range(count):
         weights.append(reference_lengths[unsafe_offset=index])
     var job = SharedSearch(
         dealt_chunks(weights, workers),
-        texts^,
-        sequence(query, query_length),
+        references,
+        reference_lengths,
+        query,
+        query_length,
         wanted_costs,
         wanted_mode,
         asked.max_cost,
@@ -1112,14 +1128,15 @@ def karan_search(
 
 
 struct SharedSearch(Movable):
-    """`karan_search` dealt out as `SharedBatch` deals a batch: each chunk of the references searched on
-    its own, its hits kept for the merge, which ranks them as one search does; a chunk's best `best` hold
-    every hit of the search's best."""
+    """`karan_search` dealt out as `SharedBatch` deals a batch: each chunk of the references searched directly
+    over the caller's C buffers without copying strings, its hits kept for the merge."""
 
     var bounds: List[Int]
     var next: Atomic[Int64]
-    var texts: List[String]
-    var query: String
+    var references: Int
+    var reference_lengths: Int
+    var query: Int
+    var query_length: Int
     var costs: Costs
     var mode: Mode
     var max_cost: Int
@@ -1132,8 +1149,10 @@ struct SharedSearch(Movable):
     def __init__(
         out self,
         var bounds: List[Int],
-        var texts: List[String],
-        var query: String,
+        references: CSequences,
+        reference_lengths: CInts,
+        query: ImmPointer[UInt8, MutAnyOrigin],
+        query_length: Int,
         costs: Costs,
         mode: Mode,
         max_cost: Int,
@@ -1142,8 +1161,10 @@ struct SharedSearch(Movable):
         var chunks = len(bounds) // 2
         self.bounds = bounds^
         self.next = Atomic[Int64](0)
-        self.texts = texts^
-        self.query = query^
+        self.references = Int(references)
+        self.reference_lengths = Int(reference_lengths)
+        self.query = Int(query)
+        self.query_length = query_length
         self.costs = costs
         self.mode = mode
         self.max_cost = max_cost
@@ -1154,29 +1175,90 @@ struct SharedSearch(Movable):
         self.codes = List[Int](length=chunks, fill=0)
 
     def run(mut self, chunk: Int):
-        """Chunk `chunk`'s references searched, its hits or its code kept."""
-        var part = List[String](capacity=self.bounds[2 * chunk + 1] - self.bounds[2 * chunk])
-        for index in range(self.bounds[2 * chunk], self.bounds[2 * chunk + 1]):
-            part.append(self.texts[index])
+        """Chunk `chunk`'s references searched directly over raw C spans, its hits or error code kept."""
+        var first = self.bounds[2 * chunk]
+        var count = self.bounds[2 * chunk + 1] - first
+        if count <= 0:
+            return
+        var refs = CSequences(unsafe_from_address=self.references).unsafe_offset(first)
+        var ref_lens = CInts(unsafe_from_address=self.reference_lengths).unsafe_offset(first)
+        var q_ptr = ImmPointer[UInt8, MutAnyOrigin](unsafe_from_address=self.query)
+        var q_span = Span(unsafe_ptr=q_ptr, length=self.query_length)
+        var ref_texts = ByteTexts.of(refs, ref_lens)
+        var q_texts = SpanTexts(q_ptr.unsafe_origin_cast[ImmUntrackedOrigin](), self.query_length)
         try:
-            self.hits[chunk] = search(
-                part,
-                self.query,
-                self.costs,
-                self.mode,
-                best=Optional[Int](self.best) if self.best > 0 else None,
-                max_cost=Optional[Int](self.max_cost) if self.max_cost >= 0 else None,
-            )
+            if self.max_cost >= 0 and self.mode.is_scored():
+                raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "a mode with a match score takes no cost cap")
+            var scores = List[Int](length=count, fill=Int.MIN)
+            if self.mode.kind == Mode.SMITH_WATERMAN and self.mode.match_score > 0:
+                _ = penalties_of(self.costs)
+                var found = List[Int32](length=count, fill=0)
+                var settled = List[Bool](length=count, fill=False)
+                _ = lane_local_scores(
+                    count,
+                    ref_texts,
+                    q_texts,
+                    LocalCosts.of(self.costs, self.mode.match_score),
+                    (FIRST_SENTINEL, SECOND_SENTINEL),
+                    1,
+                    found.unsafe_ptr(),
+                    settled.unsafe_ptr(),
+                )
+                for index in range(count):
+                    if settled[index]:
+                        scores[index] = Int(found[index])
+                    else:
+                        scores[index] = score(
+                            Span(unsafe_ptr=refs[unsafe_offset=index], length=ref_lens[unsafe_offset=index]),
+                            q_span,
+                            self.costs,
+                            self.mode,
+                        )
+            elif not self.mode.is_scored():
+                var cap = self.max_cost if self.max_cost >= 0 else Int.MAX
+                var found = capped_distances_texts(
+                    count, ref_texts, q_texts, self.costs, self.mode, Band(), cap, Optional[Int](1)
+                )
+                for index in range(count):
+                    if found[index]:
+                        scores[index] = -found[index].value()
+            else:
+                for index in range(count):
+                    scores[index] = score(
+                        Span(unsafe_ptr=refs[unsafe_offset=index], length=ref_lens[unsafe_offset=index]),
+                        q_span,
+                        self.costs,
+                        self.mode,
+                    )
+            var order = List[Int](capacity=count)
+            for index in range(count):
+                if scores[index] != Int.MIN:
+                    order.append(index)
+
+            def ahead(left: Int, right: Int) {imm scores} -> Bool:
+                if scores[left] != scores[right]:
+                    return scores[left] > scores[right]
+                return left < right
+
+            sort(order, ahead)
+            var kept = min(len(order), self.best) if self.best > 0 else len(order)
+            var chunk_hits = List[Hit](capacity=kept)
+            for rank in range(kept):
+                var idx = order[rank]
+                chunk_hits.append(Hit(idx, scores[idx], None))
+            self.hits[chunk] = chunk_hits^
         except error:
             self.codes[chunk] = failure(error)
 
 
 def search_worker(argument: Raw) abi("C") -> Raw:
     """A thread's share of a `SharedSearch`: the next chunk until none is left."""
+    var floats = IeeeFloats()
     ref job = argument.unsafe_bitcast[SharedSearch]()[]
     var chunks = len(job.bounds) // 2
     while True:
         var chunk = Int(job.next.fetch_add(1))
         if chunk >= chunks:
+            _ = floats^
             return argument
         job.run(chunk)

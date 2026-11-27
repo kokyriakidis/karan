@@ -312,6 +312,21 @@ def band_score_kernel[
         leave()
 
 
+def conditional_unpack_kernel[
+    bits: Int
+](
+    codes: Pointer[UInt32, MutAnyOrigin],
+    letters: Pointer[UInt8, MutAnyOrigin],
+    words: Int32,
+    left_count: Pointer[UInt32, MutAnyOrigin],
+):
+    """Unpacks a chunk's tape only when `band_score_kernel` left at least one unproven pair, avoiding wasted
+    global memory traffic when the bands prove every pair in the chunk."""
+    if left_count[] == 0:
+        return
+    unpack_kernel[bits](codes, letters, words)
+
+
 def leftover_kernel[
     lanes: Int, columns_per_lane: Int, per_word: Int
 ](
@@ -533,12 +548,13 @@ def banded_scores(
                     block_dim=THREADS_PER_BLOCK,
                 )
                 if chosen >= 0 and chunk_words > 0:
-                    scope.context.enqueue_function[unpack_kernel[letter_bits]](
+                    scope.context.enqueue_function[conditional_unpack_kernel[letter_bits]](
                         codes_buffer.create_sub_buffer[DType.uint32](first_word, chunk_words).unsafe_ptr(),
                         letters_buffer.create_sub_buffer[DType.uint8](
                             first_word * per_word, chunk_words * per_word
                         ).unsafe_ptr(),
                         Int32(chunk_words),
+                        count,
                         grid_dim=ceildiv(chunk_words, THREADS_PER_BLOCK),
                         block_dim=THREADS_PER_BLOCK,
                     )

@@ -588,18 +588,18 @@ def best_cut(
     """The cut joining the two halves' last rows best, the first column on a tie: either the path crosses in
     the aligning layer, or a deletion straddles the cut, whose opening both halves charged, one of them
     refunded."""
-    var aligned = NEGATIVE_INFINITY
+    var aligned = Int32.MIN
     var aligned_offset = 0
-    var straddling = NEGATIVE_INFINITY
+    var straddling = Int32.MIN
     var straddling_offset = 0
     var refund = gaps.extend - gaps.open
     for offset in range(width + 1):
         var through = forward_scores[offset] + reverse_scores[width - offset]
-        if through > aligned:
+        if offset == 0 or through > aligned:
             aligned = through
             aligned_offset = offset
         var across = forward_deletes[offset] + reverse_deletes[width - offset] + refund
-        if across > straddling:
+        if offset == 0 or across > straddling:
             straddling = across
             straddling_offset = offset
     return Cut.choosing(aligned, aligned_offset, straddling, straddling_offset)

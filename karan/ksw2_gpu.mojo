@@ -17,6 +17,7 @@ ones, so pairs of up to `MAX_LANE_LENGTH` letters whose scores in their band `sc
 
 from std.atomic import Atomic
 from std.math import ceildiv
+from std.utils.numerics import neg_inf
 from std.sys import is_defined, stderr
 
 from max.gpu import WARP_SIZE, block_idx, lane_id, thread_idx
@@ -405,7 +406,7 @@ def _half_kernel[
     var code = codes.unsafe_offset(Int(code_offsets[unsafe_offset=pair]))
     var steps = Int(warp.max(Int32(n + m)))
     var stride = code_stride(w, K)
-    var ninf = Float16.MIN
+    var ninf = neg_inf[DType.float16]()
     var qe = Float16(q + e)
     var qe2 = Float16(q2 + e2)
     var qh = Float16(q)
@@ -547,7 +548,9 @@ def _half_kernel[
             # (Diagonals past the matrix keep stale scores, which may drift out of fp16's exact range; no cell
             # reads them.)
             var top = valid.select(z, H(ninf)).reduce_max()
-            var high = warp.max(Int32(top) if top > Float16(-30000) else Int32(-30000))
+            var high = Int32(top) if top > Float16(-30000) else Int32(-30000)
+            comptime for delta_shift in range(5):
+                high = max(high, warp.shuffle_xor(high, UInt32(1 << delta_shift)))
             if high != 0 and high != -30000:
                 var shift = H(Float16(high))
                 h_even -= shift
@@ -617,6 +620,14 @@ def gpu_fits(target_length: Int, query_length: Int, band: Int) -> Bool:
     )
 
 
+def half_fits(w: Int, a: Int, b: Int, ambi: Int, q: Int, e: Int, q2: Int, e2: Int) -> Bool:
+    """Whether `_half_kernel` keeps every band cell strictly inside fp16's exact integer range `[-2048, +2048]`
+    between re-centrings."""
+    var step = max(a, max(b, max(ambi, max(e, e2))))
+    var border = min(q + w * e, q2 + w * e2)
+    return border + _RECENTRE * step <= 2000 and max(q + e, q2 + e2) <= 2000
+
+
 struct LanesGpu(Movable):
     """A GPU for `ksw_lanes_gpu`, its buffers kept and grown from call to call."""
 
@@ -637,6 +648,8 @@ struct LanesGpu(Movable):
     """The submitted pairs' numbers (`_SHAPE` a pair), kept for `collect` to launch some again."""
     var host_code_offsets: List[Int64]
     var host_pair_ids: List[Int32]
+    var host_targets: List[UInt8]
+    var host_queries: List[UInt8]
     var scores: List[Int]
     """The submitted pairs' scores: a, b, ambi, q, e, q2, e2 (the cheaper gap piece first)."""
     var run_room: Int
@@ -667,6 +680,8 @@ struct LanesGpu(Movable):
         self.host_shapes = List[Int32]()
         self.host_code_offsets = List[Int64]()
         self.host_pair_ids = List[Int32]()
+        self.host_targets = List[UInt8]()
+        self.host_queries = List[UInt8]()
         self.scores = List[Int]()
         self.run_room = RUN_ROOM
         self.half = False
@@ -759,8 +774,16 @@ def submit(
     gpu.submitted = count
     if count == 0:
         return
-    # Each pair's numbers with the segments' letters end to end (where its CIGAR goes, `_launch` decides).
-    gpu.host_shapes = List[Int32](capacity=count * _SHAPE)
+    if t_total > Int(Int32.MAX) or q_total > Int(Int32.MAX):
+        raise Error("submit: combined target or query bytes pass Int32.MAX")
+    # Stage segments into LanesGpu-owned host buffers so async H2D copies remain valid even if the caller drops
+    # `segments` before `collect`, and coalesce transfers into two contiguous copies.
+    gpu.host_shapes.clear()
+    gpu.host_shapes.reserve(count * _SHAPE)
+    gpu.host_targets.clear()
+    gpu.host_targets.reserve(t_total)
+    gpu.host_queries.clear()
+    gpu.host_queries.reserve(q_total)
     var t_base = 0
     var q_base = 0
     for si in range(len(segments)):
@@ -772,6 +795,8 @@ def submit(
             gpu.host_shapes.append(seg.shapes[5 * p + 3])
             gpu.host_shapes.append(seg.shapes[5 * p + 4])
             gpu.host_shapes.append(0)
+        gpu.host_targets.extend(Span(seg.targets))
+        gpu.host_queries.extend(Span(seg.queries))
         t_base += len(seg.targets)
         q_base += len(seg.queries)
     gpu.host_code_offsets = List[Int64](length=count, fill=0)
@@ -786,20 +811,10 @@ def submit(
         gpu.cigar_places = gpu.context.enqueue_create_buffer[DType.int32](2 * pairs)
         gpu.pair_ids = gpu.context.enqueue_create_buffer[DType.int32](pairs)
     ref ctx = gpu.context
-    t_base = 0
-    q_base = 0
-    for si in range(len(segments)):
-        ref seg = segments[si]
-        if len(seg.targets) > 0:
-            ctx.enqueue_copy(
-                gpu.targets.create_sub_buffer[DType.uint8](t_base, len(seg.targets)), seg.targets.unsafe_ptr()
-            )
-        if len(seg.queries) > 0:
-            ctx.enqueue_copy(
-                gpu.queries.create_sub_buffer[DType.uint8](q_base, len(seg.queries)), seg.queries.unsafe_ptr()
-            )
-        t_base += len(seg.targets)
-        q_base += len(seg.queries)
+    if t_total > 0:
+        ctx.enqueue_copy(gpu.targets.create_sub_buffer[DType.uint8](0, t_total), gpu.host_targets.unsafe_ptr())
+    if q_total > 0:
+        ctx.enqueue_copy(gpu.queries.create_sub_buffer[DType.uint8](0, q_total), gpu.host_queries.unsafe_ptr())
     var all = List[Int](capacity=count)
     for l in range(count):
         all.append(l)
@@ -845,6 +860,21 @@ def _launch(mut gpu: LanesGpu, pairs: List[Int], room: Int) raises:
     budget, each round's pairs by how many diagonals a lane holds, each pair's walk back with room for the less of
     `room` runs and one a letter."""
     var count = len(pairs)
+    var use_half = gpu.half
+    if use_half:
+        var max_w = 0
+        for k in range(count):
+            max_w = max(max_w, Int(gpu.host_shapes[_SHAPE * pairs[k] + 4]))
+        use_half = half_fits(
+            max_w,
+            gpu.scores[0],
+            gpu.scores[1],
+            gpu.scores[2],
+            gpu.scores[3],
+            gpu.scores[4],
+            gpu.scores[5],
+            gpu.scores[6],
+        )
     var code_total = 0
     var code_round = 0
     var round_ends = List[Int]()
@@ -856,7 +886,7 @@ def _launch(mut gpu: LanesGpu, pairs: List[Int], room: Int) raises:
         var w = Int(gpu.host_shapes[_SHAPE * l + 4])
         # Each pair's codes 16-byte aligned, for its lanes' stores of up to 16; a new round when they would pass the
         # budget, its codes from the start of the buffer again.
-        var size = ((n + m) // 2 + 2) * code_stride(w, _group_slots(_group_of(w, gpu.half), gpu.half))
+        var size = ((n + m) // 2 + 2) * code_stride(w, _group_slots(_group_of(w, use_half), use_half))
         code_round = (code_round + 15) // 16 * 16
         if code_round + size > gpu.code_budget and code_round > 0:
             round_ends.append(k)  # this pair starts the next round
@@ -898,10 +928,15 @@ def _launch(mut gpu: LanesGpu, pairs: List[Int], room: Int) raises:
     var round_start = 0
     for rnd in range(len(round_ends)):
         comptime for g in range(_SLOT_CHOICES):
+            var keys = List[Int]()
             for k in range(round_start, round_ends[rnd]):
                 var l = pairs[k]
-                if _group_of(Int(gpu.host_shapes[_SHAPE * l + 4]), gpu.half) == g:
-                    gpu.host_pair_ids.append(Int32(l))
+                if _group_of(Int(gpu.host_shapes[_SHAPE * l + 4]), use_half) == g:
+                    var steps = Int(gpu.host_shapes[_SHAPE * l + 1]) + Int(gpu.host_shapes[_SHAPE * l + 3])
+                    keys.append((steps << 32) | l)
+            sort(keys)
+            for key in keys:
+                gpu.host_pair_ids.append(Int32(key & ((1 << 32) - 1)))
             group_ends.append(len(gpu.host_pair_ids))
         round_start = round_ends[rnd]
     ref ctx = gpu.context
@@ -919,7 +954,7 @@ def _launch(mut gpu: LanesGpu, pairs: List[Int], room: Int) raises:
             var end = group_ends[rnd * _SLOT_CHOICES + g]
             var group = end - start
             if group > 0:
-                if gpu.half:
+                if use_half:
                     _enqueue_group[g, True](ctx, gpu, start, group, room)
                 else:
                     _enqueue_group[g, False](ctx, gpu, start, group, room)

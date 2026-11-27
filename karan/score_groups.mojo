@@ -313,11 +313,100 @@ def grouped_scores[
     gpu_id: Int,
 ) raises -> Optional[List[Int32]]:
     """The named pairs' scores, several pairs a warp (see the module's notes), or None when the widest
-    second sequence among them is wider than any shape spans. A letter outside the alphabet raises as
-    `translate` does, for the first pair in order holding one."""
+    second sequence among them is wider than any shape spans. Partitions mixed-length batches into lane-count
+    tiers (<=128, <=256, <=512 columns) and orders by row length so one long pair never forces 4x fewer pairs
+    per warp or warp tail stalls across the rest of the batch. Raises on the first input-order pair holding an
+    unknown letter."""
     var pairs = len(indices)
     if pairs == 0:
         return None
+    var max_cols = 0
+    var min_cols = Int.MAX
+    var max_rows = 0
+    var min_rows = Int.MAX
+    for slot in range(pairs):
+        var idx = indices[slot]
+        var r = firsts[idx].byte_length()
+        var c = seconds[idx].byte_length()
+        max_cols = max(max_cols, c)
+        min_cols = min(min_cols, c)
+        max_rows = max(max_rows, r)
+        min_rows = min(min_rows, r)
+    if shape_for(max_rows, max_cols) < 0:
+        return None
+    # Fast path: single column tier and uniform-enough row lengths -> run directly with zero reordering overhead.
+    var min_tier = 0 if min_cols <= 128 else (1 if min_cols <= 256 else 2)
+    var max_tier = 0 if max_cols <= 128 else (1 if max_cols <= 256 else 2)
+    if min_tier == max_tier and (pairs <= 32 or max_rows <= min_rows + 16):
+        var failed = List[Bool]()
+        var out = _grouped_scores_tier[mode](
+            scope, firsts, seconds, indices, alphabet, substitutions, scoring, threads, gpu_id, failed
+        )
+        for slot in range(pairs):
+            if failed[slot]:
+                raise_unknown(firsts[indices[slot]], seconds[indices[slot]], alphabet)
+        return out^
+    # Mixed tiers or mixed row lengths: bucket into the 3 lane-width tiers and sort each by row length.
+    var tier_slots = List[List[Int]](capacity=3)
+    for _ in range(3):
+        tier_slots.append(List[Int]())
+    for slot in range(pairs):
+        var c = seconds[indices[slot]].byte_length()
+        var tier = 0 if c <= 128 else (1 if c <= 256 else 2)
+        tier_slots[tier].append(slot)
+    var results = List[Int32](length=pairs, fill=0)
+    var earliest_fail = pairs
+    for tier in range(3):
+        ref slots = tier_slots[tier]
+        var count = len(slots)
+        if count == 0:
+            continue
+        var keys = List[Int](capacity=count)
+        for pos in range(count):
+            var slot = slots[pos]
+            keys.append((firsts[indices[slot]].byte_length() << 32) | slot)
+        sort(keys)
+        var tier_indices = List[Int](capacity=count)
+        var tier_orig = List[Int](capacity=count)
+        for key in keys:
+            var slot = key & ((1 << 32) - 1)
+            tier_orig.append(slot)
+            tier_indices.append(indices[slot])
+        var tier_failed = List[Bool]()
+        var tier_scores = _grouped_scores_tier[mode](
+            scope, firsts, seconds, tier_indices, alphabet, substitutions, scoring, threads, gpu_id, tier_failed
+        )
+        for pos in range(count):
+            var orig = tier_orig[pos]
+            if tier_failed[pos]:
+                earliest_fail = min(earliest_fail, orig)
+            results[orig] = tier_scores[pos]
+    if earliest_fail < pairs:
+        raise_unknown(firsts[indices[earliest_fail]], seconds[indices[earliest_fail]], alphabet)
+    return results^
+
+
+def _grouped_scores_tier[
+    mode: AlignmentMode
+](
+    scope: DeviceScope,
+    firsts: List[String],
+    seconds: List[String],
+    indices: List[Int],
+    alphabet: String,
+    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
+    scoring: AffineGapCosts,
+    threads: Int,
+    gpu_id: Int,
+    mut failed: List[Bool],
+) raises -> List[Int32]:
+    """The named pairs' scores, several pairs a warp (see the module's notes), or None when the widest
+    second sequence among them is wider than any shape spans. A letter outside the alphabet raises as
+    `translate` does, for the first pair in order holding one."""
+    var pairs = len(indices)
+    failed = List[Bool](length=pairs, fill=False)
+    if pairs == 0:
+        return List[Int32]()
     var size = alphabet.byte_length()
     var bits = 2 if size <= 4 else (4 if size <= 16 else 8)
     var per_word = 32 // bits
@@ -364,8 +453,6 @@ def grouped_scores[
         longest_columns = max(longest_columns, measures[3 * stretch + 2])
     begins.append(words)
     var chosen = shape_for(longest_rows, longest_columns)
-    if chosen < 0:
-        return None
 
     var shapes = scope.context.enqueue_create_host_buffer[DType.uint32](3 * pairs)
     var codes = scope.context.enqueue_create_host_buffer[DType.uint32](max(words, 1))
@@ -380,7 +467,6 @@ def grouped_scores[
     var streams = Bool(copies)
     var copier = copies.take() if streams else DeviceContext(device_id=gpu_id)
     var codes_by_byte = code_table(alphabet)
-    var failed = List[Bool](length=pairs, fill=False)
     var tape = codes.unsafe_ptr()
     var places = shapes.unsafe_ptr()
     var flags = failed.unsafe_ptr()
@@ -481,9 +567,6 @@ def grouped_scores[
 
     scope.context.synchronize()
     copier.synchronize()
-    for slot in range(pairs):
-        if failed[slot]:
-            raise_unknown(firsts[indices[slot]], seconds[indices[slot]], alphabet)
     # Back in one copy to page-locked memory, and from there in one more.
     var landed = scope.context.enqueue_create_host_buffer[ScoreDType](pairs)
     scope.context.enqueue_copy(landed, results_buffer)

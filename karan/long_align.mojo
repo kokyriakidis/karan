@@ -42,10 +42,13 @@ minimap2 is looked up by name:
 | `long_align` | `map.c` | `LongAligner`: the stages in order |
 """
 
+from std.atomic import Atomic
+
 from .chaining import SEED_TANDEM, ChainSet, Packed, chain_dp, chain_rmq, stable_sort_by_x
 from .ksw2 import KswBuffers, KswResult
 from .long_fill import align1, align1_inv, gen_mat
-from .errors import AlignmentError
+from .common import next_share, spread, thread_count
+from .errors import AlignmentError, ErrorKind
 from .long_regions import (
     Region,
     est_err,
@@ -354,3 +357,101 @@ struct LongAligner(Movable):
                 )
             )
         return out^
+
+    @staticmethod
+    def align_batch(
+        reference: Span[UInt8, _],
+        queries: List[List[UInt8]],
+        seeds: List[List[Seed]],
+        preset: LongPreset,
+        name_hashes: List[UInt32] = List[UInt32](),
+        repeat_lengths: List[Int] = List[Int](),
+        threads: Int = 1,
+    ) raises AlignmentError -> List[List[LongAlignment]]:
+        """Aligns a batch of long queries against `reference` in parallel across `threads` CPU threads,
+        maintaining byte-for-byte parity with serial `LongAligner.align`.
+
+        Queries are scheduled longest-first (`len(query) + len(seeds)`) with dynamic `next_share` work-stealing,
+        and each worker thread reuses its own `LongAligner` (`KswBuffers` and `KswResult`). If any query raises,
+        the error raised is the earliest one in input order."""
+        preset.check()
+        var count = len(queries)
+        if len(seeds) != count:
+            raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "align_batch: queries and seeds differ in length")
+        if len(name_hashes) != 0 and len(name_hashes) != count:
+            raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "align_batch: name_hashes length mismatch")
+        if len(repeat_lengths) != 0 and len(repeat_lengths) != count:
+            raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "align_batch: repeat_lengths length mismatch")
+        var results = List[List[LongAlignment]](capacity=count)
+        for _ in range(count):
+            results.append(List[LongAlignment]())
+        if count == 0:
+            return results^
+        var workers = thread_count(threads, count)
+        if workers <= 1:
+            var aligner = LongAligner()
+            for index in range(count):
+                var nh = name_hashes[index] if len(name_hashes) > 0 else UInt32(0)
+                var rl = repeat_lengths[index] if len(repeat_lengths) > 0 else 0
+                results[index] = aligner.align(reference, Span(queries[index]), Span(seeds[index]), preset, nh, rl)
+            return results^
+        # Longest-first work-stealing schedule across workers.
+        var keys = List[Int](capacity=count)
+        for index in range(count):
+            var work = min(len(queries[index]) + len(seeds[index]), Int(Int32.MAX))
+            keys.append(((Int(Int32.MAX) - work) << 32) | index)
+        sort(keys)
+        var order = List[Int](capacity=count)
+        for key in keys:
+            order.append(key & ((1 << 32) - 1))
+        var out = results.unsafe_ptr()
+        var failed = List[Bool](length=count, fill=False)
+        var failed_ptr = failed.unsafe_ptr()
+        var taken = Atomic[Int64](0)
+        var has_hashes = len(name_hashes) > 0
+        var has_repeats = len(repeat_lengths) > 0
+
+        def worker(
+            slot: Int,
+        ) {
+            mut taken,
+            imm reference,
+            imm queries,
+            imm seeds,
+            imm preset,
+            imm name_hashes,
+            imm repeat_lengths,
+            imm has_hashes,
+            imm has_repeats,
+            imm order,
+            imm count,
+            imm workers,
+            imm out,
+            imm failed_ptr,
+        }:
+            """Each worker owns one reusable LongAligner and steals reads longest-first."""
+            var aligner = LongAligner()
+            var last = 0
+            while True:
+                var share = next_share(taken, count, workers, last)
+                if share[0] >= count:
+                    return
+                for pos in range(share[0], share[1]):
+                    var index = order[pos]
+                    var nh = name_hashes[index] if has_hashes else UInt32(0)
+                    var rl = repeat_lengths[index] if has_repeats else 0
+                    try:
+                        out[unsafe_offset=index] = aligner.align(
+                            reference, Span(queries[index]), Span(seeds[index]), preset, nh, rl
+                        )
+                    except:
+                        failed_ptr[unsafe_offset=index] = True
+
+        spread(worker, workers, workers)
+        for index in range(count):
+            if failed[index]:
+                var aligner = LongAligner()
+                var nh = name_hashes[index] if has_hashes else UInt32(0)
+                var rl = repeat_lengths[index] if has_repeats else 0
+                results[index] = aligner.align(reference, Span(queries[index]), Span(seeds[index]), preset, nh, rl)
+        return results^

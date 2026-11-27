@@ -254,6 +254,11 @@ struct DeviceScope(Copyable, Movable):
         self.specs = GpuSpecs.of(self.context)
 
 
+def free_memory(scope: DeviceScope) raises -> Int:
+    """Free device memory reported by `scope`'s GPU, in bytes."""
+    return Int(scope.context.get_memory_info()[0])
+
+
 def allocate[dtype: DType](scope: DeviceScope, count: Int) raises -> DeviceBuffer[dtype]:
     """A device buffer of `count` elements, one at least so an empty launch needs no case of its own;
     refused, `SEQUENCE_TOO_LONG`, past the largest buffer the device allocates."""
