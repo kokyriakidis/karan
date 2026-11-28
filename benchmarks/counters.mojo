@@ -103,7 +103,7 @@ struct Counters(Movable):
             var descriptor = self.descriptors[event]
             if descriptor < 0:
                 continue
-            if external_call["read", Int](descriptor, self.buffer.unsafe_ptr(), 24) != 24:
+            if external_call["read", Int](Int32(descriptor), self.buffer.unsafe_ptr().unsafe_bitcast[NoneType](), UInt(24)) != 24:
                 continue
             if self.buffer[2] < self.buffer[1]:
                 self.multiplexed = True

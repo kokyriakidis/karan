@@ -31,7 +31,7 @@ struct SeqFile:
         """The file at `path`, read whole, its first line next."""
         var handle = open(path, "r")
         self.data = handle.read_bytes(getsize(path))
-        handle.close()
+        handle^.close()
         self.at = 0
 
     def line(mut self) -> String:
