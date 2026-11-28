@@ -797,7 +797,7 @@ def test_infix_and_prefix_match_the_dynamic_program() raises:
                     assert_equal(found.query_end, pattern.byte_length())
                     var rows = found.gapped(text, pattern)
                     var part = String(
-                        StringSlice(unsafe_from_utf8=text.as_bytes()[found.reference_start : found.reference_end])
+                        StringSpan(unsafe_from_utf8=text.as_bytes()[found.reference_start : found.reference_end])
                     )
                     assert_equal(rows[0].replace("-", ""), part)
                     assert_equal(rows[1].replace("-", ""), pattern)
@@ -2010,8 +2010,8 @@ def rule_span(
                 least = value
                 end = (i, j)
     # Back from that end alone over both reversed, to the starts.
-    var head = reversed_text(String(StringSlice(unsafe_from_utf8=first.as_bytes()[: end[0]])))
-    var lead = reversed_text(String(StringSlice(unsafe_from_utf8=second.as_bytes()[: end[1]])))
+    var head = reversed_text(String(StringSpan(unsafe_from_utf8=first.as_bytes()[: end[0]])))
+    var lead = reversed_text(String(StringSpan(unsafe_from_utf8=second.as_bytes()[: end[1]])))
     var backward = cost_matrix(head, lead, x, o, e, o2, e2, EndsFree(), band.mirrored(end[0] - end[1]))
     var start = (-1, -1)
     var back_width = end[1] + 1
@@ -2122,8 +2122,8 @@ def test_ties_follow_a_fixed_rule() raises:
             # With free ends the span comes first, by the rule, and the letters between are a global
             # alignment by the same rule: the left one WFA2-lib's trace over both reversed, read back.
             var span = rule_span(first, second, x, o, e, o2, e2, ends, band)
-            var part = reversed_text(String(StringSlice(unsafe_from_utf8=first.as_bytes()[span[0] : span[2]])))
-            var piece = reversed_text(String(StringSlice(unsafe_from_utf8=second.as_bytes()[span[1] : span[3]])))
+            var part = reversed_text(String(StringSpan(unsafe_from_utf8=first.as_bytes()[span[0] : span[2]])))
+            var piece = reversed_text(String(StringSpan(unsafe_from_utf8=second.as_bytes()[span[1] : span[3]])))
             var inner_band = band.shifted(span[0] - span[1]).mirrored(part.byte_length() - piece.byte_length())
             var inner = single_search_cigar[2](
                 part, piece, penalties, EndsFree(), inner_band
@@ -2785,8 +2785,8 @@ def test_traced_extension_is_the_searched_one() raises:
             var found = end_of(head.as_bytes(), lead.as_bytes(), costs, 2)
             if found[0] == 0:
                 continue
-            var a = String(StringSlice(unsafe_from_utf8=head.as_bytes()[: found[1]]))
-            var b = String(StringSlice(unsafe_from_utf8=lead.as_bytes()[: found[2]]))
+            var a = String(StringSpan(unsafe_from_utf8=head.as_bytes()[: found[1]]))
+            var b = String(StringSpan(unsafe_from_utf8=lead.as_bytes()[: found[2]]))
             var traced = traced_extension[2](
                 a.as_bytes(), b.as_bytes(), penalties, True, found[0]
             ) if two else traced_extension[1](a.as_bytes(), b.as_bytes(), penalties, True, found[0])
@@ -2857,9 +2857,9 @@ def test_sam_fields_describe_the_alignment() raises:
         var found = align(reference, query, costs, Mode.INFIX if trial % 3 == 0 else Mode.GLOBAL, eqx=trial % 5 != 0)
         var edits = found.edit_distance(reference, query)
         var part = String(
-            StringSlice(unsafe_from_utf8=reference.as_bytes()[found.reference_start : found.reference_end])
+            StringSpan(unsafe_from_utf8=reference.as_bytes()[found.reference_start : found.reference_end])
         )
-        var piece = String(StringSlice(unsafe_from_utf8=query.as_bytes()[found.query_start : found.query_end]))
+        var piece = String(StringSpan(unsafe_from_utf8=query.as_bytes()[found.query_start : found.query_end]))
         assert_true(edits >= distance(part, piece))
         assert_equal(rebuilt_reference(piece, found.cigar, found.mismatch_string(reference, query)), part)
 
@@ -2977,7 +2977,7 @@ def test_lane_free_ends_match_single_pairs() raises:
             var bytes = reference.as_bytes()
             var start = Int(random_ui64(0, UInt64(len(bytes) // 4)))
             var stop = len(bytes) - Int(random_ui64(0, UInt64(len(bytes) // 4)))
-            var piece = String(StringSlice(unsafe_from_utf8=bytes[start : max(start, stop)]))
+            var piece = String(StringSpan(unsafe_from_utf8=bytes[start : max(start, stop)]))
             queries.append(mutated(piece, [0.0, 0.02, 0.1][trial % 3], 6))
     var modes: List[Mode] = [
         Mode.INFIX,
@@ -3019,7 +3019,7 @@ def test_lane_free_alignments_match_single_pairs() raises:
             var bytes = reference.as_bytes()
             var start = Int(random_ui64(0, UInt64(len(bytes) // 4)))
             var stop = len(bytes) - Int(random_ui64(0, UInt64(len(bytes) // 4)))
-            var piece = String(StringSlice(unsafe_from_utf8=bytes[start : max(start, stop)]))
+            var piece = String(StringSpan(unsafe_from_utf8=bytes[start : max(start, stop)]))
             queries.append(mutated(piece, [0.0, 0.02, 0.1][trial % 3], 6))
     var modes: List[Mode] = [
         Mode.INFIX,
@@ -3104,7 +3104,7 @@ def test_unit_suffixes_take_the_bits_as_the_wavefront_aligns_them() raises:
         references.append(reference)
         var bytes = reference.as_bytes()
         var start = Int(random_ui64(0, UInt64(len(bytes))))
-        var tail = String(StringSlice(unsafe_from_utf8=bytes[start:]))
+        var tail = String(StringSpan(unsafe_from_utf8=bytes[start:]))
         var query = mutated(tail, [0.0, 0.03, 0.15][trial % 3], 4) if trial % 7 != 0 else random_sequence(
             1, 80, DNA_ALPHABET
         )
@@ -3139,7 +3139,7 @@ def test_long_prefixes_find_their_distance() raises:
         var length = [1000, 2000, 3000][trial % 3]
         var source = random_sequence(length + 500, length + 500, DNA_ALPHABET)
         var read = mutated(
-            String(StringSlice(unsafe_from_utf8=source.as_bytes()[0:length])), [0.05, 0.1, 0.2][trial % 3], 6
+            String(StringSpan(unsafe_from_utf8=source.as_bytes()[0:length])), [0.05, 0.1, 0.2][trial % 3], 6
         )
         var swept = distance(source, read, Costs.edit(), Mode.PREFIX)
         # A cap the batch never reaches sends the pair to the wavefront instead (see `api.swept_by_bits`).
@@ -3740,9 +3740,9 @@ def test_memory_budget_keeps_the_cost() raises:
                     whole_pair.cost if not mode.is_scored() else whole_pair.score,
                 )
                 var part = String(
-                    StringSlice(unsafe_from_utf8=reference.as_bytes()[split.reference_start : split.reference_end])
+                    StringSpan(unsafe_from_utf8=reference.as_bytes()[split.reference_start : split.reference_end])
                 )
-                var piece = String(StringSlice(unsafe_from_utf8=query.as_bytes()[split.query_start : split.query_end]))
+                var piece = String(StringSpan(unsafe_from_utf8=query.as_bytes()[split.query_start : split.query_end]))
                 _ = rows_from_cigar(part, piece, split.cigar)
 
 
@@ -4002,7 +4002,7 @@ def rebuilt_reference(query: String, cigar: String, md: String) raises -> String
             index += 1
             if not gap:
                 break
-        letters.append(String(StringSlice(unsafe_from_utf8=bytes[start:index])))
+        letters.append(String(StringSpan(unsafe_from_utf8=bytes[start:index])))
         deleted.append(gap)
     var out = String()
     var row = 0
@@ -4023,7 +4023,7 @@ def rebuilt_reference(query: String, cigar: String, md: String) raises -> String
         else:
             for _ in range(length):
                 if left > 0:
-                    out += String(StringSlice(unsafe_from_utf8=query.as_bytes()[row : row + 1]))
+                    out += String(StringSpan(unsafe_from_utf8=query.as_bytes()[row : row + 1]))
                     left -= 1
                 else:
                     assert_false(deleted[event])
@@ -4520,7 +4520,7 @@ def test_extension_zdrop_on_empty_reference_and_zero_match_score() raises:
 def minimap2_extension(
     reference: String, query: String, a: Int, b: Int, q: Int, e: Int, q2: Int, e2: Int, zdrop: Int, bonus: Int
 ) -> Tuple[Int, Int, Int, List[UInt32]]:
-    """minimap2's extension as minimap2 calls `ksw_extd2`: codes 0 to 3 and the wildcard 4, a match `a` and a
+    """The extension of minimap2, `ksw_extd2` called as minimap2 calls it: codes 0 to 3 and the wildcard 4, a match `a` and a
     mismatch `-b`, its CIGAR from where `ksw_extd2_sse` walks back: the score and the letters of each covered."""
     var codes = List[UInt8](length=256, fill=4)
     codes[ord("A")] = 0

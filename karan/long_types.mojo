@@ -343,7 +343,7 @@ struct LongChain(Copyable, Movable, Writable):
     var primary: Bool
 
 
-def name_hash(name: StringSlice) -> UInt32:
+def name_hash(name: StringSpan) -> UInt32:
     """Minimap2's hash of a query's name (khash's `__ac_X31_hash_string`); passed to `LongAligner.align`, it breaks
     ties among equally scored chains as minimap2 breaks them for a query of that name."""
     var bytes = name.as_bytes()

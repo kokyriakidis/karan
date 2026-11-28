@@ -249,14 +249,14 @@ struct GpuSpecs(ImplicitlyCopyable, TrivialRegisterPassable):
         the same, and not how many blocks run at once: a block's threads over a warp stand in for that,
         which only sets how finely a launch is cut."""
         var largest = Int(context.get_memory_info()[1])
-        var multiprocessors = Int(context.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT))
+        var multiprocessors = Int(context.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT))
         if context.api() == "metal":
-            var per_block = Int(context.get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_BLOCK))
-            var resident = Int(context.get_attribute(DeviceAttribute.MAX_THREADS_PER_BLOCK)) // WARP_SIZE
+            var per_block = Int(context.device().get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_BLOCK))
+            var resident = Int(context.device().get_attribute(DeviceAttribute.MAX_THREADS_PER_BLOCK)) // WARP_SIZE
             return Self(per_block, 0, largest, multiprocessors, resident)
-        var shared = Int(context.get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_MULTIPROCESSOR))
-        var claimable = Int(context.get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_BLOCK_OPTIN))
-        var resident = Int(context.get_attribute(DeviceAttribute.MAX_BLOCKS_PER_MULTIPROCESSOR))
+        var shared = Int(context.device().get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_MULTIPROCESSOR))
+        var claimable = Int(context.device().get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_BLOCK_OPTIN))
+        var resident = Int(context.device().get_attribute(DeviceAttribute.MAX_BLOCKS_PER_MULTIPROCESSOR))
         return Self(shared, shared - claimable, largest, multiprocessors, resident)
 
 

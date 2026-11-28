@@ -221,8 +221,8 @@ def rule_span(model: Model, reference: String, query: String, left: Bool) -> Tup
         (end[0] - end[1]) - model.band_high,
         (end[0] - end[1]) - model.band_low,
     )
-    var head = reversed_bytes(String(StringSlice(unsafe_from_utf8=reference.as_bytes()[: end[0]])))
-    var lead = reversed_bytes(String(StringSlice(unsafe_from_utf8=query.as_bytes()[: end[1]])))
+    var head = reversed_bytes(String(StringSpan(unsafe_from_utf8=reference.as_bytes()[: end[0]])))
+    var lead = reversed_bytes(String(StringSpan(unsafe_from_utf8=query.as_bytes()[: end[1]])))
     var behind = scores(back, head, lead)
     var back_width = end[1] + 1
     var start = (-1, -1)

@@ -191,6 +191,8 @@ Found by six reviews of the package and by running every test and fuzzer with al
 
 ### Quality
 
+- Builds with Mojo 1.3.0.dev2026112705 (`max` 26.8.0.dev2026112705); every answer, the long aligner's PAF and the
+  command line's output byte for byte as on 1.2.0.dev2026102005.
 - Every answer held to a full-matrix oracle by a differential fuzzer (`pixi run fuzz`), over pairs,
   costs, tables, modes, bands, caps, tie rules and memory budgets.
 - WFA2-lib's regression set (`pixi run test-wfa`), byte for byte under `Ties.RIGHT`.

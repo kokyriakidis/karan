@@ -134,9 +134,9 @@ struct ChainSet(Movable):
 
 
 comptime RS_MIN_SIZE = 64
-"""klib's `RS_MIN_SIZE`: a range this short or shorter is insertion-sorted, which keeps equal keys in order."""
+"""The `RS_MIN_SIZE` of klib: a range this short or shorter is insertion-sorted, which keeps equal keys in order."""
 comptime RS_MAX_BITS = 8
-"""klib's `RS_MAX_BITS`: a byte of the key a pass."""
+"""The `RS_MAX_BITS` of klib: a byte of the key a pass."""
 
 
 def _rs_insertsort(a: MutPointer[Packed, _], beg: Int, end: Int):
@@ -199,7 +199,7 @@ def _rs_sort(a: MutPointer[Packed, _], beg: Int, end: Int, n_bits: Int, shift: I
 
 
 def radix_sort_128x(mut a: List[Packed]):
-    """minimap2's `radix_sort_128x` (klib's `KRADIX_SORT_INIT(128x, mm128_t, sort_key_128x, 8)`): `a` by `x`, equal
+    """The `radix_sort_128x` of minimap2 (klib's `KRADIX_SORT_INIT(128x, mm128_t, sort_key_128x, 8)`): `a` by `x`, equal
     keys in the order minimap2 leaves them, which is not their order past `RS_MIN_SIZE` elements."""
     var at = a.unsafe_ptr()
     if len(a) <= RS_MIN_SIZE:

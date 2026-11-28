@@ -52,7 +52,7 @@ struct SeqFile:
         self.at = min(end + 1, length)
         if end - start < 1:
             return String()
-        return String(StringSlice(unsafe_from_utf8=Span(self.data)[start + 1 : end]))
+        return String(StringSpan(unsafe_from_utf8=Span(self.data)[start + 1 : end]))
 
     def next(mut self, mut first: String, mut second: String) -> Bool:
         """The next pair into `first` and `second`, false past the last."""

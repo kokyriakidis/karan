@@ -137,7 +137,7 @@ def cleaned(line: String, path: String) raises -> String:
     return out.upper()
 
 
-def record_name(header: StringSlice, path: String) raises -> String:
+def record_name(header: StringSpan, path: String) raises -> String:
     """A record's name: its header up to the first space or tab, which SAM and PAF take as a field."""
     var words = String(header).split()
     if len(words) == 0:

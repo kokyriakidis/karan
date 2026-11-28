@@ -45,7 +45,7 @@ def reversed_cigar(cigar: String) -> String:
 
 def text_of(bytes: ImmSpan[UInt8, _]) -> String:
     """`bytes` as a sequence's text, whatever they hold: a C caller's bytes need not be UTF-8."""
-    return String(StringSlice(unsafe_from_utf8=bytes))
+    return String(StringSpan(unsafe_from_utf8=bytes))
 
 
 def reversed_text(bytes: ImmSpan[UInt8, _]) -> String:

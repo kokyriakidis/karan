@@ -401,7 +401,7 @@ def reversed_cigar(cigar: String) -> String:
     var bytes = cigar.as_bytes()
     for index in range(len(bytes)):
         if bytes[index] < UInt8(ord("0")) or bytes[index] > UInt8(ord("9")):
-            runs.append(String(StringSlice(unsafe_from_utf8=bytes[start : index + 1])))
+            runs.append(String(StringSpan(unsafe_from_utf8=bytes[start : index + 1])))
             start = index + 1
     var out = String()
     for index in range(len(runs) - 1, -1, -1):
