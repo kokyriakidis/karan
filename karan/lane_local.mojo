@@ -9,7 +9,7 @@ from std.atomic import Atomic
 from std.bit import count_leading_zeros
 from std.math import ceildiv
 
-from .common import next_share, spread
+from .common import next_share, short_workers, spread
 from .lanes import BLOCK, TABLE_ENTRIES, Texts, lanes_of, side_by_side
 from .modes import Costs
 from .substitutions import looked_up
@@ -177,7 +177,7 @@ def local_stage[
     var order = List[Int](capacity=held_pairs)
     if held_pairs > 2048 and workers > 1:
         comptime CLASSES = 8 * 62
-        var stretches = max(min(workers, held_pairs // CLASSES), 1)
+        var stretches = max(min(short_workers(workers), held_pairs // CLASSES), 1)
         var classes = List[Int](unsafe_uninit_length=held_pairs)
         order.resize(unsafe_uninit_length=held_pairs)
         var starts = List[Int](length=stretches * CLASSES, fill=0)
@@ -226,7 +226,7 @@ def local_stage[
     var order_ptr = order.unsafe_ptr()
     var groups = ceildiv(held_pairs, WIDTH)
     var taken = Atomic[Int64](0)
-    var group_workers = min(workers, groups)
+    var group_workers = min(short_workers(workers), groups)
 
     def sweep(
         worker: Int,

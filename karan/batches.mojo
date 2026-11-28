@@ -9,7 +9,7 @@ unit-cost distances (`gpu_distances`). A pair that fails raises, after the rest,
 from std.atomic import Atomic
 from std.bit import count_leading_zeros
 
-from .common import DeviceScope, Placement, next_share, spread, thread_count
+from .common import DeviceScope, Placement, next_share, short_workers, spread, thread_count
 from .device_edit import MAX_PATTERN_WORDS, device_edit_distances
 from .engines import (
     aligned_within,
@@ -41,7 +41,7 @@ def longest_first[R: Texts, Q: Texts](pairs: Int, references: R, queries: Q, wor
     comptime CLASSES = 8 * 62
     # A stretch holds at least as many pairs as there are classes, so summing its counts costs no more
     # than counting them did.
-    var stretches = max(min(workers, pairs // CLASSES), 1)
+    var stretches = max(min(short_workers(workers), pairs // CLASSES), 1)
     var classes = List[Int](capacity=pairs)
     classes.resize(unsafe_uninit_length=pairs)
     var order = List[Int](capacity=pairs)

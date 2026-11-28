@@ -36,6 +36,7 @@ from .common import (
     SymbolDType,
     code_table,
     raise_unknown,
+    short_workers,
     spread,
     translate,
     uniform_matrix,
@@ -306,7 +307,7 @@ struct PairTape(Movable):
         var tape = codes.unsafe_ptr()
         var places = starts.unsafe_ptr()
         var flags = unknown.unsafe_ptr()
-        var shares = max(min(threads, pairs), 1)
+        var shares = max(min(short_workers(threads), pairs), 1)
 
         def write_share(
             share: Int,
@@ -954,10 +955,11 @@ def unsettle(refused: List[Bool], mut settled: List[Bool]):
             settled[index] = False
 
 
-def unknown_letters(firsts: List[String], seconds: List[String], alphabet: String, workers: Int) -> List[Bool]:
-    """Which pairs hold a letter outside `alphabet`, checked over `workers` threads. The lanes skip those, for
-    their own calls to raise as they do."""
+def unknown_letters(firsts: List[String], seconds: List[String], alphabet: String, threads: Int) -> List[Bool]:
+    """Which pairs hold a letter outside `alphabet`, checked over `threads` threads (see `short_workers`). The
+    lanes skip those, for their own calls to raise as they do."""
     var pairs = len(firsts)
+    var workers = short_workers(threads)
     var codes_by_byte = code_table(alphabet)
     var refused = List[Bool](length=pairs, fill=False)
     var flags = refused.unsafe_ptr()
@@ -1148,8 +1150,9 @@ struct CodedBatch(Movable):
     var refused: List[Bool]
 
     @staticmethod
-    def of(firsts: List[String], seconds: List[String], alphabet: String, workers: Int) -> Self:
-        """Every pair in `alphabet`'s codes, translated over `workers` threads."""
+    def of(firsts: List[String], seconds: List[String], alphabet: String, threads: Int) -> Self:
+        """Every pair in `alphabet`'s codes, translated over `threads` threads (see `short_workers`)."""
+        var workers = short_workers(threads)
         var pairs = len(firsts)
         var starts = List[Int](capacity=2 * pairs + 1)
         var total = 0

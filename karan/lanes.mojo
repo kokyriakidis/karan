@@ -56,7 +56,7 @@ from std.atomic import Atomic
 from .ablation import ABLATE_CERTIFIED
 from .cigar import reverse_bytes, reversed_text
 from .substitutions import SHUFFLED_ENTRIES, looked_up
-from .common import next_share, spread
+from .common import next_share, short_workers, spread
 from .wavefront import EndsFree
 from .penalties import ALIGNED, ENTRY_MASK, Penalties, FIRST_GAP, SECOND_GAP, gap_layer, layer_bit
 from .modes import Band, Costs, Mode
@@ -1099,7 +1099,7 @@ def dealt[
     less rows, the batch's order within one; with `whole`, only those both of whose sequences hold a
     letter and whose every diagonal `covering` holds."""
     comptime WIDTH = lanes_of[value]()
-    var stretches = max(min(workers, pairs // WIDTH), 1)
+    var stretches = max(min(short_workers(workers), pairs // WIDTH), 1)
     # Each pair's end diagonal, or `UNHELD_END` for a pair the lanes do not take.
     var ends = List[Int](capacity=pairs)
     ends.resize(unsafe_uninit_length=pairs)
@@ -1251,7 +1251,7 @@ def lane_stage[
     # cache-line false sharing, transferring only its retry buckets once on exit.
     var groups = ceildiv(placed, WIDTH)
     var taken = Atomic[Int64](0)
-    var first_workers = min(workers, groups)
+    var first_workers = min(short_workers(workers), groups)
     var all_retries = List[List[List[Int]]](capacity=first_workers)
     for _ in range(first_workers):
         all_retries.append(List[List[Int]]())
@@ -1348,7 +1348,7 @@ def lane_stage[
     var retry_ptr = retries.unsafe_ptr()
     var retry_groups = ceildiv(unproven, WIDTH)
     var retaken = Atomic[Int64](0)
-    var second_workers = min(workers, retry_groups)
+    var second_workers = min(short_workers(workers), retry_groups)
 
     def second_pass(
         worker: Int,
@@ -1707,7 +1707,7 @@ def lane_alignment_stage[
     var order_ptr = order.unsafe_ptr()
     var groups = ceildiv(placed, WIDTH)
     var taken = Atomic[Int64](0)
-    var first_workers = min(workers, groups)
+    var first_workers = min(short_workers(workers), groups)
     var all_retries = List[List[List[Int]]](capacity=first_workers)
     for _ in range(first_workers):
         all_retries.append(List[List[Int]]())
@@ -1803,7 +1803,7 @@ def lane_alignment_stage[
     var retry_ptr = retries.unsafe_ptr()
     var retry_groups = ceildiv(unproven, WIDTH)
     var retaken = Atomic[Int64](0)
-    var second_workers = min(workers, retry_groups)
+    var second_workers = min(short_workers(workers), retry_groups)
 
     def second_pass(
         worker: Int,

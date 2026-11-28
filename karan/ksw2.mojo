@@ -26,6 +26,7 @@ whose edge moves otherwise than KSW2's reads cells it never computed, and the sc
 """
 
 from std.memory import unsafe_memcpy, unsafe_memset
+from std.sys import simd_width_of
 
 comptime KSW_NEG_INF = -0x40000000
 comptime KSW_EZ_SCORE_ONLY = 0x01
@@ -686,22 +687,10 @@ def ksw_extension_stop(
         return (0, 0, 0)
     var buf = KswBuffers()
     var ez = KswResult()
-    ksw_extd2(
-        query,
-        target,
-        m,
-        mat,
-        q,
-        e,
-        q2,
-        e2,
-        -1,
-        zdrop,
-        end_bonus,
-        KSW_EZ_SCORE_ONLY | KSW_EZ_EXTZ_ONLY | (KSW_EZ_GENERIC_SC if generic else 0),
-        buf,
-        ez,
-    )
+    var flag = KSW_EZ_SCORE_ONLY | KSW_EZ_EXTZ_ONLY | (KSW_EZ_GENERIC_SC if generic else 0)
+    # With no band every vector width gives the same cells (see `ksw_extd2`): the machine's widest.
+    comptime WIDE = max(16, simd_width_of[DType.int8]())
+    ksw_extd2[16, WIDE](query, target, m, mat, q, e, q2, e2, -1, zdrop, end_bonus, flag, buf, ez)
     # As the C's walk back chooses its start (`ksw_extd2_sse`'s end).
     if not ez.zdropped and ez.mqe + end_bonus > ez.max:
         return (ez.mqe, ez.mqe_t + 1, len(query))

@@ -48,6 +48,21 @@ Found by six reviews of the package and by running every test and fuzzer with al
   still growing rather than on each anti-diagonal's best cell at or past the best, so they stopped earlier; an
   empty side now aligns nothing, end bonus or not, as in KSW2. Costs past KSW2's eight-bit cells, deletions
   priced apart and a band keep karan's own search.
+- `Ties.KSW2` on a single extension, local or free-end alignment wrote the span's CIGAR again by KSW2's rule in a
+  sweep of its own (`ksw_ties.ksw_cigar`), 5 to 15 times the search; the span is now aligned as a global alignment is,
+  the wavefront walking KSW2's order itself, `ksw_cigar` left for where it cannot: a 150 bp extension at 1% 22.0 to
+  5.3 µs, a 5 kbp one at 2% 871 to 203. The CIGARs are the same.
+- A batch asked for every core waited 64 to 148 µs a parallel call on the runtime's last thread to start, where all
+  but one took 13 to 33; the batches' short passes (dealing, counting, placing, checking) and the lanes' sweeps now
+  take one core fewer (`short_workers`), the per-pair searches every core: 500 pairs' distances on ten threads 1.0
+  to 0.13 ms, 2,000 1.55 to 0.28, 200,000 25.8 to 21.2; affine alignments keep the tenth core's 6%.
+- `LongAligner` sorted its anchors, chains and regions stably where minimap2's radix sort (klib's `rs_sort`) leaves
+  equal keys in an order of its own past 64 of them; `chaining.radix_sort_128x` is klib's, its order the C's on
+  44 arrays of up to 70,000 tied keys, fed each site's input in minimap2's order. On 2,221 HiFi records of another
+  window two chain scores (`s1`) had differed from minimap2's; now every shared tag of 15,072 records over five
+  windows is minimap2 2.28's. `LongAlignment.dp_max`, PAF's `ms`, is minimap2's `dp_max0`, before
+  `mm_update_dp_max` rescales it, which it had been.
+- An extension with a Z-drop sweeps every cell, as KSW2 with no band does, at the machine's widest vector.
 - On the GPU a lone pair of 1 to 7 million cells came back as another equal alignment than in a batch, a lone
   pair's traceback held to a million cells; every pair is now held to `max_memory`, a lone pair of 1 to 2 kbp
   2 to 3.5 times slower (1.0 to 2.3 ms), alone on a device built for batches.

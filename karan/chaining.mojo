@@ -133,17 +133,79 @@ struct ChainSet(Movable):
         return self.a^
 
 
-def stable_sort_by_x(mut a: List[Packed]):
-    """`radix_sort_128x`: the anchors by `x`, those with equal `x` kept in their order."""
+comptime RS_MIN_SIZE = 64
+"""klib's `RS_MIN_SIZE`: a range this short or shorter is insertion-sorted, which keeps equal keys in order."""
+comptime RS_MAX_BITS = 8
+"""klib's `RS_MAX_BITS`: a byte of the key a pass."""
 
-    var keys = List[Tuple[UInt64, Int]](capacity=len(a))
-    for index in range(len(a)):
-        keys.append((a[index].x, index))
-    sort(Span(keys))
-    var sorted = List[Packed](capacity=len(a))
-    for key in keys:
-        sorted.append(a[key[1]])
-    a = sorted^
+
+def _rs_insertsort(a: MutPointer[Packed, _], beg: Int, end: Int):
+    """klib's `rs_insertsort` over `a[beg:end]` by `x`."""
+    for i in range(beg + 1, end):
+        if a[unsafe_offset=i].x < a[unsafe_offset=i - 1].x:
+            var tmp = a[unsafe_offset=i]
+            var j = i
+            while j > beg and tmp.x < a[unsafe_offset=j - 1].x:
+                a[unsafe_offset=j] = a[unsafe_offset=j - 1]
+                j -= 1
+            a[unsafe_offset=j] = tmp
+
+
+def _rs_sort(a: MutPointer[Packed, _], beg: Int, end: Int, n_bits: Int, shift: Int):
+    """klib's `rs_sort`: an in-place most-significant-digit radix sort of `a[beg:end]` by `x`, `n_bits` a pass
+    from bit `shift` down, each bucket's elements moved by cycles of swaps, which leaves equal keys in an order
+    of its own, then each bucket past `RS_MIN_SIZE` sorted on the next byte and each shorter one by insertion."""
+    var size = 1 << n_bits
+    var m = UInt64(size - 1)
+    var bucket_begin = List[Int](length=size, fill=beg)
+    var bucket_end = List[Int](length=size, fill=beg)
+    var shifted = UInt64(shift)
+    for i in range(beg, end):
+        bucket_end[Int((a[unsafe_offset=i].x >> shifted) & m)] += 1
+    for k in range(1, size):
+        bucket_end[k] += bucket_end[k - 1] - beg
+        bucket_begin[k] = bucket_end[k - 1]
+    var k = 0
+    while k != size:
+        if bucket_begin[k] != bucket_end[k]:
+            var l = Int((a[unsafe_offset=bucket_begin[k]].x >> shifted) & m)
+            if l != k:
+                var tmp = a[unsafe_offset=bucket_begin[k]]
+                while True:
+                    var swap = tmp
+                    tmp = a[unsafe_offset=bucket_begin[l]]
+                    a[unsafe_offset=bucket_begin[l]] = swap
+                    bucket_begin[l] += 1
+                    l = Int((tmp.x >> shifted) & m)
+                    if l == k:
+                        break
+                a[unsafe_offset=bucket_begin[k]] = tmp
+                bucket_begin[k] += 1
+            else:
+                bucket_begin[k] += 1
+        else:
+            k += 1
+    bucket_begin[0] = beg
+    for k2 in range(1, size):
+        bucket_begin[k2] = bucket_end[k2 - 1]
+    if shift > 0:
+        var next = shift - n_bits if shift > n_bits else 0
+        for k2 in range(size):
+            var count = bucket_end[k2] - bucket_begin[k2]
+            if count > RS_MIN_SIZE:
+                _rs_sort(a, bucket_begin[k2], bucket_end[k2], n_bits, next)
+            elif count > 1:
+                _rs_insertsort(a, bucket_begin[k2], bucket_end[k2])
+
+
+def radix_sort_128x(mut a: List[Packed]):
+    """minimap2's `radix_sort_128x` (klib's `KRADIX_SORT_INIT(128x, mm128_t, sort_key_128x, 8)`): `a` by `x`, equal
+    keys in the order minimap2 leaves them, which is not their order past `RS_MIN_SIZE` elements."""
+    var at = a.unsafe_ptr()
+    if len(a) <= RS_MIN_SIZE:
+        _rs_insertsort(at, 0, len(a))
+    else:
+        _rs_sort(at, 0, len(a), RS_MAX_BITS, 7 * RS_MAX_BITS)
 
 
 def chain_backtrack(
@@ -155,18 +217,18 @@ def chain_backtrack(
     var n = len(f)
     var u = List[UInt64]()
     var v = List[Int]()
-    var z = List[Tuple[Int32, Int]]()
+    var z = List[Packed]()
     for i in range(n):
         if f[i] >= min_sc:
-            z.append((f[i], i))
+            z.append(Packed(UInt64(Int(f[i])), UInt64(i)))
     if len(z) == 0:
         return (u^, v^)
 
-    sort(Span(z))
+    radix_sort_128x(z)
     for i in range(n):
         t[i] = 0
     for k in range(len(z) - 1, -1, -1):
-        var top = z[k][1]
+        var top = Int(z[k].y)
         if t[top] != 0:
             continue
         var n_v0 = len(v)
@@ -179,7 +241,7 @@ def chain_backtrack(
             t[i] = 2
             i = p[i]
             end_i = i
-            var s = z[k][0] if i < 0 else z[k][0] - f[i]
+            var s = Int32(Int(z[k].x)) if i < 0 else Int32(Int(z[k].x)) - f[i]
             if s > max_s:
                 max_s = s
                 max_i = i
@@ -197,7 +259,7 @@ def chain_backtrack(
             v.append(i)
             t[i] = 1
             i = p[i]
-        var sc = z[k][0] if i < 0 else z[k][0] - f[i]
+        var sc = Int32(Int(z[k].x)) if i < 0 else Int32(Int(z[k].x)) - f[i]
         var count = len(v) - n_v0
         if sc >= min_sc and count > 0 and count >= min_cnt:
             u.append(UInt64(Int(sc)) << 32 | UInt64(count))
@@ -218,14 +280,14 @@ def compact(u: List[UInt64], v: List[Int], a: List[Packed]) -> ChainSet:
         for j in range(ni):
             b.append(a[v[k + (ni - j - 1)]])
         k += ni
-    var w = List[Tuple[UInt64, Int]](capacity=len(u))
+    var w = List[Packed](capacity=len(u))
     for i in range(len(u)):
-        w.append((b[starts[i]].x, i))
+        w.append(Packed(b[starts[i]].x, UInt64(starts[i]) << 32 | UInt64(i)))
 
-    sort(Span(w))
+    radix_sort_128x(w)
     var out = ChainSet(List[Packed](capacity=len(b)), List[UInt64](capacity=len(u)))
     for entry in w:
-        var j = entry[1]
+        var j = Int(entry.y & 0xFFFFFFFF)
         out.u.append(u[j])
         var ni = Int(u[j] & 0xFFFFFFFF)
         for index in range(starts[j], starts[j] + ni):
@@ -248,7 +310,7 @@ def chain_dp(
     """`mg_lchain_dp` for one segment, not spliced: each anchor's best predecessor among the `max_iter` before it
     within `max_dist_x` on the reference, the look stopped after `max_skip` that only rejoin a chain already reaching
     this anchor, and the best-scoring anchor in range tried as well; then the chains backtracked and compacted.
-    `a` must be sorted by `x` (`stable_sort_by_x`)."""
+    `a` must be sorted by `x` (`radix_sort_128x`)."""
     var n = len(a)
     if n == 0:
         return ChainSet(List[Packed](), List[UInt64]())

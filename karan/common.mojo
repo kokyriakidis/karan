@@ -151,6 +151,14 @@ def thread_count(asked: Int, items: Int) -> Int:
     return max(min(asked, items, hardware_threads()), 1)
 
 
+def short_workers(workers: Int) -> Int:
+    """Workers for a short pass over a batch, counting, placing, packing or checking its pairs: one fewer than the
+    machine runs, when asked for all. The runtime's pool starts the last of its threads late, while the caller
+    waits on its own, so a call on every core took 64 to 148 µs where one on all but one took 13 to 33 (10 cores);
+    a pass this short gains nothing from the last core, which the sweeps keep."""
+    return max(min(workers, hardware_threads() - 1), 1)
+
+
 def hardware_threads() -> Int:
     """The threads this process may run on at once. On Linux its affinity mask, which a scheduler or a
     container narrows, counts them; elsewhere the logical cores, `sched_getaffinity` being Linux's alone."""

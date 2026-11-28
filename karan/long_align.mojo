@@ -44,7 +44,7 @@ minimap2 is looked up by name:
 
 from std.atomic import Atomic
 
-from .chaining import SEED_TANDEM, ChainSet, Packed, chain_dp, chain_rmq, stable_sort_by_x
+from .chaining import SEED_TANDEM, ChainSet, Packed, chain_dp, chain_rmq, radix_sort_128x
 from .ksw2 import KswBuffers, KswResult
 from .long_fill import align1, align1_inv, gen_mat
 from .common import next_share, spread, thread_count
@@ -111,11 +111,16 @@ def chain_seeds(
 ):
     """Minimap2's `mm_map_frag` up to its alignment: the seeds chained, re-chained across long gaps, the chains
     ranked, primaries chosen, and secondaries on the other strand filtered by divergence."""
-    var keys = List[Tuple[UInt64, Int, Int]](capacity=len(seeds))
+    # collect_seed_hits' input: the query's minimizers by position, each one's hits in the index's order, by
+    # reference position; then minimap2's radix sort by x, which orders equal ones its own way.
+    var input_order = List[Tuple[Int, Int, Int]](capacity=len(seeds))
+    for index in range(len(seeds)):
+        input_order.append((seeds[index].query, seeds[index].reference, index))
+    sort(Span(input_order))
     var packed = List[Packed](capacity=len(seeds))
     var mini = List[UInt64](capacity=len(seeds))
-    for index in range(len(seeds)):
-        var s = seeds[index]
+    for entry in input_order:
+        var s = seeds[entry[2]]
         var span = UInt64(s.span & 0xFF)
         var x = UInt64(s.reference + s.span - 1)
         var y = span << 32
@@ -126,16 +131,11 @@ def chain_seeds(
             y |= UInt64(s.query + s.span - 1)
         if s.tandem:
             y |= SEED_TANDEM
-        keys.append((x, s.query, index))
         packed.append(Packed(x, y))
         mini.append(span << 32 | UInt64(s.query + s.span - 1))
 
-    # collect_seed_hits' order: by x, then the query minimizer's order (tuples sort field by field).
-
-    sort(Span(keys))
-    a.clear()
-    for key in keys:
-        a.append(packed[key[2]])
+    radix_sort_128x(packed)
+    a = packed^
 
     # The query's seeded minimizers, by position, once each (mm_collect_matches' mini_pos).
     def by_pos(left: UInt64, right: UInt64) -> Bool:
@@ -187,7 +187,7 @@ def chain_seeds(
         var st = Int(chains.a[0].query_end())
         var en = Int(chains.a[Int(chains.u[0] & 0xFFFFFFFF) - 1].query_end())
         if qlen - (en - st) > preset.rmq_rescue_size or Float32(en - st) > Float32(qlen) * preset.rmq_rescue_ratio:
-            stable_sort_by_x(chains.a)
+            radix_sort_128x(chains.a)
             chains = chain_rmq(
                 Int32(preset.max_gap),
                 Int32(preset.rmq_inner_dist),
@@ -347,7 +347,7 @@ struct LongAligner(Movable):
                     r.score,
                     r.subsc,
                     r.dp_score,
-                    r.dp_max,
+                    r.dp_max0,
                     r.mapq,
                     r.mlen,
                     r.blen,

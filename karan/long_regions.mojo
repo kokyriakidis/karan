@@ -9,7 +9,7 @@ that each function reads against its namesake.
 
 from std.math import log, pow
 
-from .chaining import ChainSet, Packed, mg_log2
+from .chaining import ChainSet, Packed, mg_log2, radix_sort_128x
 from .long_types import CIGAR_DELETION, CIGAR_INSERTION, CIGAR_MATCH, LONG_TRACE, LongPreset, trace
 
 comptime PARENT_UNSET = -1
@@ -171,34 +171,27 @@ def set_coor(mut r: Region, qlen: Int, a: List[Packed]):
 
 def gen_regs(hash: UInt32, qlen: Int, chains: ChainSet) -> List[Region]:
     """`mm_gen_regs`: one region a chain, by score, ties by the hash of the query and the chain's first anchor."""
-    var z = List[Tuple[UInt64, UInt64]](capacity=len(chains.u))
+    var z = List[Packed](capacity=len(chains.u))
     var k = 0
     for i in range(len(chains.u)):
         var h = hash64((hash64(chains.a[k].x) + hash64(chains.a[k].y)) ^ UInt64(hash)) & 0xFFFFFFFF
         var cnt = Int(chains.u[i] & 0xFFFFFFFF)
-        z.append((chains.u[i] ^ h, UInt64(k) << 32 | UInt64(cnt)))
+        z.append(Packed(chains.u[i] ^ h, UInt64(k) << 32 | UInt64(cnt)))
         k += cnt
 
-    # A stable sort by x, then the order reversed: larger first, among equals the later one first.
-    var order = List[Int](capacity=len(z))
-    for i in range(len(z)):
-        order.append(i)
-
-    def ahead(left: Int, right: Int) {imm z} -> Bool:
-        return z[left][0] > z[right][0] or (z[left][0] == z[right][0] and left > right)
-
-    sort(Span(order), ahead)
+    # minimap2's radix sort by x, then the order reversed: larger first.
+    radix_sort_128x(z)
     var regs = List[Region](capacity=len(z))
-    for i in range(len(order)):
-        var entry = z[order[i]]
+    for i in range(len(z)):
+        var entry = z[len(z) - 1 - i]
         var r = Region()
         r.id = i
         r.parent = PARENT_UNSET
-        r.score = Int(entry[0] >> 32)
+        r.score = Int(entry.x >> 32)
         r.score0 = r.score
-        r.hash = UInt32(entry[0] & 0xFFFFFFFF)
-        r.cnt = Int(entry[1] & 0xFFFFFFFF)
-        r.as_ = Int(entry[1] >> 32)
+        r.hash = UInt32(entry.x & 0xFFFFFFFF)
+        r.cnt = Int(entry.y & 0xFFFFFFFF)
+        r.as_ = Int(entry.y >> 32)
         r.div = -1.0
         set_coor(r, qlen, chains.a)
         regs.append(r^)
@@ -536,19 +529,17 @@ def update_dp_max(qlen: Int, mut regs: List[Region], frac: Float32, a: Int, b: I
 def hit_sort(mut regs: List[Region]):
     """`mm_hit_sort`: empty regions dropped, the rest by alignment score (chain score if unaligned), ties by hash,
     larger first and among equals the later first."""
-    var keys = List[Tuple[UInt64, Int]](capacity=len(regs))
+    var keys = List[Packed](capacity=len(regs))
     for i in range(len(regs)):
         if regs[i].inv or regs[i].cnt > 0:
             var score = regs[i].dp_max if regs[i].has_p else regs[i].score
-            keys.append((UInt64(score) << 32 | UInt64(regs[i].hash), i))
+            keys.append(Packed(UInt64(score) << 32 | UInt64(regs[i].hash), UInt64(i)))
 
-    def ahead(left: Tuple[UInt64, Int], right: Tuple[UInt64, Int]) -> Bool:
-        return left[0] > right[0] or (left[0] == right[0] and left[1] > right[1])
-
-    sort(Span(keys), ahead)
+    # minimap2's radix sort by x, read back from the end: larger first.
+    radix_sort_128x(keys)
     var sorted = List[Region](capacity=len(keys))
-    for key in keys:
-        sorted.append(regs[key[1]].copy())
+    for index in range(len(keys) - 1, -1, -1):
+        sorted.append(regs[Int(keys[index].y)].copy())
     regs = sorted^
 
 
@@ -608,12 +599,13 @@ def set_mapq(mut regs: List[Region], min_chain_sc: Int, match_sc: Int, rep_len: 
             any_inv = True
     if not any_inv:
         return
-    var aux = List[Tuple[Int, Int]]()
+    # One reference: `rid << 32 | rs` is `rs`, which minimap2's radix sort orders.
+    var aux = List[Packed]()
     for i in range(len(regs)):
         if regs[i].parent == i or regs[i].parent < 0:
-            aux.append((regs[i].rs, i))
+            aux.append(Packed(UInt64(regs[i].rs), UInt64(i)))
 
-    sort(Span(aux))
+    radix_sort_128x(aux)
     for i in range(1, len(aux) - 1):
-        if regs[aux[i][1]].inv:
-            regs[aux[i][1]].mapq = min(regs[aux[i - 1][1]].mapq, regs[aux[i + 1][1]].mapq)
+        if regs[Int(aux[i].y)].inv:
+            regs[Int(aux[i].y)].mapq = min(regs[Int(aux[i - 1].y)].mapq, regs[Int(aux[i + 1].y)].mapq)

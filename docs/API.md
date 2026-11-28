@@ -1130,7 +1130,9 @@ where minimap2 does, found by minimap2's own extension (`ksw2.ksw_extension_stop
 anti-diagonal, the search gives up once one's best cell, lying at or past the best so far in both
 sequences, scores more than `zdrop`, plus a gap extension a diagonal between them, below that best,
 and the best stop it found stands: a heuristic, faster on a seed whose read turns to noise, which
-may miss a better stop past a divergent stretch. An empty side aligns nothing, as in KSW2. Costs
+may miss a better stop past a divergent stretch. An empty side aligns nothing, as in KSW2. Like KSW2 with
+no band, it sweeps every cell of the two sequences, where an extension without a Z-drop grows with its
+cost: 21 µs for 150 letters at 1%, 5 ms for 5,000 at 2% (xaros), against 4 and 0.2. Costs
 past KSW2's eight-bit cells (a match's reward and a gap's opening letter together past 127),
 deletions priced apart, or a band take karan's own search, which gives up once every alignment
 still growing has fallen so far.

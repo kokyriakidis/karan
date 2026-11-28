@@ -38,7 +38,7 @@ from karan import (
 from karan.batches import alignments_in_lanes, capped_distances_texts, distances_in_lanes, longest_first
 from karan.engines import aligned, aligned_within, cost_within, holds_sentinel, spelled_from_lanes
 from karan.cigar import text_of
-from karan.common import FIRST_SENTINEL, IeeeFloats, SECOND_SENTINEL, spread
+from karan.common import FIRST_SENTINEL, IeeeFloats, SECOND_SENTINEL, short_workers, spread
 from karan.lane_local import LocalCosts, lane_local_scores
 from karan.gap_affine import KEPT_BYTES
 from karan.search_space import SearchSpace
@@ -526,10 +526,11 @@ def refused_pairs(
     reference_lengths: CInts,
     queries: CSequences,
     query_lengths: CInts,
-    workers: Int,
+    threads: Int,
 ) -> List[Bool]:
-    """Which pairs the library refuses (see `pair_code`), on `workers` threads: the lanes leave them, and
-    each is answered with its own code."""
+    """Which pairs the library refuses (see `pair_code`), on `threads` threads (see `short_workers`): the lanes
+    leave them, and each is answered with its own code."""
+    var workers = short_workers(threads)
     var refused = List[Bool](length=max(pairs, 1), fill=False)
     var refused_ptr = refused.unsafe_ptr()
 

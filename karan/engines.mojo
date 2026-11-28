@@ -298,7 +298,7 @@ def aligned_within(
         var walked = False
         var found = least_costly(reference, query, costs, mode, band, max_cost, ties, eqx, limit, space, walked, runs)
         if ties == Ties.KSW2 and not walked:
-            ksw_rewrite(found, reference, query, costs, eqx, runs, space.ties, band, max_bytes=limit * KEPT_BYTES)
+            ksw_rewrite(found, reference, query, costs, eqx, runs, space, band, max_bytes=limit * KEPT_BYTES)
         if runs:
             as_runs(found)
         return found^
@@ -317,7 +317,7 @@ def aligned_within(
             rewarded_costs(costs, mode.match_score),
             eqx,
             runs,
-            space.ties,
+            space,
             band,
             mode.match_score,
             mode.kind == Mode.EXTENSION and mode.anchor == Anchor.END,
@@ -355,16 +355,17 @@ def ksw_rewrite(
     costs: Costs,
     eqx: Bool,
     runs: Bool,
-    mut buf: TieBuffers,
+    mut space: SearchSpace,
     band: Band = Band(),
     reward: Int = 0,
     from_end: Bool = False,
     max_bytes: Int = DEFAULT_MAX_MEMORY,
 ):
-    """An alignment's CIGAR written again by KSW2's rule (`Ties.KSW2`, `ksw_ties.ksw_cigar`) over the same span,
-    guided by the path it holds and inside `band`: the same cost (or with a match `reward` the same score, its
-    cost then the reward's matches less it), the one equal alignment KSW2 picks; left as it is where the cells
-    to sweep would take more than `max_bytes`."""
+    """An alignment's CIGAR written again by KSW2's rule (`Ties.KSW2`) over the same span inside `band`: the same
+    cost (or with a match `reward` the same score, its cost then the reward's matches less it), the one equal
+    alignment KSW2 picks. The span aligned globally walks it where its search can (see `least_costly`), as one
+    global alignment does, `costs` already folding the reward in; else `ksw_ties.ksw_cigar` sweeps it, guided by
+    the path it holds, left as it is where the cells to sweep would take more than `max_bytes`."""
     if found.reference_end <= found.reference_start and found.query_end <= found.query_start:
         return
     var guide = found.runs.copy() if len(found.runs) > 0 else runs_of(found.cigar)
@@ -382,16 +383,35 @@ def ksw_rewrite(
         var shift = found.reference_start - found.query_start
         low = band.low - shift
         high = band.high - shift
-    var written = ksw_cigar(
-        reference[found.reference_start : found.reference_end],
-        query[found.query_start : found.query_end],
-        costs,
-        Span(guide),
-        buf,
-        low,
-        high,
-        max_bytes=max_bytes,
-    )
+    var first = reference[found.reference_start : found.reference_end]
+    var second = query[found.query_start : found.query_end]
+    # The span's cost as `costs` price it: with a reward folded in, the reward's letters less twice the score.
+    var span_cost = reward * (n + m) - 2 * found.score if reward > 0 else found.cost
+    var written = List[UInt64]()
+    var walked = False
+    try:
+        var whole = least_costly(
+            first,
+            second,
+            costs,
+            Mode.GLOBAL,
+            Band(low, high),
+            Int.MAX,
+            Ties.KSW2,
+            True,
+            max_bytes // KEPT_BYTES,
+            space,
+            walked,
+            True,
+        )
+        if walked and aligned(whole) and whole.cost == span_cost:
+            written = whole.runs.copy() if len(whole.runs) > 0 else runs_of(whole.cigar)
+        else:
+            walked = False
+    except:
+        walked = False
+    if not walked:
+        written = ksw_cigar(first, second, costs, Span(guide), space.ties, low, high, max_bytes=max_bytes)
     if reward > 0:
         var matches = 0
         for r in written:
@@ -942,7 +962,7 @@ def spelled_from_lanes(
             rewarded_costs(costs, mode.match_score) if mode.is_scored() else costs,
             eqx,
             False,
-            space.ties,
+            space,
             band,
             mode.match_score if mode.is_scored() else 0,
             mode.kind == Mode.EXTENSION and mode.anchor == Anchor.END,
