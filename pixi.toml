@@ -13,8 +13,8 @@ version = "0.1.0"
 [dependencies]
 # Pinned to one nightly, the one sporos and plegma build with, so the three link into one program. Move it on purpose,
 # rebuild and test.
-max = "==26.7.0.dev2026102005"
-mojo = "==1.2.0.dev2026102005"
+max = "==26.8.0.dev2026112705"
+mojo = "==1.3.0.dev2026112705"
 
 [tasks]
 # `mojo build -o` writes into a directory but will not create one.

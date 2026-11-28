@@ -657,7 +657,7 @@ struct Untallied(Tallying):
         return String()
 
 
-comptime Tally: Tallying = Tallied if PROBES else Untallied
+comptime Tally = Tallied if PROBES else Untallied
 """One pair's probes as the library carries them, in each `Aligner`'s space (see `EditSpace`): `Tallied` in a
 build with probes, `Untallied`, no bytes and no work, in any other."""
 

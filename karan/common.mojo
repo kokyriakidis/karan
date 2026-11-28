@@ -263,7 +263,7 @@ struct GpuSpecs(ImplicitlyCopyable, TrivialRegisterPassable):
 struct DeviceScope(Copyable, Movable):
     """A GPU opened for a call, with its specs, read once."""
 
-    var context: DeviceContext
+    var context: DeviceContext[]
     var specs: GpuSpecs
 
     def __init__(out self, gpu_id: Int) raises:

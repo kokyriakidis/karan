@@ -286,7 +286,7 @@ struct Chunks(Movable):
         self.bounds.append(pairs)
 
 
-def copy_stream(gpu_id: Int) raises -> Optional[DeviceContext]:
+def copy_stream(gpu_id: Int) raises -> Optional[DeviceContext[]]:
     """A second context on device `gpu_id`, a second stream for the copies: each chunk crosses the bus
     there while the kernels score the chunk before. None on a device whose driver has no streams to
     offer (Metal's), whose copies go on the kernels' own stream, in order."""

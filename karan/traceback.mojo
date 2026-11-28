@@ -22,7 +22,7 @@ from .probes import (
     RECOMPUTE_WINDOWS,
     RECOMPUTE_WORD_COLUMNS,
     RECOMPUTED_SEGMENTS,
-    Tally,
+    Tallying,
 )
 from .slides import GATHERED_SLIDES, LANES, gathered_slides, slide
 from .bit_parallel import (
@@ -633,7 +633,7 @@ struct TileTracer(Movable):
         self.column = first_column
         self.row = left
 
-    def tally_into(self, mut tally: Tally):
+    def tally_into[T: Tallying](self, mut tally: T):
         """Its probes into `tally` (see `probes`)."""
         tally.add(FORWARD_SEGMENTS, self.probe.get(TRACED_FORWARD))
         tally.add(RECOMPUTED_SEGMENTS, self.probe.get(TRACED_RECOMPUTED))

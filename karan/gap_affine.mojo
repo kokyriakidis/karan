@@ -995,15 +995,15 @@ def walk_ksw2[pieces: Int](mut search: Wavefront[pieces], cost: Int, mut moves: 
     fronts (see `ksw2_trace`), and marks the search `walked`; should the fronts fail it, WFA2-lib's path
     instead, unmarked, for the caller to write again."""
     var start = len(moves)
-    var guard = LINE_GUARD
+    var lead = LINE_GUARD
     if ksw2_trace[pieces](
         search.history,
         search.penalties,
         cost,
         search.columns,
         search.rows,
-        search.first.unsafe_ptr().unsafe_offset(guard),
-        search.second.unsafe_ptr().unsafe_offset(guard),
+        search.first.unsafe_ptr().unsafe_offset(lead),
+        search.second.unsafe_ptr().unsafe_offset(lead),
         moves,
     ):
         search.walked = True

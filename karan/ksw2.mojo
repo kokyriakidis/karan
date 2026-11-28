@@ -337,10 +337,10 @@ def ksw_extd2[
     while k < qlen:
         qr[unsafe_offset=qlen - 1 - k] = qp[unsafe_offset=k]
         k += 1
-    var h = buf.h.unsafe_ptr()
     if not approx_max:
         _resize(buf.h, tlen_ * L + 16, Int32(0))
-        h = buf.h.unsafe_ptr()
+    var h = buf.h.unsafe_ptr()
+    if not approx_max:
         var neg16 = SIMD[DType.int32, 16](Int32(KSW_NEG_INF))
         var hk = 0
         while hk + 16 <= tlen_ * L:

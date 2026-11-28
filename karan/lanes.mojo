@@ -49,7 +49,6 @@ traceback sweeps each stretch between two again, from the last, keeping its flag
 from std.bit import count_leading_zeros
 from std.math import ceildiv
 from std.memory import bitcast
-from std.utils import IndexList
 from std.sys import llvm_intrinsic, simd_width_of, size_of
 from std.atomic import Atomic
 
@@ -502,23 +501,23 @@ comptime BLOCK = 8
 """Positions laid side by side at once: a lane's eight letters are one 64-bit load."""
 
 
-def byte_order() -> IndexList[64]:
+def byte_order() -> Array[SIMDLength, 64]:
     """An 8 by 8 transpose of bytes inside 64: eight lanes' eight letters in, eight positions' out."""
-    var mask = IndexList[64]()
+    var mask = Array[SIMDLength, 64](fill=0)
     for position in range(BLOCK):
         for lane in range(8):
             mask[position * 8 + lane] = lane * BLOCK + position
-    return mask
+    return mask^
 
 
-def word_order[groups: Int]() -> IndexList[groups * BLOCK]:
+def word_order[groups: Int]() -> Array[SIMDLength, groups * BLOCK]:
     """Words of `groups` groups of eight lanes, a group's eight positions in turn, to each position's
     words, a group's after another."""
-    var mask = IndexList[groups * BLOCK]()
+    var mask = Array[SIMDLength, groups * BLOCK](fill=0)
     for position in range(BLOCK):
         for group in range(groups):
             mask[position * groups + group] = group * BLOCK + position
-    return mask
+    return mask^
 
 
 def side_by_side[
@@ -699,7 +698,9 @@ def pieced_band_costs[
     var found = Lanes(FAR)
     if space.free:
         space.found_diagonals = SIMD[DType.int16, lanes_of[value]()](0)
-        ends_reached[value](space, low, high, 0, found)
+        var diagonals = space.found_diagonals
+        ends_reached[value](space, low, high, 0, found, diagonals)
+        space.found_diagonals = diagonals
         swept[value, pieces, False, True, tabled](space, low, high, costs, 0, space.rows, found)
         return found
     for lane in range(len(space.members)):
@@ -823,12 +824,20 @@ def band_flags[value: DType](mut space: LaneSpace[value], low: Int, high: Int, c
 
 def ends_reached[
     value: DType
-](mut space: LaneSpace[value], low: Int, high: Int, row: Int, mut found: SIMD[value, lanes_of[value]()]):
+](
+    space: LaneSpace[value],
+    low: Int,
+    high: Int,
+    row: Int,
+    mut found: SIMD[value, lanes_of[value]()],
+    mut found_diagonals: SIMD[DType.int16, lanes_of[value]()],
+):
     """Lowers each lane's `found` to its cells on row `row` an alignment may end on: its last column, on
     a row its free reference letters reach, and on its last row, every column its free query letters do;
     inside the band. The last columns a column at a time, every lane ending on it at once. Each lane's
-    `space.found_diagonals` follows the cell, of those at its least cost the one on the lowest diagonal,
-    or with `space.lowest_end` off the highest."""
+    `found_diagonals` (`space.found_diagonals`, passed apart so the caller's pointers into `space` stay
+    valid) follows the cell, of those at its least cost the one on the lowest diagonal, or with
+    `space.lowest_end` off the highest."""
     comptime WIDTH = lanes_of[value]()
     comptime Lanes = SIMD[value, WIDTH]
     comptime Diagonals = SIMD[DType.int16, WIDTH]
@@ -844,10 +853,10 @@ def ends_reached[
         if column >= first and column <= last:
             var cell = space.scores[column]
             var diagonal = Diagonals(Int16(column - row))
-            var nearer = diagonal.lt(space.found_diagonals) if lowest else diagonal.gt(space.found_diagonals)
+            var nearer = diagonal.lt(found_diagonals) if lowest else diagonal.gt(found_diagonals)
             var taken = space.last_lanes[slot] & reached & (cell.lt(found) | (cell.eq(found) & nearer))
             found = taken.select(cell, found)
-            space.found_diagonals = taken.select(diagonal, space.found_diagonals)
+            found_diagonals = taken.select(diagonal, found_diagonals)
     # A lane's free query letters on its last row, once.
     var finishing = last_rows.eq(Int16(row)) & space.end_columns.gt(0)
     if finishing.reduce_or():
@@ -855,7 +864,7 @@ def ends_reached[
             if finishing[lane]:
                 var column = Int(space.column_ends[lane])
                 var best = found[lane]
-                var best_diagonal = Int(space.found_diagonals[lane])
+                var best_diagonal = Int(found_diagonals[lane])
                 for end in range(max(column - Int(space.end_columns[lane]), first), min(column, last) + 1):
                     var cell = space.scores[end][lane]
                     var diagonal = end - row
@@ -864,7 +873,7 @@ def ends_reached[
                         best = cell
                         best_diagonal = diagonal
                 found[lane] = best
-                space.found_diagonals[lane] = Int16(best_diagonal)
+                found_diagonals[lane] = Int16(best_diagonal)
 
 
 def swept[
@@ -1005,7 +1014,9 @@ def swept[
         # A lane whose reference ends on this row reads its corner, if the band holds it; with free ends,
         # every cell of the row it may end on.
         comptime if free:
-            ends_reached[value](space, low, high, row, found)
+            var diagonals = space.found_diagonals
+            ends_reached[value](space, low, high, row, found, diagonals)
+            space.found_diagonals = diagonals
         elif not record:
             if row_ends.eq(Int16(row)).reduce_or():
                 for lane in range(len(space.members)):

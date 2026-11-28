@@ -631,7 +631,7 @@ def half_fits(w: Int, a: Int, b: Int, ambi: Int, q: Int, e: Int, q2: Int, e2: In
 struct LanesGpu(Movable):
     """A GPU for `ksw_lanes_gpu`, its buffers kept and grown from call to call."""
 
-    var context: DeviceContext
+    var context: DeviceContext[]
     var targets: DeviceBuffer[DType.uint8]
     var queries: DeviceBuffer[DType.uint8]
     var shapes: DeviceBuffer[DType.int32]

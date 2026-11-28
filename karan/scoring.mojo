@@ -767,8 +767,8 @@ def as_alignment(gapped: GappedAlignment, first: String, second: String, whole: 
         return Alignment(-score, score, cigar^, 0, first.byte_length(), 0, second.byte_length())
     var first_letters = gapped.first_gapped.replace("-", "")
     var second_letters = gapped.second_gapped.replace("-", "")
-    var first_start = first.rfind(first_letters) if first_letters.byte_length() > 0 else 0
-    var second_start = second.rfind(second_letters) if second_letters.byte_length() > 0 else 0
+    var first_start = first.rfind(first_letters).or_else(-1) if first_letters.byte_length() > 0 else 0
+    var second_start = second.rfind(second_letters).or_else(-1) if second_letters.byte_length() > 0 else 0
     return Alignment(
         -score,
         score,

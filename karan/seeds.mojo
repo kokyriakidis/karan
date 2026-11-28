@@ -28,6 +28,7 @@ from .probes import (
     SEEDS,
     SEEDS_COUNTED,
     Tally,
+    Tallying,
 )
 
 
@@ -417,7 +418,7 @@ struct SeedHeuristic(Movable):
                 self.build(first_codes, second_codes, symbols, True)
                 self.probe.add(COUNT_REBUILT, 1)
 
-    def tally_into(mut self, mut tally: Tally):
+    def tally_into[T: Tallying](mut self, mut tally: T):
         """Its probes into `tally` (see `probes`): which seeds, how many, how many chain, the heuristic at
         the origin, the matches found and kept, a rebuild, a give-up."""
         comptime if PROBES:

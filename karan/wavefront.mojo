@@ -197,13 +197,13 @@ fetched 3.4 million lines from other cores over 2 million short reads; with two,
 spent as many cycles a pair as one thread does."""
 
 
-def padded_into(mut out: List[UInt8], codes: Span[UInt8, _], sentinel: UInt8, reverse: Bool, guard: Int = 0):
+def padded_into(mut out: List[UInt8], codes: Span[UInt8, _], sentinel: UInt8, reverse: Bool, lead: Int = 0):
     """`padded` written over `out`, whose memory is kept: the next pair of a batch allocates nothing.
-    The codes start `guard` bytes in, and as many follow the sentinels."""
+    The codes start `lead` bytes in, and as many follow the sentinels."""
     var count = len(codes)
-    out.resize(unsafe_uninit_length=guard + count + PADDING + guard)
+    out.resize(unsafe_uninit_length=lead + count + PADDING + lead)
     var source = codes.unsafe_ptr()
-    var destination = out.unsafe_ptr().unsafe_offset(guard)
+    var destination = out.unsafe_ptr().unsafe_offset(lead)
     for index in range(count, count + PADDING):
         destination[unsafe_offset=index] = sentinel
     if reverse:
@@ -417,9 +417,9 @@ struct OwnLines(Movable):
         self.items = List[Int](length=length + 2 * Self.GUARD, fill=fill)
 
     @always_inline
-    def __getitem__(ref self, index: Int) -> ref[self.items] Int:
+    def __getitem__(ref self, index: Int) -> ref[self.items[0]] Int:
         """Entry `index`, unchecked past the list's own bounds."""
-        return self.items.unsafe_ptr()[unsafe_offset=index + Self.GUARD]
+        return self.items.unsafe_get(index + Self.GUARD)
 
     def reset(mut self, length: Int, fill: Int):
         """As new with `length` entries, each `fill`, the memory kept."""

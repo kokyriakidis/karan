@@ -73,6 +73,7 @@ from .probes import (
     SEARCH_ESTIMATE,
     SEEDS_NS,
     Tally,
+    Tallying,
     TRACEBACK_NS,
     TRUSTED,
     TWO_ENDED_NS,
@@ -215,7 +216,7 @@ def edit_distance(
         return full_distance(profile)
 
 
-def swept_whole(mut profile: Profile, mut tally: Tally, engine: Int) -> Int:
+def swept_whole[T: Tallying](mut profile: Profile, mut tally: T, engine: Int) -> Int:
     """`full_distance`, its time and cells tallied and `engine` named as what settled the pair, in a build with
     probes or a forced policy."""
     var started = tally.start()
