@@ -4910,7 +4910,9 @@ def spreading(argument: Raw) abi("C") -> Raw:
 
 def test_spread_from_threads_of_its_own_at_once() raises:
     """Four threads an application started, not the runtime's, each spreading its items over two more at once:
-    every spread runs every item. On the runtime's `parallelize`, one of two such threads waited for good."""
+    every spread runs every item. The hang this guards against, two threads of a host process in the runtime's
+    `parallelize` at once, showed only in a shared library a host loaded (plegma's, and one spread alone), not in
+    a program, so the test holds `spread`'s own threads to every item rather than reproducing it."""
     var total = Atomic[Int64](0)
     start_threads(spreading, Pointer(to=total).unsafe_origin_cast[MutUntrackedOrigin]().unsafe_bitcast[NoneType](), 4)
     assert_equal(Int(total.load()), 4 * 200 * 36)

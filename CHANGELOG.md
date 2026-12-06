@@ -81,8 +81,9 @@ Found by six reviews of the package and by running every test and fuzzer with al
   sequences of 80,900 letters one substitution apart align in 10 ms and 15 MB at `max_memory` 2 GiB, and two
   unrelated ones in 3.9 s and 630 MB, where both were refused before any search; `score` takes pairs of 5 kbp it
   refused under its 80 MB. A pair that is refused now is refused after the search has grown its rings to the cap
-  (40 ms for two unrelated 80,900-letter sequences under `score`'s 80 MB), with "this pair's fronts grew past N
-  bytes". Pairs the bound admits take the same engine and answer, at the same speed. Extensions and scored modes keep
+  (40 ms for two unrelated 80,900-letter sequences under `score`'s 80 MB; 171 ms and 285 MB for an infix of one
+  80,900 in a window of 83 kbp at 2 GiB, whose free starts take every diagonal), with "this pair's fronts grew past
+  N bytes". The rings and the kept fronts each stay within `max_memory`, as before, so a pair may take up to twice it. Pairs the bound admits take the same engine and answer, at the same speed. Extensions and scored modes keep
   the bound alone.
 - `karan.ksw2`: minimap2's `ksw_extd2_sse` (2.31) ported line for line, so the same CIGARs as minimap2: two-piece
   gap costs, KSW2's choices among equal alignments (gaps as early as the score allows, or as late with `RIGHT`), its
