@@ -24,6 +24,7 @@ from .gap_affine import (
     free_ends_alignment,
     kept_bytes,
     rings_fit,
+    rings_refused,
     rings_within,
     wavefront_distance,
 )
@@ -211,13 +212,14 @@ def cost_within(
     var penalties = space.penalties_for(costs)
     if max_cost < 0:
         return None
-    if not rings_fit(penalties, len(reference), len(query), DEFAULT_MAX_MEMORY, ends):
-        # The lanes first, as a batch of this pair alone takes it; else refused.
+    var capped = not rings_fit(penalties, len(reference), len(query), DEFAULT_MAX_MEMORY, ends)
+    if capped:
+        # The lanes first, as a batch of this pair alone takes it; else the rings grown to the budget at most.
         var laned = distance_in_lanes(reference, query, costs, mode, band, max_cost)
         if laned:
             space.edit.tally.set(ENGINE, ENGINE_LANES)
             return laned.value()
-        rings_within(penalties, len(reference), len(query), DEFAULT_MAX_MEMORY, ends)
+        _ = space.wave.cap_rings(penalties, costs.pieces(), DEFAULT_MAX_MEMORY)
     # No cap is the usual case, and a 64-bit division per pair counts when short reads take a microsecond.
     var ceiling = Int.MAX if max_cost == Int.MAX else max_cost // penalties.scale
     var cost: Int
@@ -226,6 +228,8 @@ def cost_within(
     else:
         cost = wavefront_distance[1](reference, query, penalties, ceiling, space.wave, ends, band)
     space.tally_wavefronts(started)
+    if capped and space.wave.cap_rings(penalties, costs.pieces(), Int.MAX):
+        raise rings_refused(DEFAULT_MAX_MEMORY)
     if cost < 0:
         return None
     return cost * penalties.scale
@@ -542,8 +546,9 @@ def least_costly(
     var penalties = space.penalties_for(costs)
     if max_cost < 0:
         return not_found()
-    if not rings_fit(penalties, len(reference), len(query), kept_bytes(limit), ends):
-        # The lanes first, as a batch of this pair alone takes it; else refused.
+    var capped = not rings_fit(penalties, len(reference), len(query), kept_bytes(limit), ends)
+    if capped:
+        # The lanes first, as a batch of this pair alone takes it; else the rings grown to the budget at most.
         var laned = alignment_in_lanes(reference, query, costs, mode, band, max_cost, ties, eqx, limit)
         if laned:
             space.edit.tally.set(ENGINE, ENGINE_LANES)
@@ -551,7 +556,7 @@ def least_costly(
             if not spelled:
                 return not_found()
             return spelled.take()
-        rings_within(penalties, len(reference), len(query), kept_bytes(limit), ends)
+        _ = space.wave.cap_rings(penalties, costs.pieces(), kept_bytes(limit))
     var ceiling = Int.MAX if max_cost == Int.MAX else max_cost // penalties.scale
     if mode.is_global():
         var found: Optional[AffineCigar]
@@ -560,6 +565,8 @@ def least_costly(
         else:
             found = cigar_within[1](reference, query, penalties, eqx, ceiling, space.wave, band, rule, limit)
         space.tally_wavefronts(started)
+        if capped and space.wave.cap_rings(penalties, costs.pieces(), Int.MAX):
+            raise rings_refused(kept_bytes(limit))
         if not found:
             return not_found()
         walked = found.value().walked
@@ -585,6 +592,8 @@ def least_costly(
             space.wave.forward, space.wave.backward, reference, query, penalties, eqx, ceiling, ends, band, ties, limit
         )
     space.tally_wavefronts(started)
+    if capped and space.wave.cap_rings(penalties, costs.pieces(), Int.MAX):
+        raise rings_refused(kept_bytes(limit))
     if not spanned:
         return not_found()
     ref found = spanned.value()

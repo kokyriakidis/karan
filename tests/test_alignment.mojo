@@ -2235,6 +2235,38 @@ def test_edit_alignment_under_a_memory_cap_is_the_same() raises:
     assert_equal(align("ACGTTTTACG", "ACGTTTACG", ties=Ties.RIGHT).cigar, "6=1D3=")
 
 
+def test_pairs_the_length_bound_refuses_align_in_capped_rings() raises:
+    """A pair whose rings the bound from its lengths alone (`rings_fit`) would not let pass `max_memory` is
+    searched with its rings capped at it instead: alike, it aligns, its alignment and score those of the rings
+    uncapped, globally and placed as an infix; its rings grown past the cap, it is refused as before. Free ends
+    begin the search on every diagonal they reach, so an infix of 80 kbp is one such."""
+    seed(71)
+    var asm5 = Costs.two_piece(40, 78, 7, 162, 3)
+    for trial in range(6):
+        var first = random_sequence([80900, 30000][trial % 2], [80900, 40000][trial % 2], DNA_ALPHABET)
+        var second = mutate(first, [0.0001, 0.002, 0.01][trial % 3])
+        var ties = Ties.LEFT if trial % 2 == 0 else Ties.RIGHT
+        var capped = align(first, second, asm5, ties=ties, max_memory=2 << 30)
+        var whole = align(first, second, asm5, ties=ties, max_memory=1 << 42)
+        assert_equal(capped.cigar, whole.cigar, String("trial ", trial))
+        assert_equal(capped.cost, whole.cost)
+        if trial % 3 == 0:
+            # `score` keeps its rings to the default memory, which the alike pairs' take.
+            assert_equal(score(first, second, asm5), capped.score)
+        var window = random_sequence(500, 2000, DNA_ALPHABET) + first + random_sequence(500, 2000, DNA_ALPHABET)
+        if trial == 0:
+            with assert_raises(contains="fronts grew past"):
+                _ = align(window, second, asm5, mode=Mode.INFIX, ties=ties, max_memory=2 << 30)
+        elif trial == 1:
+            var placed = align(window, second, asm5, mode=Mode.INFIX, ties=ties, max_memory=2 << 30)
+            var open = align(window, second, asm5, mode=Mode.INFIX, ties=ties, max_memory=1 << 42)
+            assert_equal(placed.cigar, open.cigar)
+            assert_equal(placed.reference_start, open.reference_start)
+    var unrelated = random_sequence(80900, 80900, DNA_ALPHABET)
+    with assert_raises(contains="fronts grew past"):
+        _ = score(unrelated, random_sequence(80900, 80900, DNA_ALPHABET), asm5)
+
+
 def test_affine_extension_matches_the_full_matrix() raises:
     """An extension fixed at the start or at the end scores the best of every alignment from that end
     to any cell, for one gap piece or two, with a band or without: its CIGAR spells an alignment of

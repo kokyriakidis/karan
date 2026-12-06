@@ -152,6 +152,7 @@ from .wavefront import (
     padded,
     padded_into,
     rings_fit,
+    rings_refused,
     rings_within,
     step,
     unreach,
@@ -350,6 +351,9 @@ def bidirectional[
     var budget = columns * rows // CELLS_PER_STEP
     var next_check = CHECK_START
     while True:
+        # Rings past their cap prove nothing more: the caller refuses the pair (see `WavefrontSpace.cap_rings`).
+        if forward.fronts.full or backward.fronts.full:
+            return OVER
         var reached = 2 * min(forward.cost, backward.cost)
         # The cap first: an optimum just past it proves itself at the same reach.
         # Subtracted, not added: a ceiling near `Int.MAX` would wrap past it.
@@ -581,6 +585,8 @@ def alone[pieces: Int, record: Bool = False](mut search: Wavefront[pieces], ceil
     var target = search.columns - search.rows
     var window = search.penalties.window[pieces]()
     while True:
+        if search.fronts.full:
+            return -1
         var slot = search.fronts.current
         if search.fronts.lows[slot] <= target and target <= search.fronts.highs[slot]:
             if Int(search.fronts.row(slot, ALIGNED)[unsafe_offset=target]) >= search.columns:
@@ -632,6 +638,8 @@ def traced_alone[
     # The diagonals stepped through each cost so far, in the search's own list (see `Wavefront.stepped`).
     search.stepped.clear()
     while True:
+        if search.fronts.full:
+            return -1
         var slot = search.fronts.current
         if search.fronts.lows[slot] <= target and target <= search.fronts.highs[slot]:
             if Int(search.fronts.row(slot, ALIGNED)[unsafe_offset=target]) >= columns:
@@ -651,6 +659,20 @@ def traced_alone[
         if search.history.kept > limit // 2 or cost - search.last_reached > window + 1:
             return GROWING
         search.advance[True]()
+
+
+def recap[pieces: Int](mut search: Optional[Wavefront[pieces]], penalties: Penalties, ring_bytes: Int) -> Bool:
+    """`search`'s rings capped at `ring_bytes` (see `WavefrontSpace.cap_rings`), the search built the first time;
+    whether they had grown past the last cap."""
+    if not search:
+        # A search is built over a pair; one letter each, which the first pair's `begun` replaces.
+        var letter = StaticString("A").as_bytes()
+        search = Wavefront[pieces](letter, letter, penalties, FREE_START, False, False)
+    ref fronts = search.value().fronts
+    var full = fronts.full
+    fronts.ring_bytes = ring_bytes
+    fronts.full = False
+    return full
 
 
 struct WavefrontSpace(Movable):
@@ -677,6 +699,14 @@ struct WavefrontSpace(Movable):
         self.costs = None
         self.penalties = None
         self.moves = List[UInt8]()
+
+    def cap_rings(mut self, penalties: Penalties, pieces: Int, budget: Int) -> Bool:
+        """Caps the rings of the two searches of `pieces` at `budget` bytes between them from now on, building
+        them the first time; whether either had grown past the cap before. An engine takes a pair `rings_fit`
+        refuses with a cap and refuses it only if its rings do pass it, `Int.MAX` lifting the cap after."""
+        if pieces == 2:
+            return recap(self.forward2, penalties, budget // 2) | recap(self.backward2, penalties, budget // 2)
+        return recap(self.forward, penalties, budget // 2) | recap(self.backward, penalties, budget // 2)
 
     def penalties_for(mut self, costs: Costs) raises AlignmentError -> Penalties:
         """`penalties_of(costs)`, worked out once for a batch's costs and not again for each pair: their
@@ -1573,6 +1603,8 @@ def reached_from[
     """`first_reached`'s search, begun: grown a cost at a time until a stop is reached."""
     var window = penalties.window[pieces]()
     while True:
+        if search.fronts.full:
+            return None
         var slot = search.fronts.current
         var low = search.fronts.lows[slot]
         var high = search.fronts.highs[slot]
@@ -1603,7 +1635,7 @@ def grown_end[
     while ahead.cost < total:
         ahead.advance[True]()
         ahead.prune(ahead.fronts.current, ahead.cost, guide.history, total)
-        if ahead.history.kept + guide.history.kept > limit:
+        if ahead.history.kept + guide.history.kept > limit or ahead.fronts.full:
             return False
     return True
 
@@ -1622,7 +1654,7 @@ def grown_optimal[
     while ahead.cost < total:
         ahead.advance[True]()
         ahead.prune_optimal(ahead.fronts.current, ahead.cost, reach, total)
-        if ahead.history.kept + guide.history.kept > limit:
+        if ahead.history.kept + guide.history.kept > limit or ahead.fronts.full:
             grown = False
             break
     swap(reach, ahead.back_reach)

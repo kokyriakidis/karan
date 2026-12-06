@@ -76,6 +76,14 @@ Found by six reviews of the package and by running every test and fuzzer with al
 
 ### Alignment
 
+- A pair whose wavefront rings the bound from its lengths alone could pass `max_memory` is searched with its rings
+  capped there, and refused only if they do pass it: at asm5's costs (`Costs.two_piece(40, 78, 7, 162, 3)`) two
+  sequences of 80,900 letters one substitution apart align in 10 ms and 15 MB at `max_memory` 2 GiB, and two
+  unrelated ones in 3.9 s and 630 MB, where both were refused before any search; `score` takes pairs of 5 kbp it
+  refused under its 80 MB. A pair that is refused now is refused after the search has grown its rings to the cap
+  (40 ms for two unrelated 80,900-letter sequences under `score`'s 80 MB), with "this pair's fronts grew past N
+  bytes". Pairs the bound admits take the same engine and answer, at the same speed. Extensions and scored modes keep
+  the bound alone.
 - `karan.ksw2`: minimap2's `ksw_extd2_sse` (2.31) ported line for line, so the same CIGARs as minimap2: two-piece
   gap costs, KSW2's choices among equal alignments (gaps as early as the score allows, or as late with `RIGHT`), its
   band, Z-drop, end bonus, exact or approximate maximum, extension-only and reversed-CIGAR modes. Byte for byte with

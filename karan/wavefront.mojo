@@ -104,7 +104,11 @@ def rings_fit(penalties: Penalties, columns: Int, rows: Int, budget: Int, ends: 
     window, and the optimum costs no more than the letters along the diagonal and a gap for the rest; a
     front at a cost reaches no further off its diagonal than that cost pays in its cheapest extension.
     Free letters start a search on every diagonal they reach at no cost, so its fronts are that much wider
-    from the first. Dear gaps took a pair of a thousand letters gigabytes of rings."""
+    from the first. Dear gaps took a pair of a thousand letters gigabytes of rings.
+
+    The bound is the worst the lengths allow, not what the pair takes: a pair it refuses is searched with its
+    rings capped at `budget` instead (see `WavefrontSpace.cap_rings`), so two alike sequences of 80 kbp at
+    asm5's costs align in 2 GiB where the bound asks more."""
     var two = penalties.extension2 > 0 or penalties.deletion_extension2 > 0
     var window = penalties.window[2]() if two else penalties.window[1]()
     # An empty side is a gap, which no search grows.
@@ -128,6 +132,14 @@ def rings_fit(penalties: Penalties, columns: Int, rows: Int, budget: Int, ends: 
     var width = max(4 * LANES, 2 * (min(columns, climb) + min(rows, climb) + free + 1)) + ROW_PADDING
     var per_diagonal = 2 * (window + 1) * layers * 4
     return width <= budget // per_diagonal
+
+
+def rings_refused(budget: Int) -> AlignmentError:
+    """The refusal of a pair whose searches' rings grew past `budget` bytes (see `WavefrontSpace.cap_rings`)."""
+    return AlignmentError(
+        ErrorKind.SEQUENCE_TOO_LONG,
+        String("this pair's fronts grew past ", budget, " bytes; a larger max_memory allows it"),
+    )
 
 
 def kept_bytes(limit: Int) -> Int:
@@ -465,6 +477,10 @@ struct Fronts[layers: Int](Movable):
     var least: Int
     """The diagonals a front may ever read: the matrix's and two either side, and a lane group past."""
     var most: Int
+    var ring_bytes: Int
+    """The bytes the rows may take, the spare's included, past which `grow` refuses and sets `full`: no bound
+    unless a caller sets one (see `WavefrontSpace.cap_rings`), and neither is reset with a new pair."""
+    var full: Bool
 
     def __init__(out self, slots: Int, columns: Int, rows: Int):
         """Rings of `slots` costs for a `columns` by `rows` matrix, every row unreached and narrow to start."""
@@ -482,6 +498,8 @@ struct Fronts[layers: Int](Movable):
         self.reach = OwnLines(slots, Int.MIN // 2)
         self.dirty_lows = OwnLines(slots, 1)
         self.dirty_highs = OwnLines(slots, 0)
+        self.ring_bytes = Int.MAX
+        self.full = False
 
     def reset(mut self, slots: Int, columns: Int, rows: Int):
         """As new for `slots` costs over a `columns` by `rows` matrix, the memory the rings held kept. With
@@ -528,14 +546,17 @@ struct Fronts[layers: Int](Movable):
             .unsafe_offset((Self.layers * slot + layer) * self.stride + self.base)
         )
 
-    def ready(mut self, low: Int, high: Int):
-        """Makes every row cover `low ..= high`, within the diagonals a front may read."""
+    def ready(mut self, low: Int, high: Int) -> Bool:
+        """Makes every row cover `low ..= high`, within the diagonals a front may read; false, the rows as they
+        were and `full` set, past `ring_bytes`."""
         if max(low, self.least) + self.base < 0 or min(high, self.most) + self.base >= self.width:
-            self.grow(max(low, self.least), min(high, self.most))
+            return self.grow(max(low, self.least), min(high, self.most))
+        return True
 
-    def grow(mut self, low: Int, high: Int):
+    def grow(mut self, low: Int, high: Int) -> Bool:
         """Widens every row to cover `low ..= high`, doubling towards the side outgrown, and moves
-        what they hold with it; the rest reads as unreached."""
+        what they hold with it; the rest reads as unreached. False, nothing moved and `full` set, once the
+        rows and their spare would pass `ring_bytes`."""
         var size = self.width
         var first = -self.base
         var last = size - 1 - self.base
@@ -549,6 +570,9 @@ struct Fronts[layers: Int](Movable):
         var shift = first - new_first
         var rows = Self.layers * self.slots
         var new_stride = new_size + ROW_PADDING
+        if 2 * rows * new_stride * 4 > self.ring_bytes:
+            self.full = True
+            return False
         self.spare.resize(unsafe_uninit_length=rows * new_stride)
         var source = self.buffer.unsafe_ptr()
         var destination = self.spare.unsafe_ptr()
@@ -561,6 +585,7 @@ struct Fronts[layers: Int](Movable):
         self.width = new_size
         self.stride = new_stride
         self.base = -new_first
+        return True
 
     def claim(mut self, slot: Int, low: Int, high: Int):
         """Hands `slot` to a new cost over `low ..= high`, clearing what its old cost left outside."""
@@ -955,7 +980,8 @@ struct Wavefront[pieces: Int](Movable):
         self.cost = 0
         self.work = 0
         self.furthest = Int.MIN // 2
-        self.fronts.ready(-1 - LANES, 1 + LANES)
+        # Inside the narrowest rows, so never refused.
+        _ = self.fronts.ready(-1 - LANES, 1 + LANES)
         if origin > OPENING:
             # Nothing at cost zero: the opening gap enters at its own cost (see `advance`). The kept
             # fronts still hold the origin at column zero, where that gap's walk back ends.
@@ -971,7 +997,11 @@ struct Wavefront[pieces: Int](Movable):
             if record:
                 self.history.skip()
             return
-        self.fronts.ready(low - 1 - LANES, high + 1 + LANES)
+        if not self.fronts.ready(low - 1 - LANES, high + 1 + LANES):
+            # Free starts wider than the rings may grow: the search reaches nothing, and its caller refuses.
+            if record:
+                self.history.skip()
+            return
         var front = self.fronts.row(0, ALIGNED)
         self.fronts.claim(0, low, high)
         # The flags of cost zero are never read: the traceback stops there.
@@ -1054,7 +1084,10 @@ struct Wavefront[pieces: Int](Movable):
             self.empty[record](slot)
             return
         # The step reads a lane group past `high` and a diagonal either side of the range.
-        self.fronts.ready(low - 1, high + LANES + 1)
+        if not self.fronts.ready(low - 1, high + LANES + 1):
+            # Past the rings' cap: nothing more is grown, and the search's caller refuses the pair.
+            self.empty[record](slot)
+            return
         self.fronts.claim(slot, low, high)
         var front = self.fronts.row(slot, ALIGNED)
         # Without `record` the step writes neither, and these stand for nothing.
