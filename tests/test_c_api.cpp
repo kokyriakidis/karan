@@ -1,5 +1,3 @@
-/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
- * MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 // The C API through its C++ wrapper (see c/karan.h), and once through C's own structs: known distances
 // and CIGARs, empty sequences, symbols past ACGT, every mode, long pairs whose CIGAR spells the distance,
 // four threads at once, and batches.
@@ -420,6 +418,76 @@ int main() {
     karan_aligner *aligned_place = karan_aligner_new();
     CHECK(aligned_place != nullptr && reinterpret_cast<uintptr_t>(aligned_place) % 32 == 0);
     karan_aligner_free(aligned_place);
+
+    // C++ Scoring (custom substitution matrix, single pair + multi-threaded batches + error handling).
+    {
+        karan::Scoring dna = karan::Scoring::dna();
+        CHECK(karan::score("ACGTACGT", "ACGTACGT", dna) == 16);
+        karan::Alignment ga = karan::align("ACGTACGTTTGCA", "ACGTCGTTTTGCA", dna);
+        CHECK(ga.score == karan::score("ACGTACGTTTGCA", "ACGTCGTTTTGCA", dna));
+        karan::Alignment la = karan::align("GGGGACGTACGTGGGG", "CCCCACGTACGTCCCC", dna, karan::Mode::local());
+        CHECK(la.score == 16 && la.cigar == "8=");
+        // Non-uniform substitution table (transitions penalized less than transversions).
+        std::vector<int8_t> ts_tv = {
+            4, -3, -1, -3,
+            -3, 4, -3, -1,
+            -1, -3, 4, -3,
+            -3, -1, -3, 4,
+        };
+        karan::Scoring custom = karan::Scoring::tabulated("ACGT", ts_tv, -4, -2);
+        CHECK(karan::score("AAAA", "AAGA", custom) == 11);  // 3*4 + (-1)
+        CHECK(karan::score("AAAA", "AACA", custom) == 9);   // 3*4 + (-3)
+        std::vector<std::string> srefs = {"ACGTACGT", "GGGGACGTACGTGGGG", "AAAA"};
+        std::vector<std::string> sqs = {"ACGTACGT", "CCCCACGTACGTCCCC", "AAGA"};
+        auto bscores = karan::scores(srefs, sqs, custom, karan::Mode::local(), 2);
+        auto balns = karan::alignments(srefs, sqs, custom, karan::Mode::local(), true, 2);
+        CHECK(bscores.size() == 3 && balns.size() == 3);
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(bscores[i] == karan::score(srefs[i], sqs[i], custom, karan::Mode::local()));
+            CHECK(balns[i].score == bscores[i]);
+        }
+        // Unknown letter raises UnsupportedSymbols.
+        bool bad_sym = false;
+        try {
+            karan::score("ACGTZ", "ACGT", dna);
+        } catch (const karan::UnsupportedSymbols &) {
+            bad_sym = true;
+        }
+        CHECK(bad_sym);
+    }
+
+    // C++ Alignment SAM/PAF helpers (`runs`, `counts`, `gapped`, `clipped_cigar`, `edit_distance`, `identity`, `mismatch_string`).
+    {
+        std::string ref = "GGGGACGTACGTTGGGG";
+        std::string qry = "CCCCACGTCGTCCCC";
+        karan::Alignment hit = karan::align(ref, qry, karan::Costs::affine(4, 6, 2), karan::Mode::local(2));
+        auto c = hit.counts(ref, qry);
+        CHECK(c.matches > 0);
+        CHECK(hit.edit_distance(ref, qry) == c.mismatches + c.deleted + c.inserted);
+        CHECK(hit.identity(ref, qry) > 0.0 && hit.identity(ref, qry) <= 1.0);
+        auto [top, bot] = hit.gapped(ref, qry);
+        CHECK(top.size() == bot.size() && top.size() == static_cast<size_t>(c.matches + c.mismatches + c.deleted + c.inserted));
+        karan::Alignment exact = karan::align("GGGGACGTACGTGGGG", "CCCCACGTACGTCCCC", karan::Costs::affine(4, 6, 2), karan::Mode::local(2));
+        CHECK(exact.clipped_cigar(16) == "4S8=4S");
+        CHECK(exact.clipped_cigar(16, true) == "4H8=4H");
+        CHECK(exact.edit_distance("GGGGACGTACGTGGGG", "CCCCACGTACGTCCCC") == 0);
+        CHECK(exact.mismatch_string("GGGGACGTACGTGGGG", "CCCCACGTACGTCCCC") == "8");
+        karan::Alignment with_del = karan::align("ACGTACGTTTGCA", "ACGTCGTTTTGCA");
+        CHECK(with_del.edit_distance("ACGTACGTTTGCA", "ACGTCGTTTTGCA") == 2);
+        CHECK(with_del.mismatch_string("ACGTACGTTTGCA", "ACGTCGTTTTGCA") == "4^A8");
+    }
+
+    // `std::vector<std::string>` batch overloads and `search_aligned`.
+    {
+        std::vector<std::string> str_refs = {"TTTTACGTACGTTTTT", "ACGTACGTTTGCA", "GGGGCCCC"};
+        std::vector<std::string> str_qs = {"ACGTACGT", "ACGTCGTTTTGCA", "GGGGCCCC"};
+        auto d = karan::distances(str_refs, str_qs, karan::Costs::edit(), karan::Mode::global(), {}, 2);
+        CHECK(d.size() == 3 && d[1] == 2 && d[2] == 0);
+        auto a = karan::alignments(str_refs, str_qs, karan::Costs::edit(), karan::Mode::global(), {}, karan::Ties::ksw2, true, 2);
+        CHECK(a.size() == 3 && a[1].cigar == "4=1D2=1I6=");
+        auto ahits = karan::search_aligned(str_refs, "ACGTACGT", karan::Costs::affine(4, 6, 2), karan::Mode::local(2), 2, karan::Ties::ksw2, true, 2);
+        CHECK(ahits.size() == 2 && ahits[0].index == 0 && ahits[0].score == 16 && ahits[0].alignment.cigar == "8=");
+    }
 
     if (failures) {
         std::fprintf(stderr, "%d checks failed\n", failures);

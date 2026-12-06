@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 The host's affine-gap sweep by anti-diagonal, a vector of cells a step, which every sweep under a score
 runs.

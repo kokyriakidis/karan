@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 Many pairs at once: the lanes for short pairs (`distances_in_lanes`, `alignments_in_lanes`), the rest one at a time
 over the threads asked for, longest first (`longest_first`, `each_pair`), each through `engines`, and the GPU's

@@ -5,7 +5,7 @@
 **Exact pairwise sequence alignment in Mojo, for the CPU and the GPU.**
 
 [![CI](https://github.com/kokyriakidis/karan/actions/workflows/ci.yml/badge.svg)](https://github.com/kokyriakidis/karan/actions/workflows/ci.yml)
-[![License: MPL 2.0](https://img.shields.io/badge/license-MPL%202.0-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20x86--64%20%7C%20Linux%20AArch64%20%7C%20macOS%20Apple%20silicon-lightgrey)
 ![Languages](https://img.shields.io/badge/API-Mojo%20%7C%20Python%20%7C%20C%20%7C%20C%2B%2B%20%7C%20CLI-orange)
 
@@ -48,7 +48,8 @@ neither Mojo nor pixi has to be installed:
 | :-- | :-- |
 | `karan-<version>-<platform>-cli.tar.gz` | the command-line aligner, `cli/karan` |
 | `karan-<version>-<platform>-python.tar.gz` | the Python package, `python/karan` |
-| `karan-<version>-<platform>-c.tar.gz` | the C/C++ library and header, `c/libkaran` and `c/karan.h` |
+| `karan-<version>-<platform>-c.tar.gz` | the C/C++ library, header, `karanConfig.cmake` and `karan.pc` |
+| `karan-<version>-py3-none-<platform>.whl` | the Python wheel, ready for `pip install` |
 
 ```bash
 tar -xzf karan-v0.1.0-linux-64-cli.tar.gz && ./cli/karan --help
@@ -135,22 +136,50 @@ each one. Link with `-L build/c -lkaran` and put `build/c` on the program's libr
 
 </details>
 
-<details>
-<summary><b>C++</b></summary>
+### C++
+
+The C++17 API lives inline in `karan.h` over `libkaran` (no Mojo toolchain needed when using a prebuilt archive, or build from source with `pixi run build-c`; see [c/example.cpp](c/example.cpp) and [c/karan.h](c/karan.h)):
 
 ```cpp
 #include "karan.h"
 
+// Gap-affine global alignment, infix placement, and SAM helpers
 auto found = karan::align("ACGTACGTTTGCA", "ACGTCGTTTTGCA", karan::Costs::affine(4, 6, 2));
-// found.cost == 12, found.cigar == "4=3X6="
+// found.cost == 12, found.cigar == "4=3X6=", found.edit_distance(...) == 3, found.mismatch_string(...) == "4A0C0G6"
 
-karan::Aligner aligner;  // one per thread, reused across calls
-auto edits = aligner.distance("ACGTACGTTTGCA", "ACGTCGTTTTGCA");  // 2
+auto placed = karan::align("TTTTACGTACGTTTTT", "ACGTACGT", karan::Costs::affine(4, 6, 2), karan::Mode::infix());
+// placed.cigar == "8=", placed.reference_start == 4, placed.reference_end == 12
+
+// Custom substitution matrices (e.g. DNA or protein tables)
+auto local = karan::align("GGGGACGTACGTGGGG", "CCCCACGTACGTCCCC", karan::Scoring::dna(), karan::Mode::local());
+// local.score == 16, local.clipped_cigar(16) == "4S8=4S"
+
+// Multi-threaded batch alignment directly on std::vector<std::string>
+std::vector<std::string> refs = {"ACGTACGT", "TTTTACGTACGTTTTT"};
+std::vector<std::string> queries = {"ACGACGT", "ACGTACGT"};
+auto batch = karan::alignments(refs, queries, karan::Costs::affine(4, 6, 2), karan::Mode::infix(),
+                               {}, karan::Ties::ksw2, /*eqx=*/true, /*threads=*/8);
+
+// Per-thread reusable aligner for tight loops (one per thread, zero allocations once warm)
+karan::Aligner aligner;
+int64_t edits = aligner.distance("ACGTACGTTTGCA", "ACGTCGTTTTGCA");  // 2
 ```
 
-The C++ API is defined inline in the same header over the C library, so it builds and links the same way.
+**Compiling and linking in your C++ project:**
 
-</details>
+```bash
+# Direct compiler invocation (after `pixi run build-c` or extracting karan-*-c.tar.gz)
+c++ -std=c++17 -O2 -I build/c c/example.cpp -L build/c -lkaran -Wl,-rpath,"$PWD/build/c" -o example
+
+# Or with pkg-config
+PKG_CONFIG_PATH="$PWD/build/c" c++ -std=c++17 -O2 c/example.cpp $(PKG_CONFIG_PATH="$PWD/build/c" pkg-config --cflags --libs karan) -o example
+```
+
+```cmake
+# Or in CMakeLists.txt (pass -DCMAKE_PREFIX_PATH=/path/to/build/c)
+find_package(karan REQUIRED)
+target_link_libraries(my_tool PRIVATE karan::karan)
+```
 
 <details>
 <summary><b>Mojo</b></summary>
@@ -177,7 +206,8 @@ Every single-pair call under `Costs` (`distance`, `align`, `score`, `local_score
 which cost a 64 bp pair's unit-cost alignment a third of its time.
 
 Build against the source tree with `mojo build -I path/to/karan program.mojo`, or from inside
-this repository with `pixi run mojo build -I . program.mojo`.
+this repository with `pixi run mojo build -I . program.mojo` (note: `pixi.toml` pins the exact Mojo
+nightly version that `karan` builds against).
 
 </details>
 
@@ -363,5 +393,5 @@ builds on:
 
 ## License
 
-karan is licensed under the [Mozilla Public License 2.0](LICENSE). [NOTICE](NOTICE) credits the
+karan is licensed under the [MIT License](LICENSE). [NOTICE](NOTICE) credits the
 work it builds on.

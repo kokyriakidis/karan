@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """What every engine shares: the element types and markers, how a call's work is spread over threads,
 where a call runs, and the device's memory, which every launch takes through one place that refuses
 what the device cannot hold.

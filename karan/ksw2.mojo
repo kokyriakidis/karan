@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 KSW2's dual-affine alignment, `ksw_extd2_sse` as minimap2 2.31 ships it (MIT, Heng Li), ported line for line:
 the same scores, the same cells, the same choices among equal alignments, so the same CIGARs.

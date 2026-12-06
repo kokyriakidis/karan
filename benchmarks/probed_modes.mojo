@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 The modes runner of `profile.py modes`: each pair of a `modes_bench.py` workload aligned once as
 `modes.mojo` aligns it, through one `Aligner`, with the pair's probes and counters as a JSON object (see

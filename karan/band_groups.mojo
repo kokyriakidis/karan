@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 A batch of global scores on the GPU over a band of diagonals each pair's own cost proves, as the CPU's
 lanes sweep one (see `lanes`): a thread a pair, holding `BAND` diagonals of it in registers, so a read

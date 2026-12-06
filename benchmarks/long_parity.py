@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 `long_parity.py MINIMAP2.paf KARAN.paf [--ref REF.fa --paftools K8,PAFTOOLS.js]`: how closely karan's long
 alignments (`benchmarks/long_paf.mojo`) match minimap2's own, both written with `-c --cs`.

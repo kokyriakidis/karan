@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 KSW2's rule for equal alignments over karan's costs (`Ties.KSW2`): of the alignments of a stretch that cost the
 least, the one minimap2's KSW2 writes, the rule plegma's graph alignment follows too.

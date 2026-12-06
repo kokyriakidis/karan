@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 The public face of `long_align`: the seeds a caller hands in, minimap2's presets, and the alignments and chains that
 come back, with the letter codes and query-name hash minimap2 uses, and the checks `LongAligner` makes of them.

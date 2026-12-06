@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 `pixi run fuzz-long [cases] [seed]`: `LongAligner` on random references (a tandem array in random flanks) and queries
 cut from them (substitutions, indels, inverted stretches, either strand), seeded with minimap2's minimizers and with

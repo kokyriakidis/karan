@@ -1,7 +1,7 @@
 karan
 Copyright 2026 Konstantinos Kyriakidis
 
-karan is licensed under the Mozilla Public License, Version 2.0 (see LICENSE).
+karan is licensed under the MIT License (see LICENSE).
 
 The unit-cost edit distance, karan/bit_parallel.mojo, diagonal.mojo,
 seeds.mojo, band.mojo, traceback.mojo, edit_distance.mojo, edit_search.mojo and

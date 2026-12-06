@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 Colinear chaining of seeds as minimap2 2.28 chains them (`lchain.c`, MIT, Heng Li), ported for its results:
 `mg_lchain_dp`, the dynamic programming over at most `max_iter` predecessors that minimap2 runs for reads, and

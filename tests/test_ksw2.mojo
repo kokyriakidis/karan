@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Tests of `karan.ksw2` against minimap2 2.31's own `ksw_extd2_sse`.
 
 `tests/data/ksw2_cases.txt` holds 600 cases (`tests/ksw2_oracle/gen.py 600 11 1,2,5,17,40,100,250`: random pairs

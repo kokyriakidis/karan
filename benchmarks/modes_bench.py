@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Times karan's modes beyond global alignment against the aligners that offer the same one: free
 ends at unit and gap-affine costs, seed extension, two-piece gaps, substitution tables, and local, overlap
 and scored infix alignment.

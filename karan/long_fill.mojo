@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 Minimap2's base-level alignment of a chain (`align.c`, `ksw2_ll_sse.c`; MIT, Heng Li), ported for `long_align`: bad
 ends and seeds left out, the ends extended and the stretches between anchors filled by `karan.ksw2.ksw_extd2`, the

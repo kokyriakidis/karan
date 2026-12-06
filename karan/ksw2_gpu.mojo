@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 KSW2's global dual-affine alignment, as `ksw2_lanes` runs it, on a GPU: the same cells, the same choice among
 equal alignments and the same walk back, so for every pair the CIGAR `ksw_lanes` gives it alone in its band.

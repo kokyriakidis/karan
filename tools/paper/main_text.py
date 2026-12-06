@@ -29,7 +29,7 @@ ABSTRACT = [('Motivation',
   'reads, and at gap-affine costs the fastest on every dataset any tool completed, 1.3 times faster than '
   'WFA on Illumina reads.'),
  ('Availability and implementation',
-  'karan is free software under the Mozilla Public License 2.0, available at '
+  'karan is free software under the MIT License, available at '
   'https://github.com/kokyriakidis/karan with C, C++, Python and command-line interfaces.'),
 ]
 

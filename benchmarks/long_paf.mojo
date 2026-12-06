@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 `long_paf PRESET REF.fa QUERIES.fa|fq [THREADS]`: each query aligned to the reference by `karan.LongAligner` from
 minimap2's own seeds (`tests/mm2_seeds.mojo`), written as minimap2 writes PAF with `-c --cs` (`tp`, `cg`, `cs`

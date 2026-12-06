@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 A batch of short pairs scored on the GPU, several pairs to a warp: the shape Accelign's paper
 (Kallenborn et al., BMC Bioinformatics 2026) describes for short reads, a group of a warp's lanes

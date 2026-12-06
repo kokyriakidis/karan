@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 A long query, an assembled contig or a long read, aligned to a reference as minimap2 2.28 aligns it (`map.c`,
 `hit.c`, `align.c`, `esterr.c`; MIT, Heng Li), from seeds the caller found: chains (see `chaining`), the primary and

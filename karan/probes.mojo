@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 Probes for profiling, compiled in only by a build with `-D KARAN_PROBES` (see `benchmarks/profile.py`):
 per pair, the engine that settled it, the time each phase took and the work each did. A normal build

@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Real Illumina, PacBio HiFi and nanopore PromethION pairs, the technologies QuickEd's evaluation adds to
 A*PA2's nanopore reads: reads of HG002 from Genome in a Bottle (Zook et al., Scientific Data 2016), each
 against the stretch of HG002's own genome it came from, the T2T HG002 Q100 assembly v1.1 (Hansen et al., Cell

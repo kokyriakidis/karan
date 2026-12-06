@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 Smith-Waterman local alignment scores in SIMD lanes, one pair (or one database reference against a
 query) per lane, sweeping the whole matrix a row at a time as SWIPE does (Rognes, 2011).

@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """What every benchmark shares: the rivals' pins and builds, the CPU every tool is built for, the runners'
 `seq` protocol, and the rivals' kept results.
 

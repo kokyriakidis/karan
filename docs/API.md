@@ -118,7 +118,7 @@ piece. At unit costs the bit-parallel band keeps its tiles' edges for the traceb
 alignment byte for byte (see `band.retrace`). The sweeps keep a few rows whatever the cap.
 
 ```mojo
-def align(reference: Span[UInt8], query: Span[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, band: Band = Band(), ties: Ties = Ties.KSW2, eqx: Bool = True, max_memory: Int = Int(83886080)) -> Alignment
+def align(reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, band: Band = Band(), ties: Ties = Ties.KSW2, eqx: Bool = True, max_memory: Int = Int(83886080)) -> Alignment
 ```
 
 `align` over the two sequences' bytes where they lie, no `String` made of them (see `distance`): the same alignment, the CIGAR its `ties` picks byte for byte.
@@ -130,7 +130,7 @@ def align(reference: String, query: String, costs: Costs = Costs.edit(), mode: M
 `align`, or None when the cost would pass `max_cost` or no alignment fits `band`, found as `distance` finds that, with no fronts traced. A mode with a match score, which maximizes a score, takes no cap.
 
 ```mojo
-def align(reference: Span[UInt8], query: Span[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, max_cost: Int, band: Band = Band(), ties: Ties = Ties.KSW2, eqx: Bool = True, max_memory: Int = Int(83886080)) -> Optional[Alignment]
+def align(reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, max_cost: Int, band: Band = Band(), ties: Ties = Ties.KSW2, eqx: Bool = True, max_memory: Int = Int(83886080)) -> Optional[Alignment]
 ```
 
 `align` under a cap, over the two sequences' bytes.
@@ -182,7 +182,7 @@ it could cross, raise the guess until the answer fits under it. Other costs take
 both ends, keeping only a few costs' fronts, so a few rows of memory however long the pair.
 
 ```mojo
-def distance(reference: Span[UInt8], query: Span[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, band: Band = Band()) -> Int
+def distance(reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, band: Band = Band()) -> Int
 ```
 
 `distance` over the two sequences' bytes where they lie, a `List[UInt8]`'s or any buffer's, no `String` made of them: the same cost. Each single-pair call under `Costs` has such an overload, and every search beneath it reads the bytes alone, so the `String` overloads pass theirs down.
@@ -194,7 +194,7 @@ def distance(reference: String, query: String, costs: Costs = Costs.edit(), mode
 `distance`, or None when it would pass `max_cost` or no alignment fits `band`: the searches stop once each has grown to about half of `max_cost` without the two meeting within it, so a pair far over costs a fraction of its full search.
 
 ```mojo
-def distance(reference: Span[UInt8], query: Span[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, max_cost: Int, band: Band = Band()) -> Optional[Int]
+def distance(reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, max_cost: Int, band: Band = Band()) -> Optional[Int]
 ```
 
 `distance` under a cap, over the two sequences' bytes.
@@ -230,7 +230,7 @@ def local_scores(reference: String, query: String, costs: Costs, mode: Mode, *, 
 A local alignment's best score and where it ends, with the best score of an alignment ending more than `window` reference letters away, as SSW's `score2` and `ref_end2` report it for a mapping quality (see `LocalScores`): one sweep, with no alignment traced. The window is half the query, and at least 15, by default, as SSW suggests.
 
 ```mojo
-def local_scores(reference: Span[UInt8], query: Span[UInt8], costs: Costs, mode: Mode, *, window: Optional[Int] = None) -> LocalScores
+def local_scores(reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs, mode: Mode, *, window: Optional[Int] = None) -> LocalScores
 ```
 
 `local_scores` over the two sequences' bytes, no `String` made of them.
@@ -244,7 +244,7 @@ def score(reference: String, query: String, costs: Costs, mode: Mode = Mode.GLOB
 The best score `align` would return, with no alignment traced: for a mode with a match score its matches' reward less its costs, else minus the least cost, `distance`'s. A local alignment or free ends with a reward take the sweep alone, an extension its search alone, and a global alignment with a reward the wavefront's cost with the reward folded in, so each skips the traceback.
 
 ```mojo
-def score(reference: Span[UInt8], query: Span[UInt8], costs: Costs, mode: Mode = Mode.GLOBAL, *, band: Band = Band()) -> Int
+def score(reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs, mode: Mode = Mode.GLOBAL, *, band: Band = Band()) -> Int
 ```
 
 `score` over the two sequences' bytes, no `String` made of them.
@@ -279,7 +279,7 @@ any other mode each pair's `score`. Every kept hit is then aligned on its own, w
 ### `encode_nt4`
 
 ```mojo
-def encode_nt4(text: Span[UInt8]) -> List[UInt8]
+def encode_nt4(text: ImmSpan[UInt8]) -> List[UInt8]
 ```
 
 Letters as minimap2 codes them (`seq_nt4_table`): A 0, C 1, G 2, T 3 in either case, anything else 4.
@@ -331,7 +331,7 @@ def distance(mut self, reference: String, query: String, costs: Costs = Costs.ed
 `distance`, through this aligner's memory.
 
 ```mojo
-def distance(mut self, reference: Span[UInt8], query: Span[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, band: Band = Band()) -> Int
+def distance(mut self, reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, band: Band = Band()) -> Int
 ```
 
 `distance` over the two sequences' bytes, through this aligner's memory.
@@ -343,7 +343,7 @@ def distance(mut self, reference: String, query: String, costs: Costs = Costs.ed
 `distance` under a cap, through this aligner's memory.
 
 ```mojo
-def distance(mut self, reference: Span[UInt8], query: Span[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, max_cost: Int, band: Band = Band()) -> Optional[Int]
+def distance(mut self, reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, max_cost: Int, band: Band = Band()) -> Optional[Int]
 ```
 
 `distance` under a cap over the two sequences' bytes, through this aligner's memory.
@@ -357,7 +357,7 @@ def align(mut self, reference: String, query: String, costs: Costs = Costs.edit(
 `align`, through this aligner's memory: the same alignment, the CIGAR its `ties` picks.
 
 ```mojo
-def align(mut self, reference: Span[UInt8], query: Span[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, band: Band = Band(), ties: Ties = Ties.KSW2, eqx: Bool = True, max_memory: Int = Int(83886080), runs: Bool = False) -> Alignment
+def align(mut self, reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, band: Band = Band(), ties: Ties = Ties.KSW2, eqx: Bool = True, max_memory: Int = Int(83886080), runs: Bool = False) -> Alignment
 ```
 
 `align` over the two sequences' bytes, through this aligner's memory: a caller holding its sequences as bytes, as a POA graph's or a FASTQ reader's are, makes no `String` a call. The bytes may be letters or the bases' 2-bit codes (0 `A`, 1 `C`, 2 `G`, 3 `T`; any other byte a symbol of its own), the same alignment either way, both sequences the same way: a code matches only itself, never its letter. With `runs`, the CIGAR comes as `Alignment.runs`, numbers (`cigar.run_of`), `cigar` left empty: no text written and parsed back.
@@ -369,7 +369,7 @@ def align(mut self, reference: String, query: String, costs: Costs = Costs.edit(
 `align` under a cap, through this aligner's memory.
 
 ```mojo
-def align(mut self, reference: Span[UInt8], query: Span[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, max_cost: Int, band: Band = Band(), ties: Ties = Ties.KSW2, eqx: Bool = True, max_memory: Int = Int(83886080)) -> Optional[Alignment]
+def align(mut self, reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, max_cost: Int, band: Band = Band(), ties: Ties = Ties.KSW2, eqx: Bool = True, max_memory: Int = Int(83886080)) -> Optional[Alignment]
 ```
 
 `align` under a cap over the two sequences' bytes, through this aligner's memory.
@@ -526,7 +526,7 @@ def LongAligner.__init__(out self)
 #### `chains`
 
 ```mojo
-def chains(self, reference_length: Int, query_length: Int, seeds: Span[Seed], preset: LongPreset, name_hash: UInt32 = UInt32(0)) -> List[LongChain]
+def chains(self, reference_length: Int, query_length: Int, seeds: ImmSpan[Seed], preset: LongPreset, name_hash: UInt32 = UInt32(0)) -> List[LongChain]
 ```
 
 The chains minimap2 would go on to align, best first, without aligning them: the seeds chained and re-chained, primaries and secondaries chosen. Raises as `align` does, on the preset or a seed past either length.
@@ -534,7 +534,7 @@ The chains minimap2 would go on to align, best first, without aligning them: the
 #### `align`
 
 ```mojo
-def align(mut self, reference: Span[UInt8], query: Span[UInt8], seeds: Span[Seed], preset: LongPreset, name_hash: UInt32 = UInt32(0), repeat_length: Int = Int(0)) -> List[LongAlignment]
+def align(mut self, reference: ImmSpan[UInt8], query: ImmSpan[UInt8], seeds: ImmSpan[Seed], preset: LongPreset, name_hash: UInt32 = UInt32(0), repeat_length: Int = Int(0)) -> List[LongAlignment]
 ```
 
 The query's alignments to the reference as minimap2 makes them from these seeds, best first: primaries, then secondaries within `pri_ratio` of theirs. The sequences are minimap2's codes (`encode_nt4`); seeds hold forward-strand query positions. `name_hash` (`name_hash(query_name)`) breaks ties among equal chains as minimap2 breaks them for that name; `repeat_length`, the query letters under seeds left out as too frequent (minimap2's `rep_len`), lowers mapping qualities as minimap2's does.

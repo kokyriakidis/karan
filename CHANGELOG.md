@@ -5,10 +5,12 @@ release's notes (see `.github/workflows/release.yml`).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-06
+
 The first release: exact pairwise alignment in every mode, from Mojo, C, C++, Python and the command
 line.
 
-Licensed under the Mozilla Public License 2.0 (see LICENSE and NOTICE).
+Licensed under the MIT License (see LICENSE and NOTICE).
 
 Formerly dinara-align: the project, the Mojo and Python packages (`karan`), the command line (`karan`)
 and the C library (`libkaran`, `karan.h`, `karan_*`, `KARAN_*`, `karan::`) all take the one name.

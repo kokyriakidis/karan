@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
-#
 # Builds a Mojo program for a baseline CPU and puts beside it the runtime libraries it loads from the pixi
 # environment, so the folder runs on a machine with neither pixi nor Mojo:
 #

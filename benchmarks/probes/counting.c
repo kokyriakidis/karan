@@ -1,6 +1,3 @@
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-// MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//
 // Counts a process's allocations and bulk copies, preloaded under it on Linux (`LD_PRELOAD`), for
 // `benchmarks/profile.py probes`: every call of malloc, calloc, realloc, the aligned allocators and free,
 // and of the Mojo runtime's own allocator, `KGEN_CompilerRT_AlignedAlloc` and its free, which Mojo's lists

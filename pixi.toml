@@ -2,7 +2,7 @@
 authors = ["Konstantinos Kyriakidis <kkyriaki@ucsc.edu>"]
 channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
 description = "Exact pairwise sequence alignment in Mojo: edit distance after A*PA2, gap-affine and two-piece wavefront after BiWFA, local, semi-global and extension alignment, on CPU and GPU"
-license = "MPL-2.0"
+license = "MIT"
 license-file = "LICENSE"
 name = "karan"
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]

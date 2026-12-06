@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 One pair's search, chosen for its costs and mode: which engine finds its cost (`cost_within`) and its alignment
 (`aligned_within`), the bit-parallel edit distance, the gap-affine wavefront, the sweeps or the lanes, and the

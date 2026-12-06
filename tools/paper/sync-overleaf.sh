@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
-#
 # Pushes paper/, as committed, to the Overleaf project behind the `overleaf` remote (Overleaf's Git
 # integration), so that the project holds exactly the paper's files.
 #

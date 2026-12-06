@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Times batches of short-read global scores, on one core and on every core, as Accelign's short-read case
 study does on every core (Kallenborn et al., BMC Bioinformatics 2026), against the CPU aligners it compares.
 

@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Exact pairwise alignment of DNA, or any text, from Python: karan's Mojo library.
 
 >>> import karan
@@ -324,7 +322,7 @@ class Alignment:
     query_start: int
     query_end: int
 
-    def runs(self) -> list:
+    def runs(self) -> list[tuple[int, str]]:
         """The CIGAR as `(length, operation)` pairs."""
         out, length = [], 0
         for letter in self.cigar:
@@ -335,7 +333,7 @@ class Alignment:
                 length = 0
         return out
 
-    def gapped(self, reference: Text, query: Text) -> tuple:
+    def gapped(self, reference: Text, query: Text) -> tuple[str, str]:
         """The aligned parts of both as two rows of one length, `-` against each gapped letter."""
         reference, query = _text(reference), _text(query)
         top, bottom = [], []
@@ -558,7 +556,7 @@ def distances(
     band: Optional[Band] = None,
     max_cost: Optional[int] = None,
     threads: int = 0,
-) -> list:
+) -> list[Optional[int]]:
     """Every pair's `distance`, the pairs spread over `threads` threads, the caller's own alone for zero."""
     options = _options(band, max_cost, True, "left", None)
     arguments = (
@@ -582,7 +580,7 @@ def alignments(
     eqx: bool = True,
     max_memory: Optional[int] = None,
     threads: int = 0,
-) -> list:
+) -> list[Optional[Alignment]]:
     """Every pair's `align`, the pairs spread over `threads` threads, the caller's own alone for zero."""
     options = _options(band, max_cost, eqx, ties, max_memory)
     arguments = (
@@ -616,7 +614,7 @@ def search(
     aligned: bool = False,
     ties: str = "ksw2",
     threads: int = 0,
-) -> list:
+) -> list[Hit]:
     """The query against every reference, the best first: each reference's `Hit`; with `best` that
     many alone, with `max_cost` those within it, with `aligned` their alignments. A local search scores
     a block of references at once, one to a SIMD lane."""

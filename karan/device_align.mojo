@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Gotoh's affine-gap alignment under a substitution table, on the GPU, with the same recurrence, decisions
 and tie rules as the host's (see `gotoh`).
 

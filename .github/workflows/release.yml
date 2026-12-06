@@ -36,11 +36,12 @@ jobs:
         run: |
           pixi run build-c
           pixi run build-cli
-          pixi run build-python
+          pixi run build-wheel
           mkdir -p dist
           tar -C build -czf dist/karan-${{ github.ref_name }}-${{ matrix.name }}-c.tar.gz c
           tar -C build -czf dist/karan-${{ github.ref_name }}-${{ matrix.name }}-cli.tar.gz cli
           tar -C build -czf dist/karan-${{ github.ref_name }}-${{ matrix.name }}-python.tar.gz python
+          cp build/dist/*.whl dist/
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

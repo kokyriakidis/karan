@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 Build-time switches that each turn one technique off, for measuring what it contributes: a build
 with `-D ABLATE_REGROUP` and the like against one without, everything else alike. A normal build

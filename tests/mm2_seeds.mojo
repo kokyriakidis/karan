@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 minimap2 2.28's seeds (`sketch.c`, `seed.c`, `index.c`, `map.c`; MIT, Heng Li), for the tests and the parity
 harness only: karan takes seeds from its caller and indexes nothing. The (w, k) minimizers of a reference (one

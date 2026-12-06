@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 Core wavefront storage and stepping primitives for affine and two-piece gap alignment: ends-free
 specifications (`EndsFree`), padded sequence views (`padded`, `padded_into`), compact backtrace

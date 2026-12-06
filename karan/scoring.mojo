@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 Alignment that maximizes a score under a `Scoring`: a substitution table over an alphabet, and affine gap
 scores. Every call routes its pairs to whichever engine serves them fastest, all of them exact.

@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 A global alignment at gap costs over the whole matrix, swept by anti-diagonal in difference recurrences
 (Suzuki and Kasahara, BMC Bioinformatics 2018), for the pairs too divergent for the wavefront, whose work

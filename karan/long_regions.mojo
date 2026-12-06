@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 Minimap2's regions (`hit.c`, `esterr.c`; MIT, Heng Li), ported for `long_align`: a chain as `mm_reg1_t` holds it, then
 its alignment; regions made from chains, primaries and secondaries chosen by query overlap, divergence estimated,

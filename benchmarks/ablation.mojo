@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 The side of `ablation.py` karan runs: every pair of each sample file aligned with its traceback,
 the mean time per alignment over the faster of two passes, and the costs' sum, which every build of the

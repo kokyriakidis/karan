@@ -1,6 +1,3 @@
-/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
- * MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-
 /*
  * karan from C and C++: the least cost of aligning a query to a reference, and an optimal
  * alignment as a CIGAR, under unit costs (the edit distance), gap-affine or two-piece gap-affine costs,
@@ -230,6 +227,46 @@ int64_t karan_alignments(int64_t pairs, const char *const *references, const int
                           const karan_mode *mode, const karan_options *options, int64_t threads,
                           karan_alignment *alignments, int64_t *statuses);
 
+/*
+ * A substitution table and affine gap scores: letter `i` of `alphabet` indexes row and column `i` of
+ * `substitutions` (`alphabet_size * alphabet_size` int8 scores, row-major). A gap of `k` letters scores
+ * `opening + k * extension` (`opening <= 0`, `extension < 0`). A null `karan_scoring *` uses minimap2's
+ * DNA defaults (`"ACGT"`, match 2, mismatch -4, opening -4, extension -2).
+ */
+typedef struct {
+    const char *alphabet;        /* Letters the table indexes (1 to 32 bytes, excluding '-'). */
+    int64_t alphabet_size;       /* Byte length of `alphabet`. */
+    const int8_t *substitutions; /* `alphabet_size * alphabet_size` scores, row-major. */
+    int64_t opening;             /* Gap opening score (<= 0). */
+    int64_t extension;           /* Gap extension score (< 0). */
+} karan_scoring;
+
+/* Optimal score under `scoring` (null for DNA defaults) into `*score`; zero, or a KARAN_ code. */
+int64_t karan_scoring_score(const char *reference, int64_t reference_length, const char *query,
+                            int64_t query_length, const karan_scoring *scoring, const karan_mode *mode,
+                            int64_t *score);
+
+/* Optimal alignment under `scoring` (null for DNA defaults) into `alignment`; zero, or a KARAN_ code.
+ * Free `alignment->cigar` with `karan_free`. */
+int64_t karan_scoring_align(const char *reference, int64_t reference_length, const char *query,
+                            int64_t query_length, const karan_scoring *scoring, const karan_mode *mode,
+                            const karan_options *options, karan_alignment *alignment);
+
+/* Every pair's `karan_scoring_score` into `scores[i]` and status (0 or KARAN_ code) into `statuses[i]`,
+ * spread over `threads` threads (0 or 1: caller's thread). */
+int64_t karan_scoring_scores(int64_t pairs, const char *const *references, const int64_t *reference_lengths,
+                             const char *const *queries, const int64_t *query_lengths,
+                             const karan_scoring *scoring, const karan_mode *mode, int64_t threads,
+                             int64_t *scores, int64_t *statuses);
+
+/* Every pair's `karan_scoring_align` into `alignments[i]` and status (0 or KARAN_ code) into
+ * `statuses[i]`, spread over `threads` threads (0 or 1: caller's thread). */
+int64_t karan_scoring_alignments(int64_t pairs, const char *const *references, const int64_t *reference_lengths,
+                                 const char *const *queries, const int64_t *query_lengths,
+                                 const karan_scoring *scoring, const karan_mode *mode,
+                                 const karan_options *options, int64_t threads,
+                                 karan_alignment *alignments, int64_t *statuses);
+
 #ifdef __cplusplus
 }
 
@@ -238,6 +275,7 @@ int64_t karan_alignments(int64_t pairs, const char *const *references, const int
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -317,8 +355,9 @@ struct Mode {
                           int64_t end_bonus = 0) {
         return {{KARAN_EXTENSION, 0, 0, 0, 0, match_score, anchor == Anchor::end ? 1 : 0, zdrop, end_bonus}};
     }
-    /* The best-scoring alignment of any part of each, a match earning `match_score`: Smith-Waterman. */
-    static Mode local(int64_t match_score) { return {{KARAN_LOCAL, 0, 0, 0, 0, match_score, 0, 0}}; }
+    /* The best-scoring alignment of any part of each, a match earning `match_score`: Smith-Waterman.
+     * Under a `Scoring`, use `Mode::local()` (default 0, since the table supplies match rewards). */
+    static Mode local(int64_t match_score = 0) { return {{KARAN_LOCAL, 0, 0, 0, 0, match_score, 0, 0}}; }
     /* The best-scoring alignment with every end gap free, a match earning `match_score`: an overlap. */
     static Mode overlap(int64_t match_score) {
         // With costs alone every end free lets the empty alignment win.
@@ -335,15 +374,61 @@ struct Band {
     static Band around(int64_t width) { return Band{-width, width}; }
 };
 
-/* Which of several equally good alignments a CIGAR spells: indels placed left, as minimap2 places them,
- * or right, WFA2-lib's CIGAR byte for byte. */
 /* Which of equally good alignments: KSW2's (minimap2's, the default), every edit left, or every edit right
  * (WFA2-lib's CIGAR byte for byte). */
 enum class Ties { ksw2, left, right };
 
+/* A substitution matrix and affine gap scores (see `karan_scoring`). */
+struct Scoring {
+    std::string alphabet;
+    std::vector<int8_t> substitutions;
+    int64_t opening = -4;
+    int64_t extension = -2;
+
+    /* Minimap2's DNA defaults over `"ACGT"`: match 2, mismatch -4, gap of k = -(4 + 2k). */
+    static Scoring dna() { return uniform(2, -4, -4, -2, "ACGT"); }
+    /* Unit edit distance as scores: match 0, mismatch -1, gap of k = -k. */
+    static Scoring edit_distance(std::string alphabet = "ACGT") {
+        return uniform(0, -1, 0, -1, std::move(alphabet));
+    }
+    /* Uniform match/mismatch scores over `alphabet`. */
+    static Scoring uniform(int8_t match_score, int8_t mismatch_score, int64_t opening = -4,
+                           int64_t extension = -2, std::string alphabet = "ACGT") {
+        size_t n = alphabet.size();
+        std::vector<int8_t> table(n * n, mismatch_score);
+        for (size_t i = 0; i < n; ++i) table[i * n + i] = match_score;
+        return {std::move(alphabet), std::move(table), opening, extension};
+    }
+    /* Custom row-major `substitutions` table of size `alphabet.size() * alphabet.size()`. */
+    static Scoring tabulated(std::string alphabet, std::vector<int8_t> substitutions, int64_t opening = -4,
+                             int64_t extension = -2) {
+        return {std::move(alphabet), std::move(substitutions), opening, extension};
+    }
+};
+
 namespace detail {
 inline int64_t ties_code(Ties ties) { return ties == Ties::right ? 1 : (ties == Ties::left ? 2 : 0); }
+inline karan_scoring c_scoring(const Scoring &s) {
+    if (s.substitutions.size() != s.alphabet.size() * s.alphabet.size())
+        throw std::invalid_argument("karan: substitution matrix size must equal alphabet.size()^2");
+    return {s.alphabet.data(), static_cast<int64_t>(s.alphabet.size()), s.substitutions.data(), s.opening,
+            s.extension};
+}
 }  // namespace detail
+
+/* One CIGAR operation run: `length` bases of `op` (`=`, `X`, `M`, `D`, `I`). */
+struct CigarOp {
+    int64_t length;
+    char op;
+};
+
+/* Column counts of an alignment, for PAF/SAM reporting. */
+struct Counts {
+    int64_t matches = 0;
+    int64_t mismatches = 0;
+    int64_t deleted = 0;
+    int64_t inserted = 0;
+};
 
 /* An optimal alignment (see `karan_alignment`). */
 struct Alignment {
@@ -352,6 +437,132 @@ struct Alignment {
     std::string cigar;  /* The CIGAR, its memory the string's own. */
     /* The aligned spans, `reference[reference_start:reference_end]` and `query[query_start:query_end]`. */
     int64_t reference_start, reference_end, query_start, query_end;
+
+    /* The CIGAR parsed into `(length, op)` runs. */
+    std::vector<CigarOp> runs() const {
+        std::vector<CigarOp> out;
+        int64_t length = 0;
+        for (char c : cigar) {
+            if (c >= '0' && c <= '9') {
+                length = length * 10 + (c - '0');
+            } else {
+                out.push_back({length, c});
+                length = 0;
+            }
+        }
+        return out;
+    }
+
+    /* Aligned rows of equal length with '-' for gaps (`{reference_row, query_row}`). */
+    std::pair<std::string, std::string> gapped(std::string_view reference, std::string_view query) const {
+        std::string top, bottom;
+        int64_t r = reference_start, q = query_start;
+        for (const auto &run : runs()) {
+            if (run.op == 'D') {
+                top.append(reference.substr(static_cast<size_t>(r), static_cast<size_t>(run.length)));
+                bottom.append(static_cast<size_t>(run.length), '-');
+                r += run.length;
+            } else if (run.op == 'I') {
+                top.append(static_cast<size_t>(run.length), '-');
+                bottom.append(query.substr(static_cast<size_t>(q), static_cast<size_t>(run.length)));
+                q += run.length;
+            } else {
+                top.append(reference.substr(static_cast<size_t>(r), static_cast<size_t>(run.length)));
+                bottom.append(query.substr(static_cast<size_t>(q), static_cast<size_t>(run.length)));
+                r += run.length;
+                q += run.length;
+            }
+        }
+        return {std::move(top), std::move(bottom)};
+    }
+
+    /* Matches, mismatches, deletions, and insertions across the aligned span. */
+    Counts counts(std::string_view reference, std::string_view query) const {
+        Counts out{};
+        int64_t r = reference_start, q = query_start;
+        for (const auto &run : runs()) {
+            if (run.op == 'D') {
+                out.deleted += run.length;
+                r += run.length;
+            } else if (run.op == 'I') {
+                out.inserted += run.length;
+                q += run.length;
+            } else {
+                for (int64_t i = 0; i < run.length; ++i) {
+                    if (reference[static_cast<size_t>(r + i)] == query[static_cast<size_t>(q + i)])
+                        ++out.matches;
+                    else
+                        ++out.mismatches;
+                }
+                r += run.length;
+                q += run.length;
+            }
+        }
+        return out;
+    }
+
+    /* SAM CIGAR with unaligned query flanks clipped (`S` soft-clip, or `H` with `hard = true`). */
+    std::string clipped_cigar(int64_t query_length, bool hard = false) const {
+        char clip = hard ? 'H' : 'S';
+        std::string out;
+        if (query_start > 0) {
+            out += std::to_string(query_start);
+            out.push_back(clip);
+        }
+        out += cigar;
+        if (query_length > query_end) {
+            out += std::to_string(query_length - query_end);
+            out.push_back(clip);
+        }
+        return out;
+    }
+
+    /* SAM `NM` tag: mismatches + deletions + insertions. */
+    int64_t edit_distance(std::string_view reference, std::string_view query) const {
+        Counts c = counts(reference, query);
+        return c.mismatches + c.deleted + c.inserted;
+    }
+
+    /* Sequence identity (`matches / alignment_columns`), or 0.0 for an empty alignment. */
+    double identity(std::string_view reference, std::string_view query) const {
+        Counts c = counts(reference, query);
+        int64_t cols = c.matches + c.mismatches + c.deleted + c.inserted;
+        return cols > 0 ? static_cast<double>(c.matches) / static_cast<double>(cols) : 0.0;
+    }
+
+    /* SAM `MD:Z` tag: reference bases deleted or mismatched across the alignment. */
+    std::string mismatch_string(std::string_view reference, std::string_view query) const {
+        std::string out;
+        int64_t matched = 0;
+        int64_t r = reference_start, q = query_start;
+        for (const auto &run : runs()) {
+            if (run.op == 'I') {
+                q += run.length;
+            } else if (run.op == 'D') {
+                out += std::to_string(matched);
+                out.push_back('^');
+                out.append(reference.substr(static_cast<size_t>(r), static_cast<size_t>(run.length)));
+                matched = 0;
+                r += run.length;
+            } else {
+                for (int64_t i = 0; i < run.length; ++i) {
+                    char rb = reference[static_cast<size_t>(r + i)];
+                    char qb = query[static_cast<size_t>(q + i)];
+                    if (rb == qb) {
+                        ++matched;
+                    } else {
+                        out += std::to_string(matched);
+                        out.push_back(rb);
+                        matched = 0;
+                    }
+                }
+                r += run.length;
+                q += run.length;
+            }
+        }
+        out += std::to_string(matched);
+        return out;
+    }
 };
 
 /* The wrapper's internals, called by the functions below it. */
@@ -416,6 +627,24 @@ struct Batch {
     /* Pair `i` is `firsts[i]` against `seconds[i]`; the two must be as long. */
     Batch(const std::vector<std::string_view> &firsts, const std::vector<std::string_view> &seconds) {
         if (firsts.size() != seconds.size()) throw std::invalid_argument("karan: a batch's sides differ in length");
+        references.reserve(firsts.size());
+        reference_lengths.reserve(firsts.size());
+        queries.reserve(firsts.size());
+        query_lengths.reserve(firsts.size());
+        for (size_t index = 0; index < firsts.size(); ++index) {
+            references.push_back(firsts[index].data());
+            reference_lengths.push_back(static_cast<int64_t>(firsts[index].size()));
+            queries.push_back(seconds[index].data());
+            query_lengths.push_back(static_cast<int64_t>(seconds[index].size()));
+        }
+    }
+    /* Zero-copy view over `std::vector<std::string>` batches. */
+    Batch(const std::vector<std::string> &firsts, const std::vector<std::string> &seconds) {
+        if (firsts.size() != seconds.size()) throw std::invalid_argument("karan: a batch's sides differ in length");
+        references.reserve(firsts.size());
+        reference_lengths.reserve(firsts.size());
+        queries.reserve(firsts.size());
+        query_lengths.reserve(firsts.size());
         for (size_t index = 0; index < firsts.size(); ++index) {
             references.push_back(firsts[index].data());
             reference_lengths.push_back(static_cast<int64_t>(firsts[index].size()));
@@ -659,6 +888,212 @@ class Aligner {
   private:
     karan_aligner *handle_;
 };
+
+/* Optimal score under a custom `Scoring` substitution table. */
+inline int64_t score(std::string_view reference, std::string_view query, const Scoring &scoring,
+                     const Mode &mode = Mode::global()) {
+    karan_scoring s = detail::c_scoring(scoring);
+    int64_t found = 0;
+    detail::check(karan_scoring_score(reference.data(), static_cast<int64_t>(reference.size()), query.data(),
+                                      static_cast<int64_t>(query.size()), &s, &mode.fields, &found));
+    return found;
+}
+
+/* Optimal alignment under a custom `Scoring` substitution table. */
+inline Alignment align(std::string_view reference, std::string_view query, const Scoring &scoring,
+                       const Mode &mode = Mode::global(), bool eqx = true, int64_t max_memory = 0) {
+    karan_scoring s = detail::c_scoring(scoring);
+    karan_options options{INT64_MIN, INT64_MAX, -1, eqx ? 1 : 0, 0, max_memory};
+    karan_alignment found{};
+    detail::check(karan_scoring_align(reference.data(), static_cast<int64_t>(reference.size()), query.data(),
+                                      static_cast<int64_t>(query.size()), &s, &mode.fields, &options, &found));
+    Alignment result{found.cost,          found.score,
+                     std::string(found.cigar, static_cast<size_t>(found.cigar_length)),
+                     found.reference_start, found.reference_end, found.query_start, found.query_end};
+    karan_free(found.cigar);
+    return result;
+}
+
+namespace detail {
+inline std::vector<int64_t> scoring_scores(const Batch &batch, const Scoring &scoring, const Mode &mode,
+                                           int threads) {
+    karan_scoring s = c_scoring(scoring);
+    std::vector<int64_t> results(batch.references.size());
+    std::vector<int64_t> statuses(batch.references.size());
+    check(karan_scoring_scores(batch.size(), batch.references.data(), batch.reference_lengths.data(),
+                               batch.queries.data(), batch.query_lengths.data(), &s, &mode.fields, threads,
+                               results.data(), statuses.data()));
+    for (int64_t st : statuses) check(st);
+    return results;
+}
+
+inline std::vector<Alignment> scoring_alignments(const Batch &batch, const Scoring &scoring, const Mode &mode,
+                                                 bool eqx, int threads, int64_t max_memory) {
+    karan_scoring s = c_scoring(scoring);
+    karan_options options{INT64_MIN, INT64_MAX, -1, eqx ? 1 : 0, 0, max_memory};
+    std::vector<karan_alignment> found(batch.references.size());
+    std::vector<int64_t> statuses(batch.references.size());
+    check(karan_scoring_alignments(batch.size(), batch.references.data(), batch.reference_lengths.data(),
+                                   batch.queries.data(), batch.query_lengths.data(), &s, &mode.fields, &options,
+                                   threads, found.data(), statuses.data()));
+    std::vector<Alignment> results;
+    results.reserve(found.size());
+    int64_t failed = 0;
+    for (size_t i = 0; i < found.size(); ++i) {
+        if (statuses[i] != 0) {
+            if (failed == 0) failed = statuses[i];
+        } else {
+            results.push_back({found[i].cost, found[i].score,
+                               std::string(found[i].cigar, static_cast<size_t>(found[i].cigar_length)),
+                               found[i].reference_start, found[i].reference_end, found[i].query_start,
+                               found[i].query_end});
+            karan_free(found[i].cigar);
+        }
+    }
+    if (failed != 0) check(failed);
+    return results;
+}
+
+inline std::vector<std::string_view> as_views(const std::vector<std::string> &items) {
+    std::vector<std::string_view> out;
+    out.reserve(items.size());
+    for (const auto &s : items) out.emplace_back(s);
+    return out;
+}
+}  // namespace detail
+
+/* Batch scores under a custom `Scoring` table, over `threads` threads. */
+inline std::vector<int64_t> scores(const std::vector<std::string_view> &references,
+                                   const std::vector<std::string_view> &queries, const Scoring &scoring,
+                                   const Mode &mode = Mode::global(), int threads = 0) {
+    return detail::scoring_scores(detail::Batch(references, queries), scoring, mode, threads);
+}
+template <typename S, typename = std::enable_if_t<std::is_same_v<S, std::string>>>
+inline std::vector<int64_t> scores(const std::vector<S> &references,
+                                   const std::vector<S> &queries, const Scoring &scoring,
+                                   const Mode &mode = Mode::global(), int threads = 0) {
+    return detail::scoring_scores(detail::Batch(references, queries), scoring, mode, threads);
+}
+
+/* Batch alignments under a custom `Scoring` table, over `threads` threads. */
+inline std::vector<Alignment> alignments(const std::vector<std::string_view> &references,
+                                         const std::vector<std::string_view> &queries, const Scoring &scoring,
+                                         const Mode &mode = Mode::global(), bool eqx = true, int threads = 0,
+                                         int64_t max_memory = 0) {
+    return detail::scoring_alignments(detail::Batch(references, queries), scoring, mode, eqx, threads,
+                                      max_memory);
+}
+template <typename S, typename = std::enable_if_t<std::is_same_v<S, std::string>>>
+inline std::vector<Alignment> alignments(const std::vector<S> &references,
+                                         const std::vector<S> &queries, const Scoring &scoring,
+                                         const Mode &mode = Mode::global(), bool eqx = true, int threads = 0,
+                                         int64_t max_memory = 0) {
+    return detail::scoring_alignments(detail::Batch(references, queries), scoring, mode, eqx, threads,
+                                      max_memory);
+}
+
+/* `std::vector<std::string>` overloads for `Costs` batches and `search` (zero string copies). */
+template <typename S, typename = std::enable_if_t<std::is_same_v<S, std::string>>>
+inline std::vector<int64_t> distances(const std::vector<S> &references,
+                                      const std::vector<S> &queries,
+                                      const Costs &costs = Costs::edit(), const Mode &mode = Mode::global(),
+                                      Band band = {}, int threads = 0) {
+    std::vector<int64_t> results = detail::distances(detail::Batch(references, queries), costs, mode, band, -1, threads);
+    for (int64_t result : results) detail::check(result);
+    return results;
+}
+
+template <typename S, typename = std::enable_if_t<std::is_same_v<S, std::string>>>
+inline std::vector<std::optional<int64_t>> distances_within(const std::vector<S> &references,
+                                                            const std::vector<S> &queries,
+                                                            int64_t max_cost, const Costs &costs = Costs::edit(),
+                                                            const Mode &mode = Mode::global(), Band band = {},
+                                                            int threads = 0) {
+    if (max_cost < 0) {
+        detail::Batch(references, queries);
+        return std::vector<std::optional<int64_t>>(references.size());
+    }
+    std::vector<std::optional<int64_t>> results;
+    for (int64_t result : detail::distances(detail::Batch(references, queries), costs, mode, band, max_cost, threads)) {
+        detail::check(result);
+        results.push_back(result == KARAN_ABOVE_MAX ? std::nullopt : std::optional<int64_t>(result));
+    }
+    return results;
+}
+
+template <typename S, typename = std::enable_if_t<std::is_same_v<S, std::string>>>
+inline std::vector<Alignment> alignments(const std::vector<S> &references,
+                                         const std::vector<S> &queries,
+                                         const Costs &costs = Costs::edit(), const Mode &mode = Mode::global(),
+                                         Band band = {}, Ties ties = Ties::ksw2, bool eqx = true,
+                                         int threads = 0, int64_t max_memory = 0) {
+    std::vector<Alignment> results;
+    for (auto &found : detail::alignments(detail::Batch(references, queries), costs, mode, band, -1, ties, eqx,
+                                          threads, max_memory))
+        results.push_back(std::move(*found));
+    return results;
+}
+
+template <typename S, typename = std::enable_if_t<std::is_same_v<S, std::string>>>
+inline std::vector<std::optional<Alignment>> alignments_within(const std::vector<S> &references,
+                                                               const std::vector<S> &queries,
+                                                               int64_t max_cost, const Costs &costs = Costs::edit(),
+                                                               const Mode &mode = Mode::global(), Band band = {},
+                                                               Ties ties = Ties::ksw2, bool eqx = true,
+                                                               int threads = 0, int64_t max_memory = 0) {
+    if (max_cost < 0) {
+        detail::Batch(references, queries);
+        return std::vector<std::optional<Alignment>>(references.size());
+    }
+    return detail::alignments(detail::Batch(references, queries), costs, mode, band, max_cost, ties, eqx,
+                              threads, max_memory);
+}
+
+template <typename S, typename = std::enable_if_t<std::is_same_v<S, std::string>>>
+inline std::vector<Hit> search(const std::vector<S> &references, std::string_view query,
+                               const Costs &costs = Costs::edit(), const Mode &mode = Mode::global(),
+                               int64_t best = 0, int threads = 0) {
+    return search(detail::as_views(references), query, costs, mode, best, threads);
+}
+
+/* One hit of `search_aligned`: reference index, score, and full alignment. */
+struct AlignedHit {
+    int64_t index;
+    int64_t score;
+    Alignment alignment;
+};
+
+/* Database search returning full alignments for the kept hits, aligned in parallel over `threads`. */
+inline std::vector<AlignedHit> search_aligned(const std::vector<std::string_view> &references,
+                                              std::string_view query, const Costs &costs = Costs::edit(),
+                                              const Mode &mode = Mode::global(), int64_t best = 0,
+                                              Ties ties = Ties::ksw2, bool eqx = true, int threads = 0,
+                                              int64_t max_memory = 0) {
+    std::vector<Hit> hits = search(references, query, costs, mode, best, threads);
+    if (hits.empty()) return {};
+    std::vector<std::string_view> hit_refs, hit_queries;
+    hit_refs.reserve(hits.size());
+    hit_queries.reserve(hits.size());
+    for (const auto &h : hits) {
+        hit_refs.push_back(references[static_cast<size_t>(h.index)]);
+        hit_queries.push_back(query);
+    }
+    std::vector<Alignment> alns = alignments(hit_refs, hit_queries, costs, mode, {}, ties, eqx, threads, max_memory);
+    std::vector<AlignedHit> out;
+    out.reserve(hits.size());
+    for (size_t i = 0; i < hits.size(); ++i)
+        out.push_back({hits[i].index, hits[i].score, std::move(alns[i])});
+    return out;
+}
+
+template <typename S, typename = std::enable_if_t<std::is_same_v<S, std::string>>>
+inline std::vector<AlignedHit> search_aligned(const std::vector<S> &references, std::string_view query,
+                                              const Costs &costs = Costs::edit(),
+                                              const Mode &mode = Mode::global(), int64_t best = 0,
+                                              Ties ties = Ties::ksw2, bool eqx = true, int threads = 0,
+                                              int64_t max_memory = 0) {
+    return search_aligned(detail::as_views(references), query, costs, mode, best, ties, eqx, threads, max_memory);
+}
 
 }  // namespace karan
 #endif

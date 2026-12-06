@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 What the runner built with probes counts around each pair, beside the library's own probes: the
 processor's counters (instructions, cycles, branch misses, first-level and last-level cache misses), read through Linux's `perf_event_open`, user space only; the allocations and bulk copies that

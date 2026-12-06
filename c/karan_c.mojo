@@ -1,5 +1,3 @@
-# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
-# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 The C API of karan: the least cost of aligning a query to a reference, and an optimal alignment
 as a CIGAR, under any `Costs` and `Mode`, for C, C++ and any language with a C foreign-function
@@ -29,10 +27,15 @@ from karan import (
     Hit,
     LocalScores,
     Mode,
+    Placement,
+    Scoring,
     Ties,
+    align,
+    alignments,
     distance,
     local_scores,
     score,
+    scores,
     search,
 )
 from karan.batches import alignments_in_lanes, capped_distances_texts, distances_in_lanes, longest_first
@@ -1236,3 +1239,249 @@ def search_worker(argument: Raw) abi("C") -> Raw:
             _ = floats^
             return argument
         job.run(chunk)
+
+
+def scoring_of(fields: OptionalPointer[Int, MutAnyOrigin]) raises AlignmentError -> Scoring:
+    """`karan_scoring`: alphabet pointer, alphabet length, int8 substitution matrix pointer, gap opening
+    (<= 0) and gap extension (< 0). Null is `Scoring.dna()`."""
+    if not fields:
+        return Scoring.dna()
+    var at = fields.value()
+    var alpha_len = at[unsafe_offset=1]
+    if alpha_len <= 0:
+        raise AlignmentError(ErrorKind.INVALID_SCORING, "an empty alphabet")
+    var alpha_ptr = at.unsafe_offset(0).unsafe_bitcast[ImmPointer[UInt8, MutAnyOrigin]]()[]
+    var sub_ptr = at.unsafe_offset(2).unsafe_bitcast[ImmPointer[Int8, MutAnyOrigin]]()[]
+    var opening = at[unsafe_offset=3]
+    var extension = at[unsafe_offset=4]
+    var alphabet = text_of(Span(unsafe_ptr=alpha_ptr, length=alpha_len))
+    var cells = alpha_len * alpha_len
+    var table = List[Int8](capacity=cells)
+    for idx in range(cells):
+        table.append(sub_ptr[unsafe_offset=idx])
+    return Scoring.tabulated(alphabet, table^, opening, extension)
+
+
+def scoring_failure(error: Error) -> Int:
+    """Maps a `Scoring` call's `Error` to its `KARAN_` status code."""
+    var msg = String(error)
+    if "unknown" in msg or ("letter" in msg and "alphabet" in msg):
+        return UNSUPPORTED_SYMBOLS
+    if "band" in msg or "mode" in msg or "match score" in msg or "cap" in msg or "Z-drop" in msg or "bonus" in msg:
+        return INVALID_MODE
+    if "memory" in msg or "too long" in msg or "32 bits" in msg:
+        return OUT_OF_MEMORY
+    if "gap" in msg or "scores for" in msg or "alphabet" in msg or "reward" in msg:
+        return INVALID_COSTS
+    return UNSUPPORTED_SYMBOLS
+
+
+@export("karan_scoring_score")
+def karan_scoring_score(
+    reference: ImmPointer[UInt8, MutAnyOrigin],
+    reference_length: Int,
+    query: ImmPointer[UInt8, MutAnyOrigin],
+    query_length: Int,
+    scoring: OptionalPointer[Int, MutAnyOrigin],
+    mode: OptionalPointer[Int, MutAnyOrigin],
+    found: MutPointer[Int, MutAnyOrigin],
+) abi("C") -> Int:
+    """Optimal score under a `karan_scoring` substitution table (null for DNA defaults), into `*found`.
+    Zero on success, else a negative `KARAN_` code."""
+    if reference_length < 0 or query_length < 0:
+        return INVALID_LENGTH
+    var parsed_scoring: Scoring
+    var parsed_mode: Mode
+    try:
+        parsed_scoring = scoring_of(scoring)
+        parsed_mode = mode_of(mode)
+    except error:
+        return failure(error)
+    try:
+        var first = sequence(reference, reference_length)
+        var second = sequence(query, query_length)
+        found[] = score(first, second, parsed_scoring, parsed_mode)
+        return 0
+    except error:
+        return scoring_failure(error)
+
+
+@export("karan_scoring_align")
+def karan_scoring_align(
+    reference: ImmPointer[UInt8, MutAnyOrigin],
+    reference_length: Int,
+    query: ImmPointer[UInt8, MutAnyOrigin],
+    query_length: Int,
+    scoring: OptionalPointer[Int, MutAnyOrigin],
+    mode: OptionalPointer[Int, MutAnyOrigin],
+    options: OptionalPointer[Int, MutAnyOrigin],
+    alignment: MutPointer[Int, MutAnyOrigin],
+) abi("C") -> Int:
+    """Optimal alignment under a `karan_scoring` substitution table (null for DNA defaults), into
+    `alignment`. Zero on success, else a negative `KARAN_` code."""
+    if reference_length < 0 or query_length < 0:
+        return INVALID_LENGTH
+    var parsed_scoring: Scoring
+    var parsed_mode: Mode
+    try:
+        parsed_scoring = scoring_of(scoring)
+        parsed_mode = mode_of(mode)
+    except error:
+        return failure(error)
+    var asked = options_of(options)
+    if asked.max_cost >= 0:
+        return INVALID_MODE
+    try:
+        var first = sequence(reference, reference_length)
+        var second = sequence(query, query_length)
+        var result = align(
+            first,
+            second,
+            parsed_scoring,
+            parsed_mode,
+            eqx=asked.eqx,
+            max_memory=asked.max_memory,
+        )
+        return written(result, alignment)
+    except error:
+        return scoring_failure(error)
+
+
+@export("karan_scoring_scores")
+def karan_scoring_scores(
+    pairs: Int,
+    references: CSequences,
+    reference_lengths: CInts,
+    queries: CSequences,
+    query_lengths: CInts,
+    scoring: OptionalPointer[Int, MutAnyOrigin],
+    mode: OptionalPointer[Int, MutAnyOrigin],
+    threads: Int,
+    results: MutPointer[Int, MutAnyOrigin],
+    statuses: MutPointer[Int, MutAnyOrigin],
+) abi("C") -> Int:
+    """Batch `karan_scoring_score` across `threads` threads (0 or 1: caller's thread). Writes each pair's
+    score to `results[i]` and status (0 or `KARAN_` code) to `statuses[i]`."""
+    var parsed_scoring: Scoring
+    var parsed_mode: Mode
+    try:
+        parsed_scoring = scoring_of(scoring)
+        parsed_mode = mode_of(mode)
+    except error:
+        return failure(error)
+    if pairs <= 0:
+        return 0
+    var valid_lengths = True
+    for i in range(pairs):
+        if reference_lengths[unsafe_offset=i] < 0 or query_lengths[unsafe_offset=i] < 0:
+            valid_lengths = False
+            break
+    var workers = max(threads, 1)
+    if valid_lengths:
+        var refs = List[String](capacity=pairs)
+        var qs = List[String](capacity=pairs)
+        for i in range(pairs):
+            refs.append(sequence(references[unsafe_offset=i], reference_lengths[unsafe_offset=i]))
+            qs.append(sequence(queries[unsafe_offset=i], query_lengths[unsafe_offset=i]))
+        try:
+            var batch = scores(refs, qs, parsed_scoring, parsed_mode, placement=Placement.on_cpu(workers))
+            for i in range(pairs):
+                results[unsafe_offset=i] = batch[i]
+                statuses[unsafe_offset=i] = 0
+            return 0
+        except _:
+            pass
+    for i in range(pairs):
+        var rlen = reference_lengths[unsafe_offset=i]
+        var qlen = query_lengths[unsafe_offset=i]
+        if rlen < 0 or qlen < 0:
+            results[unsafe_offset=i] = 0
+            statuses[unsafe_offset=i] = INVALID_LENGTH
+            continue
+        try:
+            var first = sequence(references[unsafe_offset=i], rlen)
+            var second = sequence(queries[unsafe_offset=i], qlen)
+            results[unsafe_offset=i] = score(first, second, parsed_scoring, parsed_mode)
+            statuses[unsafe_offset=i] = 0
+        except error:
+            results[unsafe_offset=i] = 0
+            statuses[unsafe_offset=i] = scoring_failure(error)
+    return 0
+
+
+@export("karan_scoring_alignments")
+def karan_scoring_alignments(
+    pairs: Int,
+    references: CSequences,
+    reference_lengths: CInts,
+    queries: CSequences,
+    query_lengths: CInts,
+    scoring: OptionalPointer[Int, MutAnyOrigin],
+    mode: OptionalPointer[Int, MutAnyOrigin],
+    options: OptionalPointer[Int, MutAnyOrigin],
+    threads: Int,
+    out_alignments: MutPointer[Int, MutAnyOrigin],
+    statuses: MutPointer[Int, MutAnyOrigin],
+) abi("C") -> Int:
+    """Batch `karan_scoring_align` across `threads` threads (0 or 1: caller's thread). Writes each pair's
+    alignment to `out_alignments[i]` and status (0 or `KARAN_` code) to `statuses[i]`."""
+    var parsed_scoring: Scoring
+    var parsed_mode: Mode
+    try:
+        parsed_scoring = scoring_of(scoring)
+        parsed_mode = mode_of(mode)
+    except error:
+        return failure(error)
+    var asked = options_of(options)
+    if asked.max_cost >= 0:
+        return INVALID_MODE
+    if pairs <= 0:
+        return 0
+    var valid_lengths = True
+    for i in range(pairs):
+        if reference_lengths[unsafe_offset=i] < 0 or query_lengths[unsafe_offset=i] < 0:
+            valid_lengths = False
+            break
+    var workers = max(threads, 1)
+    if valid_lengths:
+        var refs = List[String](capacity=pairs)
+        var qs = List[String](capacity=pairs)
+        for i in range(pairs):
+            refs.append(sequence(references[unsafe_offset=i], reference_lengths[unsafe_offset=i]))
+            qs.append(sequence(queries[unsafe_offset=i], query_lengths[unsafe_offset=i]))
+        try:
+            var batch = alignments(
+                refs,
+                qs,
+                parsed_scoring,
+                parsed_mode,
+                eqx=asked.eqx,
+                placement=Placement.on_cpu(workers),
+                max_memory=asked.max_memory,
+            )
+            for i in range(pairs):
+                statuses[unsafe_offset=i] = written(batch[i], out_alignments.unsafe_offset(i * ALIGNMENT_FIELDS))
+            return 0
+        except _:
+            pass
+    for i in range(pairs):
+        var rlen = reference_lengths[unsafe_offset=i]
+        var qlen = query_lengths[unsafe_offset=i]
+        if rlen < 0 or qlen < 0:
+            statuses[unsafe_offset=i] = INVALID_LENGTH
+            continue
+        try:
+            var first = sequence(references[unsafe_offset=i], rlen)
+            var second = sequence(queries[unsafe_offset=i], qlen)
+            var result = align(
+                first,
+                second,
+                parsed_scoring,
+                parsed_mode,
+                eqx=asked.eqx,
+                max_memory=asked.max_memory,
+            )
+            statuses[unsafe_offset=i] = written(result, out_alignments.unsafe_offset(i * ALIGNMENT_FIELDS))
+        except error:
+            statuses[unsafe_offset=i] = scoring_failure(error)
+    return 0

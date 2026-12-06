@@ -1,6 +1,3 @@
-/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
- * MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-
 // The CPU rivals of `batch_bench.py`, each scoring a whole batch of global alignments on every thread through
 // OpenMP, one aligner a thread, scores alone, as Accelign's short-read case study runs them:
 //
