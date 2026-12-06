@@ -5,8 +5,8 @@ where a call runs, and the device's memory, which every launch takes through one
 what the device cannot hold.
 """
 
-from max.algorithm import parallelize
 from std.atomic import Atomic
+from std.os import abort
 from std.ffi import c_int, c_size_t, external_call
 from std.memory import stack_allocation
 from std.sys import llvm_intrinsic
@@ -131,18 +131,86 @@ def spread[F: def(Int) -> None](work: F, items: Int, workers: Int):
     none, for one worker or one item. The library starts threads only when a caller asks for more than
     one: an application that calls it from threads of its own knows best how to spread its work. Every
     item computes with subnormal numbers kept, as the caller's thread does (`IeeeFloats`): the results do
-    not depend on how many threads ran them."""
+    not depend on how many threads ran them.
+
+    The threads are the library's own (see `start_threads`), not the runtime's `parallelize`: two threads of
+    an application each spreading at once left one waiting on the runtime for good, and plegma's library,
+    called from several threads, hung or crashed."""
     if workers <= 1 or items <= 1:
         for item in range(items):
             work(item)
         return
+    var job = Spread[F](Atomic[Int64](0), items, Int(Pointer(to=work)))
+    start_threads(
+        spread_worker[F],
+        Pointer(to=job).unsafe_origin_cast[MutUntrackedOrigin]().unsafe_bitcast[NoneType](),
+        min(workers, items),
+    )
+    # The threads reach `job` through an address the compiler does not track, which `_ = job^` would not keep
+    # alive: a real read after they are joined does.
+    if Int(job.next.load()) < items:
+        abort("spread: its threads stopped early")
 
-    def kept(item: Int) {imm work}:
-        var floats = IeeeFloats()
+
+@fieldwise_init
+struct Spread[F: def(Int) -> None](Movable):
+    """One `spread`'s items, each thread taking the next until none is left."""
+
+    var next: Atomic[Int64]
+    var items: Int
+    var work: Int
+    """The address of the caller's `work`, which outlives the threads."""
+
+
+def spread_worker[F: def(Int) -> None](argument: Raw) abi("C") -> Raw:
+    """A thread's share of a `Spread`: the next item until none is left, subnormal numbers kept."""
+    var floats = IeeeFloats()
+    ref job = argument.unsafe_bitcast[Spread[F]]()[]
+    ref work = ImmPointer[F, ImmUntrackedOrigin](unsafe_from_address=job.work)[]
+    while True:
+        var item = Int(job.next.fetch_add(1))
+        if item >= job.items:
+            break
         work(item)
-        _ = floats^
+    _ = floats^
+    return argument
 
-    parallelize(kept, items, workers)
+
+comptime Raw = MutOpaquePointer[MutUntrackedOrigin]
+"""A thread's argument and result, as `pthread_create` passes them and sporos, dromos and the rest that link
+with karan declare them: a program holds one signature a C function."""
+
+comptime THREAD_STACK = 8 << 20
+"""The stack a thread the library starts gets: a process's main thread's, where a platform's default for
+other threads, 512 KiB on macOS, is far less."""
+
+
+def start_threads(entry: def(Raw) abi("C") thin -> Raw, argument: Raw, workers: Int):
+    """`entry(argument)` on `workers` threads: the caller's own and as many more as the library can start,
+    each taking the next chunk until none is left, so a thread that fails to start leaves its share to
+    the rest."""
+    if workers <= 1:
+        _ = entry(argument)
+        return
+    # Room for any platform's `pthread_attr_t`.
+    var attributes = List[UInt64](length=16, fill=0)
+    var attribute = attributes.unsafe_ptr().unsafe_bitcast[NoneType]()
+    var handles = List[UInt64](length=workers, fill=0)
+    var started = List[Bool](length=workers, fill=False)
+    if Int(external_call["pthread_attr_init", c_int](attribute)) == 0:
+        _ = external_call["pthread_attr_setstacksize", c_int](attribute, c_size_t(THREAD_STACK))
+        for index in range(workers - 1):
+            # The attributes as an address, as the others pass none: `Int(0)`.
+            var created = external_call["pthread_create", Int32](
+                Pointer(to=handles[index]), Int(attribute), entry, argument
+            )
+            started[index] = created == 0
+        _ = external_call["pthread_attr_destroy", c_int](attribute)
+    _ = entry(argument)
+    for index in range(workers - 1):
+        if started[index]:
+            _ = external_call["pthread_join", Int32](handles[index], Int(0))
+    _ = attributes^
 
 
 def thread_count(asked: Int, items: Int) -> Int:

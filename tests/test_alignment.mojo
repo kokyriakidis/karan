@@ -15,6 +15,7 @@ alignment, and compare the device to the host pair by pair.
 """
 
 from std.random import random_float64, random_ui64, seed
+from std.atomic import Atomic
 from std.testing import TestSuite, assert_equal, assert_false, assert_raises, assert_true
 
 from karan import (
@@ -50,6 +51,7 @@ from karan.gotoh import (
     vector_sweep_bands,
 )
 from karan.scoring import DNA_ALPHABET, tabulated_end
+from karan.common import Raw, spread, start_threads
 from karan.vector_score import reach_back
 from karan.cigar import cigar_runs, reversed_text as cigar_reversed_text, runs_of
 from karan.engines import alignment_in_lanes
@@ -4887,6 +4889,31 @@ def test_parallel_linear_path_matches_serial() raises:
     var parallel_l = align(first, second, scoring, Mode.local(), placement=Placement.on_cpu(4), max_memory=1024)
     assert_equal(parallel_l.score, serial_l.score)
     assert_equal(parallel_l.cigar, serial_l.cigar)
+
+
+def spreading(argument: Raw) abi("C") -> Raw:
+    """One of `test_spread_from_threads_of_its_own_at_once`'s threads: 200 spreads over two threads each, every
+    item counted into the total at `argument`."""
+    ref total = argument.unsafe_bitcast[Atomic[Int64]]()[]
+    for _ in range(200):
+        var marks = List[Int64](length=8, fill=0)
+        var at = marks.unsafe_ptr()
+
+        def mark(item: Int) {imm at}:
+            at[unsafe_offset=item] = Int64(item + 1)
+
+        spread(mark, 8, 2)
+        for value in marks:
+            _ = total.fetch_add(value)
+    return argument
+
+
+def test_spread_from_threads_of_its_own_at_once() raises:
+    """Four threads an application started, not the runtime's, each spreading its items over two more at once:
+    every spread runs every item. On the runtime's `parallelize`, one of two such threads waited for good."""
+    var total = Atomic[Int64](0)
+    start_threads(spreading, Pointer(to=total).unsafe_origin_cast[MutUntrackedOrigin]().unsafe_bitcast[NoneType](), 4)
+    assert_equal(Int(total.load()), 4 * 200 * 36)
 
 
 def main() raises:

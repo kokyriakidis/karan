@@ -38,7 +38,7 @@ from karan import (
 from karan.batches import alignments_in_lanes, capped_distances_texts, distances_in_lanes, longest_first
 from karan.engines import aligned, aligned_within, cost_within, holds_sentinel, spelled_from_lanes
 from karan.cigar import text_of
-from karan.common import FIRST_SENTINEL, IeeeFloats, SECOND_SENTINEL, short_workers, spread
+from karan.common import FIRST_SENTINEL, IeeeFloats, Raw, SECOND_SENTINEL, short_workers, spread, start_threads
 from karan.lane_local import LocalCosts, lane_local_scores
 from karan.gap_affine import KEPT_BYTES
 from karan.search_space import SearchSpace
@@ -838,10 +838,6 @@ comptime DISTANCES = 0
 comptime ALIGNMENTS = 1
 """A `SharedBatch` of `karan_alignments`."""
 
-comptime THREAD_STACK = 8 << 20
-"""The stack a thread the library starts gets: a process's main thread's, where a platform's default for
-other threads, 512 KiB on macOS, is far less."""
-
 
 def pair_weights(pairs: Int, reference_lengths: CInts, query_lengths: CInts) -> List[Int]:
     """Each pair's letters, by which `dealt_chunks` orders the work."""
@@ -972,9 +968,6 @@ struct SharedBatch(Movable):
             )
 
 
-comptime Raw = MutPointer[NoneType, MutAnyOrigin]
-
-
 def batch_worker(argument: Raw) abi("C") -> Raw:
     """A thread's share of a `SharedBatch`: the next chunk until none is left."""
     var floats = IeeeFloats()
@@ -991,34 +984,9 @@ def batch_worker(argument: Raw) abi("C") -> Raw:
 
 def shared_out(mut job: SharedBatch, workers: Int):
     """`job` on `workers` threads (see `start_threads`)."""
-    start_threads(batch_worker, Pointer(to=job).unsafe_origin_cast[MutAnyOrigin]().unsafe_bitcast[NoneType](), workers)
-
-
-def start_threads(entry: def(Raw) abi("C") thin -> Raw, argument: Raw, workers: Int):
-    """`entry(argument)` on `workers` threads: the caller's own and as many more as the library can start,
-    each taking the next chunk until none is left, so a thread that fails to start leaves its share to
-    the rest."""
-    if workers <= 1:
-        _ = entry(argument)
-        return
-    # Room for any platform's `pthread_attr_t`.
-    var attributes = List[UInt64](length=16, fill=0)
-    var attribute = attributes.unsafe_ptr().unsafe_bitcast[NoneType]().unsafe_origin_cast[MutAnyOrigin]()
-    var handles = List[UInt64](length=workers, fill=0)
-    var started = List[Bool](length=workers, fill=False)
-    if Int(external_call["pthread_attr_init", c_int](attribute)) == 0:
-        _ = external_call["pthread_attr_setstacksize", c_int](attribute, c_size_t(THREAD_STACK))
-        for index in range(workers - 1):
-            var created = external_call["pthread_create", c_int](
-                handles.unsafe_ptr().unsafe_offset(index), attribute, entry, argument
-            )
-            started[index] = Int(created) == 0
-        _ = external_call["pthread_attr_destroy", c_int](attribute)
-    _ = entry(argument)
-    for index in range(workers - 1):
-        if started[index]:
-            _ = external_call["pthread_join", c_int](handles[index], OptionalPointer[NoneType, MutAnyOrigin]())
-    _ = attributes^
+    start_threads(
+        batch_worker, Pointer(to=job).unsafe_origin_cast[MutUntrackedOrigin]().unsafe_bitcast[NoneType](), workers
+    )
 
 
 def copied(text: String) -> OptionalPointer[UInt8, MutAnyOrigin]:
@@ -1095,7 +1063,9 @@ def karan_search(
         asked.max_cost,
         best,
     )
-    start_threads(search_worker, Pointer(to=job).unsafe_origin_cast[MutAnyOrigin]().unsafe_bitcast[NoneType](), workers)
+    start_threads(
+        search_worker, Pointer(to=job).unsafe_origin_cast[MutUntrackedOrigin]().unsafe_bitcast[NoneType](), workers
+    )
     # The code a serial search raises: the first chunk's, in the references' order, holding one.
     var chunks = len(job.codes)
     var first_code = 0

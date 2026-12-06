@@ -189,6 +189,12 @@ Found by six reviews of the package and by running every test and fuzzer with al
 
 ### Interfaces
 
+- `spread`, every threaded call's, runs on threads it starts itself (`common.start_threads`, the C API's), not the
+  runtime's `parallelize`: two threads of an application each spreading at once had left one waiting for good, and
+  plegma's library called from two threads at two threads each hung or crashed (2 x 2 to 8 x 2 callers by threads,
+  200 calls each, now all finish). `pthread_create` and `pthread_join` are declared as sporos, dromos and the rest
+  declare them, a program holding one signature a C function. A batch of 4,000 short reads over 8 threads took
+  4.6 ms where it took 5.7, one of 64 over 2 takes 60 µs more.
 - A C API with a C++ wrapper (`c/karan.h`, `pixi run build-c`), batches included: a batch or a
   search asked for threads starts its own, so the caller's threads may each ask at once; a length
   below zero is `KARAN_INVALID_LENGTH`.
