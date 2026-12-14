@@ -48,6 +48,8 @@ from .engines import (
 from .errors import AlignmentError, ErrorKind
 from .gap_affine import DEFAULT_MAX_MEMORY, EndsFree, KEPT_BYTES, extend, outside, rings_within, wavefront_distance
 from .gotoh import AlignmentMode, GappedAlignment
+from .long_types import Seed
+from .seeded import DEFAULT_MAX_GAP_WFA, seeded_align_impl
 from .modes import Alignment, Anchor, Band, Costs, Mode, Ties
 from .penalties import penalties_of, rewarded_penalties
 from .scored import FROM_EDGE, LocalScores, end_of, local_scores as local_scores_of, swept
@@ -422,6 +424,41 @@ struct Aligner(Movable):
             aligned_within(
                 reference, query, costs, mode, band, max_cost, ties, eqx, max_memory // KEPT_BYTES, self.space
             )
+        )
+
+    def align_seeded(
+        mut self,
+        reference: ImmSpan[UInt8, _],
+        query: ImmSpan[UInt8, _],
+        seeds: ImmSpan[Seed, _],
+        costs: Costs = Costs.edit(),
+        mode: Mode = Mode.GLOBAL,
+        *,
+        max_gap_wfa: Int = DEFAULT_MAX_GAP_WFA,
+        max_cost: Int = -1,
+        band: Band = Band(),
+        ties: Ties = Ties.KSW2,
+        eqx: Bool = True,
+        max_memory: Int = DEFAULT_MAX_MEMORY,
+        runs: Bool = False,
+    ) raises AlignmentError -> Optional[Alignment]:
+        """Seed-anchored alignment for megabase-length alleles (`Mode.GLOBAL`) and SV-tolerant semi-global read
+        placement (`Mode.INFIX`). Chains forward-strand `seeds` in O(N log N) and fills only inter-anchor gaps and ends
+        through this aligner workspace."""
+        return seeded_align_impl(
+            self.space,
+            reference,
+            query,
+            seeds,
+            costs,
+            mode,
+            max_gap_wfa,
+            max_cost,
+            band,
+            ties,
+            eqx,
+            max_memory,
+            runs,
         )
 
 

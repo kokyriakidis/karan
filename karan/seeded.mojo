@@ -1,0 +1,541 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the
+# MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+"""
+Seed-anchored alignment (`Aligner.align_seeded`) for megabase-length alleles (`Mode.GLOBAL`) and fast SV-tolerant
+semi-global read placement (`Mode.INFIX`).
+
+Chains collinear forward-strand exact anchors in O(N log N) (bounded-window diagonal DP combined with a Fenwick tree
+for arbitrary-length structural variant jumps), coalesces abutting match runs, and fills only the inter-anchor gaps
+and ends through the reusable WFA/A*PA workspace of `Aligner`.
+"""
+
+from .cigar import CigarWriter, run_letter, run_length
+from .common import ImmSpan
+from .engines import aligned, aligned_within, optional
+from .errors import AlignmentError, ErrorKind
+from .gap_affine import DEFAULT_MAX_MEMORY, KEPT_BYTES
+from .long_types import Seed
+from .modes import Alignment, Band, Costs, Mode, Ties
+from .search_space import SearchSpace
+
+comptime DEFAULT_MAX_GAP_WFA = 16384
+"""Largest inter-anchor gap dimension sent to exact WFA; larger divergent bubbles emit D+I directly."""
+comptime _CHAIN_WINDOW = 64
+"""Local predecessor window checked with diagonal-drift penalty before the global Fenwick SV jump."""
+comptime _SV_JUMP_PENALTY = 64
+"""Flat chaining penalty for a long-range SV jump via the Fenwick tree."""
+
+
+@always_inline
+def _ins_cost(costs: Costs, n: Int) -> Int:
+    if n <= 0:
+        return 0
+    var c1 = costs.opening + n * costs.extension
+    if costs.opening2 >= 0:
+        var c2 = costs.opening2 + n * costs.extension2
+        if c2 < c1:
+            return c2
+    return c1
+
+
+@always_inline
+def _del_cost(costs: Costs, n: Int) -> Int:
+    if n <= 0:
+        return 0
+    var c1 = costs.deletion_opening + n * costs.deletion_extension
+    if costs.deletion_opening2 >= 0:
+        var c2 = costs.deletion_opening2 + n * costs.deletion_extension2
+        if c2 < c1:
+            return c2
+    return c1
+
+
+@fieldwise_init
+struct _Anchor(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
+    var r: Int
+    var q: Int
+    var span: Int
+
+
+def _exact_match(reference: ImmSpan[UInt8, _], query: ImmSpan[UInt8, _], r: Int, q: Int, span: Int) -> Bool:
+    for i in range(span):
+        if reference[r + i] != query[q + i]:
+            return False
+    return True
+
+
+def _q_rank(uniq: List[Int], val: Int) -> Int:
+    """Largest 1-based rank k with uniq[k - 1] <= val, or 0 if none."""
+    var lo = 0
+    var hi = len(uniq)
+    while lo < hi:
+        var mid = (lo + hi) // 2
+        if uniq[mid] <= val:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@always_inline
+def _min_gap_cost(costs: Costs, dr: Int, dq: Int) -> Int:
+    var ddiff = abs(dr - dq)
+    if ddiff == 0:
+        return 0
+    return _del_cost(costs, ddiff) if dr > dq else _ins_cost(costs, ddiff)
+
+
+def _chain_anchors(
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    seeds: ImmSpan[Seed, _],
+    costs: Costs,
+    is_infix: Bool,
+    max_cost: Int,
+) -> List[_Anchor]:
+    """Collinear forward-strand anchor chain maximizing covered bases minus diagonal drift / SV jump penalties,
+    verified for byte equality, trimmed of overlaps, and merged across abutting same-diagonal runs."""
+    var rlen = len(reference)
+    var qlen = len(query)
+    var raw = List[_Anchor](capacity=len(seeds))
+    for i in range(len(seeds)):
+        var s = seeds[i]
+        if s.reverse or s.span <= 0:
+            continue
+        if s.reference < 0 or s.query < 0 or s.reference + s.span > rlen or s.query + s.span > qlen:
+            continue
+        raw.append(_Anchor(s.reference, s.query, s.span))
+    var n = len(raw)
+    if n == 0:
+        return List[_Anchor]()
+
+    def by_rq(a: _Anchor, b: _Anchor) -> Bool:
+        if a.r != b.r:
+            return a.r < b.r
+        if a.q != b.q:
+            return a.q < b.q
+        return a.span > b.span
+
+    sort(Span(raw), by_rq)
+    var anchors = List[_Anchor](capacity=n)
+    for a in raw:
+        if len(anchors) > 0:
+            var prev = anchors[len(anchors) - 1]
+            if prev.r == a.r and prev.q == a.q:
+                continue
+        anchors.append(a)
+    n = len(anchors)
+
+    # Coordinate-compress query ends for the Fenwick tree (exact O(log N) SV jump queries).
+    var q_coords = List[Int](capacity=n)
+    for i in range(n):
+        q_coords.append(anchors[i].q + anchors[i].span)
+    sort(Span(q_coords))
+    var uniq_q = List[Int](capacity=n)
+    for x in q_coords:
+        if len(uniq_q) == 0 or uniq_q[len(uniq_q) - 1] != x:
+            uniq_q.append(x)
+    var m_q = len(uniq_q)
+
+    var bit_score = List[Int](length=m_q + 1, fill=0)
+    var bit_idx = List[Int](length=m_q + 1, fill=-1)
+    var by_rend = List[Tuple[Int, Int]](capacity=n)
+    for i in range(n):
+        by_rend.append((anchors[i].r + anchors[i].span, i))
+
+    def by_first(a: Tuple[Int, Int], b: Tuple[Int, Int]) -> Bool:
+        return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1])
+
+    sort(Span(by_rend), by_first)
+
+    var dp = List[Int](length=n, fill=0)
+    var pred = List[Int](length=n, fill=-1)
+    var pending = 0
+    var best_score = 0
+    var best_last = -1
+
+    for i in range(n):
+        var ai = anchors[i]
+        while pending < n and by_rend[pending][0] <= ai.r:
+            var j = by_rend[pending][1]
+            if j < i and dp[j] > 0:
+                var rk = _q_rank(uniq_q, anchors[j].q + anchors[j].span)
+                var sc_j = dp[j]
+                while rk <= m_q:
+                    if sc_j > bit_score[rk]:
+                        bit_score[rk] = sc_j
+                        bit_idx[rk] = j
+                    rk += rk & -rk
+            pending += 1
+
+        var best = ai.span
+        var best_p = -1
+        # Global O(log N) Fenwick query for strictly non-overlapping SV jumps.
+        var qr = _q_rank(uniq_q, ai.q)
+        var f_sc = 0
+        var f_idx = -1
+        var k = qr
+        while k > 0:
+            if bit_score[k] > f_sc:
+                f_sc = bit_score[k]
+                f_idx = bit_idx[k]
+            k -= k & -k
+        if f_idx >= 0:
+            var af = anchors[f_idx]
+            var f_dr = ai.r - (af.r + af.span)
+            var f_dq = ai.q - (af.q + af.span)
+            var f_ddiff = abs(f_dr - f_dq)
+            var allowed = True
+            if is_infix and max_cost >= 0 and _min_gap_cost(costs, f_dr, f_dq) > max_cost:
+                allowed = False
+            if allowed:
+                var f_pen = _SV_JUMP_PENALTY + (f_ddiff // 256 if is_infix else f_ddiff // 1024)
+                var cand = f_sc + ai.span - f_pen
+                if cand > best:
+                    best = cand
+                    best_p = f_idx
+
+        # Local window check with diagonal-drift awareness (allows overlapping minimizers on same diag).
+        var lo = max(0, i - _CHAIN_WINDOW)
+        var diag_i = ai.r - ai.q
+        for j in range(i - 1, lo - 1, -1):
+            var aj = anchors[j]
+            if aj.r >= ai.r or aj.q >= ai.q:
+                continue
+            var dr = ai.r - aj.r
+            var dq = ai.q - aj.q
+            var step = min(ai.span, min(dr, dq))
+            var ddiff = abs(diag_i - (aj.r - aj.q))
+            if is_infix and max_cost >= 0 and _min_gap_cost(costs, dr, dq) > max_cost:
+                continue
+            var pen = 0
+            if ddiff > 0:
+                var base_pen = min(_SV_JUMP_PENALTY, 2 + (ddiff // 16) + 1)
+                pen = base_pen + (ddiff // 256 if is_infix else ddiff // 1024)
+            var cand = dp[j] + step - pen
+            if cand > best:
+                best = cand
+                best_p = j
+
+        dp[i] = best
+        pred[i] = best_p
+        if best > best_score:
+            best_score = best
+            best_last = i
+
+    if best_last < 0:
+        return List[_Anchor]()
+
+    var rev_chain = List[_Anchor]()
+    var cur = best_last
+    while cur >= 0:
+        var a = anchors[cur]
+        if _exact_match(reference, query, a.r, a.q, a.span):
+            rev_chain.append(a)
+        cur = pred[cur]
+
+    var out = List[_Anchor](capacity=len(rev_chain))
+    for k in range(len(rev_chain) - 1, -1, -1):
+        var a = rev_chain[k]
+        if len(out) > 0:
+            var last = out[len(out) - 1]
+            var r_end = last.r + last.span
+            var q_end = last.q + last.span
+            var ov = max(r_end - a.r, q_end - a.q)
+            if ov > 0:
+                a.r += ov
+                a.q += ov
+                a.span -= ov
+            if a.span <= 0:
+                continue
+            if r_end == a.r and q_end == a.q:
+                out[len(out) - 1] = _Anchor(last.r, last.q, last.span + a.span)
+                continue
+        out.append(a)
+    return out^
+
+
+def _append_runs(mut writer: CigarWriter, runs: List[UInt64]):
+    for r in runs:
+        writer.add(run_letter(r), run_length(r))
+
+
+def _runs_to_string(runs: List[UInt64]) -> String:
+    var w = CigarWriter(21 * len(runs) + 1)
+    for r in runs:
+        w.add(run_letter(r), run_length(r))
+    return w^.finish()
+
+
+def _sub_align(
+    mut space: SearchSpace,
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    costs: Costs,
+    mode: Mode,
+    cap: Int,
+    ties: Ties,
+    eqx: Bool,
+    max_cells: Int,
+) raises AlignmentError -> Optional[Alignment]:
+    var found = aligned_within(reference, query, costs, mode, Band(), cap, ties, eqx, max_cells, space, True)
+    return optional(found^)
+
+
+def _emit_global_gap(
+    mut space: SearchSpace,
+    mut writer: CigarWriter,
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    r0: Int,
+    r1: Int,
+    q0: Int,
+    q1: Int,
+    costs: Costs,
+    max_gap_wfa: Int,
+    max_cost: Int,
+    mut total_cost: Int,
+    ties: Ties,
+    eqx: Bool,
+    match_op: UInt8,
+    max_cells: Int,
+) raises AlignmentError -> Bool:
+    """Globally aligns reference[r0:r1] vs query[q0:q1] with exact common prefix/suffix extension before WFA or D+I."""
+    var dr = r1 - r0
+    var dq = q1 - q0
+    if dr == 0 and dq == 0:
+        return True
+    var lim = min(dr, dq)
+    var pref = 0
+    while pref < lim and reference[r0 + pref] == query[q0 + pref]:
+        pref += 1
+    if pref > 0:
+        writer.add(match_op, pref)
+    var r_a = r0 + pref
+    var q_a = q0 + pref
+    var rem_r = r1 - r_a
+    var rem_q = q1 - q_a
+    var rem_lim = min(rem_r, rem_q)
+    var suff = 0
+    while suff < rem_lim and reference[r1 - 1 - suff] == query[q1 - 1 - suff]:
+        suff += 1
+    var r_b = r1 - suff
+    var q_b = q1 - suff
+    var mdr = r_b - r_a
+    var mdq = q_b - q_a
+    if mdr == 0 and mdq == 0:
+        pass
+    elif mdr == 0:
+        writer.add(UInt8(ord("I")), mdq)
+        total_cost += _ins_cost(costs, mdq)
+    elif mdq == 0:
+        writer.add(UInt8(ord("D")), mdr)
+        total_cost += _del_cost(costs, mdr)
+    elif mdr == 1 and mdq == 1:
+        writer.add(UInt8(ord("X")) if eqx else UInt8(ord("M")), 1)
+        total_cost += costs.mismatch
+    elif max(mdr, mdq) <= max_gap_wfa:
+        var rem = (max_cost - total_cost) if max_cost >= 0 else Int.MAX
+        var opt = _sub_align(space, reference[r_a:r_b], query[q_a:q_b], costs, Mode.GLOBAL, rem, ties, eqx, max_cells)
+        if not opt:
+            return False
+        var sub = opt.take()
+        total_cost += sub.cost
+        _append_runs(writer, sub.runs)
+    else:
+        writer.add(UInt8(ord("D")), mdr)
+        writer.add(UInt8(ord("I")), mdq)
+        total_cost += _del_cost(costs, mdr) + _ins_cost(costs, mdq)
+    if suff > 0:
+        writer.add(match_op, suff)
+    return max_cost < 0 or total_cost <= max_cost
+
+
+def seeded_align_impl(
+    mut space: SearchSpace,
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    seeds: ImmSpan[Seed, _],
+    costs: Costs,
+    mode: Mode,
+    max_gap_wfa: Int,
+    max_cost: Int,
+    band: Band,
+    ties: Ties,
+    eqx: Bool,
+    max_memory: Int,
+    runs: Bool,
+) raises AlignmentError -> Optional[Alignment]:
+    """Core implementation of `Aligner.align_seeded`."""
+    if mode != Mode.GLOBAL and mode != Mode.INFIX:
+        raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "align_seeded supports Mode.GLOBAL and Mode.INFIX")
+    var rlen = len(reference)
+    var qlen = len(query)
+    var max_cells = max_memory // KEPT_BYTES
+    var cap = max_cost if max_cost >= 0 else Int.MAX
+    if rlen == 0 or qlen == 0:
+        var found = aligned_within(reference, query, costs, mode, band, cap, ties, eqx, max_cells, space, runs)
+        return optional(found^)
+
+    var is_infix = mode == Mode.INFIX
+    var chain = _chain_anchors(reference, query, seeds, costs, is_infix, max_cost)
+    if len(chain) == 0 or max(rlen, qlen) <= 1024:
+        var found = aligned_within(reference, query, costs, mode, band, cap, ties, eqx, max_cells, space, runs)
+        return optional(found^)
+
+    if is_infix:
+        var a0 = chain[0]
+        var ext_l = 0
+        while ext_l < a0.r and ext_l < a0.q and reference[a0.r - 1 - ext_l] == query[a0.q - 1 - ext_l]:
+            ext_l += 1
+        if ext_l > 0:
+            chain[0] = _Anchor(a0.r - ext_l, a0.q - ext_l, a0.span + ext_l)
+        var last_i = len(chain) - 1
+        var alast = chain[last_i]
+        var r_end0 = alast.r + alast.span
+        var q_end0 = alast.q + alast.span
+        var ext_r = 0
+        while r_end0 + ext_r < rlen and q_end0 + ext_r < qlen and reference[r_end0 + ext_r] == query[q_end0 + ext_r]:
+            ext_r += 1
+        if ext_r > 0:
+            chain[last_i] = _Anchor(alast.r, alast.q, alast.span + ext_r)
+
+    var match_op = UInt8(ord("=")) if eqx else UInt8(ord("M"))
+    var writer = CigarWriter(0, binary=True, runs_capacity=4 * len(chain) + 32)
+    var total_cost = 0
+    var ref_start: Int
+    var ref_end: Int
+
+    # 1. Leading overhang before chain[0].
+    var r0 = chain[0].r
+    var q0 = chain[0].q
+    if is_infix:
+        if q0 == 0:
+            ref_start = r0
+        elif q0 <= max_gap_wfa and r0 > 0:
+            var lead_pad = min(max_gap_wfa, max(256, q0 // 2))
+            var lead_lo = max(0, r0 - q0 - lead_pad)
+            var rem = (max_cost - total_cost) if max_cost >= 0 else Int.MAX
+            var opt = _sub_align(
+                space, reference[lead_lo:r0], query[0:q0], costs, Mode.SUFFIX, rem, ties, eqx, max_cells
+            )
+            if not opt:
+                return None
+            var sub = opt.take()
+            ref_start = lead_lo + sub.reference_start
+            total_cost += sub.cost
+            _append_runs(writer, sub.runs)
+        else:
+            ref_start = r0
+            writer.add(UInt8(ord("I")), q0)
+            total_cost += _ins_cost(costs, q0)
+    else:
+        ref_start = 0
+        if not _emit_global_gap(
+            space,
+            writer,
+            reference,
+            query,
+            0,
+            r0,
+            0,
+            q0,
+            costs,
+            max_gap_wfa,
+            max_cost,
+            total_cost,
+            ties,
+            eqx,
+            match_op,
+            max_cells,
+        ):
+            return None
+    if max_cost >= 0 and total_cost > max_cost:
+        return None
+
+    # 2. Anchors and inter-anchor gaps.
+    var nc = len(chain)
+    for i in range(nc):
+        var a = chain[i]
+        writer.add(match_op, a.span)
+        if i + 1 == nc:
+            break
+        var next_a = chain[i + 1]
+        var r_gap_beg = a.r + a.span
+        var q_gap_beg = a.q + a.span
+        if not _emit_global_gap(
+            space,
+            writer,
+            reference,
+            query,
+            r_gap_beg,
+            next_a.r,
+            q_gap_beg,
+            next_a.q,
+            costs,
+            max_gap_wfa,
+            max_cost,
+            total_cost,
+            ties,
+            eqx,
+            match_op,
+            max_cells,
+        ):
+            return None
+        if max_cost >= 0 and total_cost > max_cost:
+            return None
+
+    # 3. Trailing overhang after chain[nc - 1].
+    var r_tail = chain[nc - 1].r + chain[nc - 1].span
+    var q_tail = chain[nc - 1].q + chain[nc - 1].span
+    var rem_r = rlen - r_tail
+    var rem_q = qlen - q_tail
+    if is_infix:
+        if rem_q == 0:
+            ref_end = r_tail
+        elif rem_q <= max_gap_wfa and rem_r > 0:
+            var trail_pad = min(max_gap_wfa, max(256, rem_q // 2))
+            var trail_hi = min(rlen, r_tail + rem_q + trail_pad)
+            var rem = (max_cost - total_cost) if max_cost >= 0 else Int.MAX
+            var opt = _sub_align(
+                space, reference[r_tail:trail_hi], query[q_tail:qlen], costs, Mode.PREFIX, rem, ties, eqx, max_cells
+            )
+            if not opt:
+                return None
+            var sub = opt.take()
+            ref_end = r_tail + sub.reference_end
+            total_cost += sub.cost
+            _append_runs(writer, sub.runs)
+        else:
+            ref_end = r_tail
+            writer.add(UInt8(ord("I")), rem_q)
+            total_cost += _ins_cost(costs, rem_q)
+    else:
+        ref_end = rlen
+        if not _emit_global_gap(
+            space,
+            writer,
+            reference,
+            query,
+            r_tail,
+            rlen,
+            q_tail,
+            qlen,
+            costs,
+            max_gap_wfa,
+            max_cost,
+            total_cost,
+            ties,
+            eqx,
+            match_op,
+            max_cells,
+        ):
+            return None
+
+    if max_cost >= 0 and total_cost > max_cost:
+        return None
+    var out_runs = writer^.finish_runs()
+    if runs:
+        return Alignment(total_cost, -total_cost, String(), ref_start, ref_end, 0, qlen, out_runs^)
+    var cigar_str = _runs_to_string(out_runs)
+    return Alignment(total_cost, -total_cost, cigar_str^, ref_start, ref_end, 0, qlen)
