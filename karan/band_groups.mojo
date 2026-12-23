@@ -121,14 +121,26 @@ def band_score_kernel[
     var second_word = first_word + ceildiv(rows, per_word)
     var end = columns - rows
 
+    var left_count_ptr = left_count.unsafe_origin_cast[MutUntrackedOrigin]()
+    var left_places_ptr = left_places.unsafe_origin_cast[MutUntrackedOrigin]()
+    var left_pairs_ptr = left_pairs.unsafe_origin_cast[MutUntrackedOrigin]()
+
     @always_inline
-    def leave() {imm left_count, imm left_places, imm left_pairs, imm pair, imm first_word, imm rows, imm columns}:
+    def leave() {
+        imm left_count_ptr,
+        imm left_places_ptr,
+        imm left_pairs_ptr,
+        imm pair,
+        imm first_word,
+        imm rows,
+        imm columns,
+    }:
         """The pair on the leftovers' list."""
-        var slot = Int(Atomic.fetch_add(left_count, UInt32(1)))
-        left_pairs[unsafe_offset=slot] = UInt32(pair)
-        left_places[unsafe_offset=3 * slot] = UInt32(first_word)
-        left_places[unsafe_offset=3 * slot + 1] = UInt32(rows)
-        left_places[unsafe_offset=3 * slot + 2] = UInt32(columns)
+        var slot = Int(Atomic.fetch_add(left_count_ptr, UInt32(1)))
+        left_pairs_ptr[unsafe_offset=slot] = UInt32(pair)
+        left_places_ptr[unsafe_offset=3 * slot] = UInt32(first_word)
+        left_places_ptr[unsafe_offset=3 * slot + 1] = UInt32(rows)
+        left_places_ptr[unsafe_offset=3 * slot + 2] = UInt32(columns)
 
     if end < low or end >= low + BAND:
         leave()
@@ -151,28 +163,32 @@ def band_score_kernel[
     var column_word_index = -1
     var column_word = UInt32(0)
 
+    var codes_ptr = codes.unsafe_origin_cast[MutUntrackedOrigin]()
+
     @always_inline
-    def row_entry(row: Int) {mut row_word_index, mut row_word, imm codes, imm first_word, imm rows, imm width} -> Int32:
+    def row_entry(
+        row: Int,
+    ) {mut row_word_index, mut row_word, imm codes_ptr, imm first_word, imm rows, imm width} -> Int32:
         """Row `row`'s letter as the first half of a table entry, or nothing past the rows."""
         if row < 1 or row > rows:
             return 0
         var index = first_word + (row - 1) // per_word
         if index != row_word_index:
             row_word_index = index
-            row_word = codes[unsafe_offset=index]
+            row_word = codes_ptr[unsafe_offset=index]
         return Int32((row_word >> UInt32(((row - 1) % per_word) * bits)) & mask) * Int32(width)
 
     @always_inline
     def column_code(
         column: Int,
-    ) {mut column_word_index, mut column_word, imm codes, imm second_word, imm columns} -> Int32:
+    ) {mut column_word_index, mut column_word, imm codes_ptr, imm second_word, imm columns} -> Int32:
         """Column `column`'s letter, or nothing past the columns."""
         if column < 1 or column > columns:
             return 0
         var index = second_word + (column - 1) // per_word
         if index != column_word_index:
             column_word_index = index
-            column_word = codes[unsafe_offset=index]
+            column_word = codes_ptr[unsafe_offset=index]
         return Int32((column_word >> UInt32(((column - 1) % per_word) * bits)) & mask)
 
     var top = -(low >> 1)

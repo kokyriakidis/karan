@@ -237,7 +237,7 @@ def _gpu_kernel[
 
 
 @always_inline
-def _put[direct: Bool](runs: MutPointer[UInt32, MutAnyOrigin], count: Int, room: Int, total: Int, word: UInt32):
+def _put[direct: Bool](runs: MutPointer[UInt32, _], count: Int, room: Int, total: Int, word: UInt32):
     """Run `count` of a walk back (they come last to first): into `runs[count]` while it has room, or, `direct`, into
     `runs[total - 1 - count]`, the CIGAR's place in order."""
     comptime if direct:
@@ -267,13 +267,15 @@ def _walk[
     var run_op = -1
     var run_length = 0
 
+    var runs_ptr = runs.unsafe_origin_cast[MutUntrackedOrigin]()
+
     @always_inline
-    def push(op: Int, length: Int) {mut count, mut run_op, mut run_length, imm runs, imm room, imm total}:
+    def push(op: Int, length: Int) {mut count, mut run_op, mut run_length, imm runs_ptr, imm room, imm total}:
         if op == run_op:
             run_length += length
         else:
             if run_op >= 0:
-                _put[direct](runs, count, room, total, UInt32(run_length << 4 | run_op))
+                _put[direct](runs_ptr, count, room, total, UInt32(run_length << 4 | run_op))
                 count += 1
             run_op = op
             run_length = length

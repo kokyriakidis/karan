@@ -413,17 +413,22 @@ def batch_kernel[
     var written = 0
     var at = pair * Int(gapped_stride)
 
+    var first_out = first_gapped.unsafe_origin_cast[MutUntrackedOrigin]()
+    var second_out = second_gapped.unsafe_origin_cast[MutUntrackedOrigin]()
+    var letter_ptr = letters.unsafe_origin_cast[MutUntrackedOrigin]()
+    var seq_ptr = sequences.unsafe_origin_cast[MutUntrackedOrigin]()
+
     @always_inline
     def emit(
         top: Scalar[SymbolDType], bottom: Scalar[SymbolDType]
-    ) {mut written, imm at, imm first_gapped, imm second_gapped}:
-        first_gapped[unsafe_offset=at + written] = top
-        second_gapped[unsafe_offset=at + written] = bottom
+    ) {mut written, imm at, imm first_out, imm second_out}:
+        first_out[unsafe_offset=at + written] = top
+        second_out[unsafe_offset=at + written] = bottom
         written += 1
 
     @always_inline
-    def letter(start: Int, index: Int) {imm letters, imm sequences} -> Scalar[SymbolDType]:
-        return letters[unsafe_offset=Int(sequences[unsafe_offset=start + index])]
+    def letter(start: Int, index: Int) {imm letter_ptr, imm seq_ptr} -> Scalar[SymbolDType]:
+        return letter_ptr[unsafe_offset=Int(seq_ptr[unsafe_offset=start + index])]
 
     var state = Layer.ALIGNING
     while row > 0 and column > 0:
