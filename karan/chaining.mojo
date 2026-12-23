@@ -26,7 +26,7 @@ comptime SEED_IGNORE = UInt64(1) << 41
 """Set by the alignment on an anchor inside a stretch of disagreeing gaps: the gap filling steps over it."""
 comptime SEED_TANDEM = UInt64(1) << 42
 """The anchor's query minimizer repeats next to itself (a tandem seed): the gap filling never ends a piece on it."""
-comptime NO_SCORE = Int32.MIN
+comptime NO_SCORE = Int32.min
 """`comput_sc`'s answer for a predecessor that cannot precede."""
 
 
@@ -349,7 +349,7 @@ def chain_dp(
             j -= 1
         var end_j = j
         if max_ii < 0 or a[i].x - a[max_ii].x > UInt64(Int(max_dist_x)):
-            var best = Int32.MIN
+            var best = Int32.min
             max_ii = -1
             for k in range(i - 1, st - 1, -1):
                 if best < f[k]:
@@ -424,7 +424,7 @@ struct Presence(Movable):
             if p < 0:
                 return -1
             var w = p >> 6
-            var word = self.levels[h][w] & (UInt64.MAX >> UInt64(63 - (p & 63)))
+            var word = self.levels[h][w] & (UInt64.max >> UInt64(63 - (p & 63)))
             if word != 0:
                 p = (w << 6) + 63 - Int(count_leading_zeros(word))
                 break
@@ -451,7 +451,7 @@ struct RangeMin(Movable):
         self.size = 1
         while self.size < max(leaves, 1):
             self.size <<= 1
-        self.best = List[Float64](length=2 * self.size, fill=Float64.MAX)
+        self.best = List[Float64](length=2 * self.size, fill=Float64.max)
         self.arg = List[Int32](length=2 * self.size, fill=-1)
 
     @always_inline
@@ -482,7 +482,7 @@ struct RangeMin(Movable):
 
     def erase(mut self, leaf: Int):
         """`leaf` absent."""
-        self.best[leaf + self.size] = Float64.MAX
+        self.best[leaf + self.size] = Float64.max
         self.arg[leaf + self.size] = -1
         self._climb(leaf)
 
@@ -492,9 +492,9 @@ struct RangeMin(Movable):
             return -1
         var lo = first + self.size
         var hi = last + self.size + 1
-        var left_best = Float64.MAX
+        var left_best = Float64.max
         var left_arg = Int32(-1)
-        var right_best = Float64.MAX
+        var right_best = Float64.max
         var right_arg = Int32(-1)
         while lo < hi:
             if lo & 1 == 1:

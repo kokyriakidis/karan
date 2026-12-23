@@ -169,7 +169,7 @@ def best_extension(
     comptime GAP = UInt8(ord("-"))
     if i == len(first) and j == len(second):
         return rescore(String(unsafe_from_utf8=top), String(unsafe_from_utf8=bottom), scoring)
-    var best = Int.MIN
+    var best = Int.min
     if i < len(first) and j < len(second):
         var t = top.copy()
         var b = bottom.copy()
@@ -504,7 +504,7 @@ def test_optimum_falls_as_gaps_get_harsher() raises:
     for _ in range(REPETITIONS):
         var first = random_sequence(5, 25, DNA_ALPHABET)
         var second = random_sequence(5, 25, DNA_ALPHABET)
-        var previous = Int.MAX
+        var previous = Int.max
         for opening in [-2, -5, -10, -20, -40]:
             var current = score(first, second, Scoring.uniform(5, -4, opening, -1), GLOBAL)
             assert_true(current <= previous, "a harsher gap raised the optimum")
@@ -1431,7 +1431,7 @@ def test_affine_ends_free_matches_the_full_matrix() raises:
             for limit in [0, 64]:
                 var split = (
                     free_ends_alignment[1](
-                        first.as_bytes(), second.as_bytes(), penalties, True, Int.MAX, ends, Band(), Ties.LEFT, limit
+                        first.as_bytes(), second.as_bytes(), penalties, True, Int.max, ends, Band(), Ties.LEFT, limit
                     )
                     .value()
                     .copy()
@@ -1751,7 +1751,7 @@ def test_two_piece_matches_the_full_matrix() raises:
             for limit in [0, 64]:
                 var split = (
                     free_ends_alignment[2](
-                        first.as_bytes(), second.as_bytes(), penalties, True, Int.MAX, ends, Band(), Ties.LEFT, limit
+                        first.as_bytes(), second.as_bytes(), penalties, True, Int.max, ends, Band(), Ties.LEFT, limit
                     )
                     .value()
                     .copy()
@@ -1875,9 +1875,9 @@ def test_affine_band_matches_the_full_matrix() raises:
                     )
             for limit in [0, 64]:
                 var split = free_ends_alignment[2](
-                    first.as_bytes(), second.as_bytes(), penalties, True, Int.MAX, ends, band, Ties.LEFT, limit
+                    first.as_bytes(), second.as_bytes(), penalties, True, Int.max, ends, band, Ties.LEFT, limit
                 ) if two else free_ends_alignment[1](
-                    first.as_bytes(), second.as_bytes(), penalties, True, Int.MAX, ends, band, Ties.LEFT, limit
+                    first.as_bytes(), second.as_bytes(), penalties, True, Int.max, ends, band, Ties.LEFT, limit
                 )
                 assert_equal(split.value().cost, expected)
                 ref piece = split.value()
@@ -2152,7 +2152,7 @@ def test_ties_follow_a_fixed_rule() raises:
                         limit,
                         moves,
                         True,
-                        Int.MAX,
+                        Int.max,
                         band,
                         Ties.RIGHT,
                     )
@@ -2166,7 +2166,7 @@ def test_ties_follow_a_fixed_rule() raises:
                         limit,
                         moves,
                         True,
-                        Int.MAX,
+                        Int.max,
                         band,
                         Ties.RIGHT,
                     )
@@ -2481,7 +2481,7 @@ def test_every_mode_matches_the_full_matrix() raises:
                             String(query[byte = found.query_start : found.query_end]),
                             found.cigar,
                         )
-            var inside = align(query, reference, costs, Mode.ends_free(query_start=Int.MAX, query_end=Int.MAX))
+            var inside = align(query, reference, costs, Mode.ends_free(query_start=Int.max, query_end=Int.max))
             var flipped = align(reference, query, costs, Mode.INFIX)
             assert_equal(inside.cost, flipped.cost)
     # Unit costs inside a reference: the sweep and the wavefront, under a cap, find the same span.
@@ -2606,19 +2606,19 @@ def test_extreme_arguments_are_held_or_refused() raises:
     var query = "ACGTCGTTTTGCA"
     var costs = Costs.affine(4, 6, 2)
     var free = align(reference, query, costs)
-    for band in [Band.around(Int.MAX), Band(Int.MIN, 1 << 40), Band(Int.MIN, Int.MAX)]:
+    for band in [Band.around(Int.max), Band(Int.min, 1 << 40), Band(Int.min, Int.max)]:
         var banded = align(reference, query, costs, band=band)
         assert_equal(banded.cost, free.cost)
         assert_equal(banded.cigar, free.cigar)
     # A band holding no diagonal holds no alignment, at either limit.
-    for band in [Band(Int.MIN, Int.MIN), Band(Int.MAX, Int.MAX), Band(0, Int.MIN)]:
+    for band in [Band(Int.min, Int.min), Band(Int.max, Int.max), Band(0, Int.min)]:
         with assert_raises():
             _ = align("", "ACG", Costs.edit(), band=band)
         with assert_raises():
             _ = distance("", "ACG", Costs.edit(), band=band)
     var start = "ACGTTGCAAGGCGAGATTGCAAGGCATTACG"
     var other = "ACGTTGCAAGGCCTCTTTGCAAGGCATTACG"
-    for drop in [1 << 62, Int.MAX]:
+    for drop in [1 << 62, Int.max]:
         assert_equal(
             align(start, other, costs, Mode.extension(3, zdrop=drop)).score,
             align(start, other, costs, Mode.extension(3)).score,
@@ -2630,7 +2630,7 @@ def test_extreme_arguments_are_held_or_refused() raises:
     var read = "ACGTTGCAAGGCGAGAACGT"
     var window = "ACGTTGCAAGGCTTTTACGT"
     var reaching = align(window, read, costs, Mode.extension(1, end_bonus=50))
-    for bonus in [1 << 61, 1 << 62, Int.MAX]:
+    for bonus in [1 << 61, 1 << 62, Int.max]:
         var found = align(window, read, costs, Mode.extension(1, end_bonus=bonus))
         assert_equal(found.score, reaching.score)
         assert_equal(found.cigar, reaching.cigar)
@@ -2692,15 +2692,15 @@ def test_scores_scale_past_32_bits() raises:
 
 
 def test_fuzzed_edges_hold() raises:
-    """What the whole-API fuzzer found: a cap a step short of `Int.MAX` caps nothing; a batch under a band at
+    """What the whole-API fuzzer found: a cap a step short of `Int.max` caps nothing; a batch under a band at
     an integer's limits raises as one pair does; a table's pair costs past 127 stay costs in 16-bit lanes;
     and a long run of one letter against a shorter one is quick, its seeds' layers kept to staircases."""
     var costs = Costs.affine(3, 10, 3)
-    assert_equal(align("ACGT", "AGT", costs, max_cost=Int.MAX - 1).value().cost, 13)
-    assert_equal(distance("ACGT", "AGT", costs, Mode.INFIX, max_cost=Int.MAX - 1).value(), 3)
+    assert_equal(align("ACGT", "AGT", costs, max_cost=Int.max - 1).value().cost, 13)
+    assert_equal(distance("ACGT", "AGT", costs, Mode.INFIX, max_cost=Int.max - 1).value(), 3)
     var repeat: List[String] = [String("ACGT") * 25]
     with assert_raises():
-        _ = alignments(repeat, repeat, Costs.affine(8, 1, 12), band=Band(Int.MAX, Int.MAX), ties=Ties.RIGHT)
+        _ = alignments(repeat, repeat, Costs.affine(8, 1, 12), band=Band(Int.max, Int.max), ties=Ties.RIGHT)
     var cells: List[Int8] = [-40, 100, 99, -40]
     var table = Scoring.tabulated("AC", cells^, -100, -1)
     var firsts: List[String] = ["AC", "AAAA", "CACA"]
@@ -2722,7 +2722,7 @@ def test_unit_ties_hold_across_a_retraced_window() raises:
     var query = String("ggK") * 139
     for ties in [Ties.LEFT, Ties.RIGHT]:
         var found = align(reference, query, Costs.edit(), ties=ties)
-        var capped = align(reference, query, Costs.edit(), max_cost=1 << 40, ties=ties, max_memory=Int.MAX)
+        var capped = align(reference, query, Costs.edit(), max_cost=1 << 40, ties=ties, max_memory=Int.max)
         assert_equal(found.cigar, capped.value().cigar)
 
 
@@ -3015,7 +3015,7 @@ def test_lane_free_ends_match_single_pairs() raises:
         Mode.INFIX,
         Mode.PREFIX,
         Mode.SUFFIX,
-        Mode.ends_free(query_start=Int.MAX, query_end=Int.MAX),
+        Mode.ends_free(query_start=Int.max, query_end=Int.max),
         Mode.ends_free(reference_start=8, reference_end=8, query_start=3, query_end=3),
         Mode.ends_free(reference_end=40, query_start=40),
     ]
@@ -3057,7 +3057,7 @@ def test_lane_free_alignments_match_single_pairs() raises:
         Mode.INFIX,
         Mode.PREFIX,
         Mode.SUFFIX,
-        Mode.ends_free(query_start=Int.MAX, query_end=Int.MAX),
+        Mode.ends_free(query_start=Int.max, query_end=Int.max),
         Mode.ends_free(reference_start=8, reference_end=8, query_start=3, query_end=3),
         Mode.ends_free(reference_end=40, query_start=40),
     ]
@@ -4298,15 +4298,15 @@ def test_free_ends_rings_count_their_free_letters() raises:
 
 
 def test_scores_refuse_what_32_bits_cannot_hold() raises:
-    """A gap score of `Int32.MIN`, whose negation wraps, and an opening near `Int.MIN`, whose sum with the
+    """A gap score of `Int32.min`, whose negation wraps, and an opening near `Int.min`, whose sum with the
     extension wraps an `Int`, are refused; a batch raises the error a serial loop would raise first; and
     the diagonal transition's projection-only budget stays negative past 8 Mbp."""
     with assert_raises():
-        _ = Scoring.uniform(2, -4, Int(Int32.MIN) + 1, -1)
+        _ = Scoring.uniform(2, -4, Int(Int32.min) + 1, -1)
     with assert_raises():
-        _ = Scoring.uniform(2, -4, Int.MIN, -1)
+        _ = Scoring.uniform(2, -4, Int.min, -1)
     with assert_raises():
-        _ = Scoring.uniform(2, -4, 0, Int(Int32.MIN))
+        _ = Scoring.uniform(2, -4, 0, Int(Int32.min))
     var huge = Scoring.uniform(2, -4, 0, -10_000_000)
     var references: List[String] = ["ACGN", String("ACGT") * 10]
     var queries: List[String] = ["ACG", String("ACGT") * 10]
@@ -4478,16 +4478,16 @@ def test_sentinel_bytes_refused() raises:
 
 
 def test_capped_batch_at_int_max_gives_none() raises:
-    """A capped batch answers None for a pair outside the band whatever the cap, `Int.MAX` included, as a single
+    """A capped batch answers None for a pair outside the band whatever the cap, `Int.max` included, as a single
     capped call does; only the uncapped batch raises."""
     var references: List[String] = ["ACGTACGT", "ACGT"]
     var queries: List[String] = ["ACGTACGTAC", "ACGT"]
     var band = Band.around(1)
     for costs in [Costs.edit(), Costs.affine(4, 6, 2)]:
-        var found = distances(references, queries, costs, max_cost=Int.MAX, band=band)
+        var found = distances(references, queries, costs, max_cost=Int.max, band=band)
         assert_false(Bool(found[0]))
         assert_equal(found[1].value(), 0)
-        var aligned = alignments(references, queries, costs, max_cost=Int.MAX, band=band)
+        var aligned = alignments(references, queries, costs, max_cost=Int.max, band=band)
         assert_false(Bool(aligned[0]))
         with assert_raises():
             _ = distances(references, queries, costs, band=band)
@@ -4629,9 +4629,9 @@ def test_zdrop_extensions_stop_where_minimap2_does() raises:
 
 
 def test_extension_beyond_handles_large_match_and_end_bonus() raises:
-    """Huge `match_score` combined with `end_bonus = Int.MAX` does not overflow 64-bit arithmetic in `extend`."""
+    """Huge `match_score` combined with `end_bonus = Int.max` does not overflow 64-bit arithmetic in `extend`."""
     var costs = Costs.affine(2_000_000_000, 3_000_000_000, 1_000_000_000)
-    var mode = Mode.extension(1_000_000_000, Anchor.START, end_bonus=Int.MAX)
+    var mode = Mode.extension(1_000_000_000, Anchor.START, end_bonus=Int.max)
     var found = align("ACGTACGT", "ACGTACGT", costs, mode)
     assert_equal(found.score, 8_000_000_000)
     assert_equal(found.cigar, "8=")
@@ -4656,7 +4656,7 @@ def test_non_utf8_bytes_through_free_ends_and_reversed() raises:
         assert_equal(found.reference_end, 8)
         assert_equal(found.cigar, "6=")
         var laned = alignment_in_lanes(
-            Span(ref_bytes), Span(qry_bytes), costs, Mode.INFIX, Band(), Int.MAX, ties, True, 1 << 20
+            Span(ref_bytes), Span(qry_bytes), costs, Mode.INFIX, Band(), Int.max, ties, True, 1 << 20
         )
         assert_true(Bool(laned) and Bool(laned.value()))
         assert_equal(laned.value().value().cigar, "6=")

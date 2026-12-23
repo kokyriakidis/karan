@@ -161,7 +161,7 @@ def alignment_in_lanes(
 def cost_within(
     reference: ImmSpan[UInt8, _], query: ImmSpan[UInt8, _], costs: Costs, mode: Mode, band: Band, max_cost: Int
 ) raises AlignmentError -> Optional[Int]:
-    """The least cost, or None when it would pass `max_cost` (`Int.MAX` for no cap) or none fits `band`."""
+    """The least cost, or None when it would pass `max_cost` (`Int.max` for no cap) or none fits `band`."""
     var space = SearchSpace()
     return cost_within(reference, query, costs, mode, band, max_cost, space)
 
@@ -219,14 +219,14 @@ def cost_within(
             return laned.value()
         _ = space.wave.cap_rings(penalties, costs.pieces(), DEFAULT_MAX_MEMORY)
     # No cap is the usual case, and a 64-bit division per pair counts when short reads take a microsecond.
-    var ceiling = Int.MAX if max_cost == Int.MAX else max_cost // penalties.scale
+    var ceiling = Int.max if max_cost == Int.max else max_cost // penalties.scale
     var cost: Int
     if costs.pieces() == 2:
         cost = wavefront_distance[2](reference, query, penalties, ceiling, space.wave, ends, band)
     else:
         cost = wavefront_distance[1](reference, query, penalties, ceiling, space.wave, ends, band)
     space.tally_wavefronts(started)
-    if capped and space.wave.cap_rings(penalties, costs.pieces(), Int.MAX):
+    if capped and space.wave.cap_rings(penalties, costs.pieces(), Int.max):
         raise rings_refused(DEFAULT_MAX_MEMORY)
     if cost < 0:
         return None
@@ -270,7 +270,7 @@ def aligned_within(
     eqx: Bool,
     limit: Int,
 ) raises AlignmentError -> Alignment:
-    """An optimal alignment, or `not_found()` when its cost would pass `max_cost` (`Int.MAX` for no cap)
+    """An optimal alignment, or `not_found()` when its cost would pass `max_cost` (`Int.max` for no cap)
     or none fits `band`: the least costly one, or for a mode that maximizes a score the best-scoring
     one, its kept fronts within `limit` diagonals."""
     var space = SearchSpace()
@@ -304,7 +304,7 @@ def aligned_within(
         if runs:
             as_runs(found)
         return found^
-    if max_cost != Int.MAX:
+    if max_cost != Int.max:
         raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "a mode with a match score takes no cost cap")
     _ = penalties_of(costs)
     var started = space.edit.tally.start()
@@ -398,7 +398,7 @@ def ksw_rewrite(
             costs,
             Mode.GLOBAL,
             Band(low, high),
-            Int.MAX,
+            Int.max,
             Ties.KSW2,
             True,
             max_bytes // KEPT_BYTES,
@@ -453,7 +453,7 @@ def as_runs(mut found: Alignment):
 def swept_by_bits(costs: Costs, ends: EndsFree, band: Band, max_cost: Int, columns: Int, rows: Int) -> Bool:
     """Whether the bit-parallel sweep serves a pair: unit costs, no cap and no band, both sequences
     holding a letter, and free ends of none, the query inside the reference, or at its start or end."""
-    if costs.unit_scale() == 0 or max_cost != Int.MAX or not band.covers(columns, rows) or columns == 0 or rows == 0:
+    if costs.unit_scale() == 0 or max_cost != Int.max or not band.covers(columns, rows) or columns == 0 or rows == 0:
         return False
     if ends.second_begin != 0 or ends.second_end != 0:
         return False
@@ -468,7 +468,7 @@ def bits_serve(costs: Costs, mode: Mode, band: Band, max_cost: Int) -> Bool:
     start or at the end of the reference. Such a batch's alignments take the sweep pair by pair, which beat the lanes on
     short reads and long: 1.26 against 1.44 us a 150 bp read, 21.9 against 23.5 a 1 kbp read at 10%, on
     the Skylake-X. Its distances take the lanes, which beat it on short reads, 0.23 against 0.40 us."""
-    if costs.unit_scale() == 0 or max_cost != Int.MAX or not band.covers_any():
+    if costs.unit_scale() == 0 or max_cost != Int.max or not band.covers_any():
         return False
     if mode.is_scored() or mode.query_start != 0 or mode.query_end != 0:
         return False
@@ -555,7 +555,7 @@ def least_costly(
                 return not_found()
             return spelled.take()
         _ = space.wave.cap_rings(penalties, costs.pieces(), kept_bytes(limit))
-    var ceiling = Int.MAX if max_cost == Int.MAX else max_cost // penalties.scale
+    var ceiling = Int.max if max_cost == Int.max else max_cost // penalties.scale
     if mode.is_global():
         var found: Optional[AffineCigar]
         if costs.pieces() == 2:
@@ -563,7 +563,7 @@ def least_costly(
         else:
             found = cigar_within[1](reference, query, penalties, eqx, ceiling, space.wave, band, rule, limit)
         space.tally_wavefronts(started)
-        if capped and space.wave.cap_rings(penalties, costs.pieces(), Int.MAX):
+        if capped and space.wave.cap_rings(penalties, costs.pieces(), Int.max):
             raise rings_refused(kept_bytes(limit))
         if not found:
             return not_found()
@@ -590,7 +590,7 @@ def least_costly(
             space.wave.forward, space.wave.backward, reference, query, penalties, eqx, ceiling, ends, band, ties, limit
         )
     space.tally_wavefronts(started)
-    if capped and space.wave.cap_rings(penalties, costs.pieces(), Int.MAX):
+    if capped and space.wave.cap_rings(penalties, costs.pieces(), Int.max):
         raise rings_refused(kept_bytes(limit))
     if not spanned:
         return not_found()
@@ -646,7 +646,7 @@ def unrewarded_reaching(mode: Mode) raises AlignmentError -> Mode:
     costly one, its score minus its cost, and the wavefront finds it inside a band, which the sweep a reward takes
     does not."""
     var from_end = mode.anchor == Anchor.END
-    return Mode.ends_free(reference_start=Int.MAX if from_end else 0, reference_end=0 if from_end else Int.MAX)
+    return Mode.ends_free(reference_start=Int.max if from_end else 0, reference_end=0 if from_end else Int.max)
 
 
 def reaching_band(mode: Mode, band: Band, columns: Int, rows: Int) -> Band:
@@ -747,7 +747,7 @@ def extended_alignment(
             costs,
             Mode.GLOBAL.with_match_score(mode.match_score),
             Band(),
-            Int.MAX,
+            Int.max,
             ties,
             eqx,
             limit,
@@ -779,7 +779,7 @@ def extended_alignment(
             costs,
             unrewarded_reaching(mode),
             reaching_band(mode, band, len(reference), len(query)),
-            Int.MAX,
+            Int.max,
             ties,
             eqx,
             limit,

@@ -165,8 +165,8 @@ def warp_best[every_tie: Bool](mut best: Int32, mut place: Int64):
 def block_best[
     every_tie: Bool
 ](
-    scores: Pointer[Scalar[ScoreDType], MutUntrackedOrigin, address_space=AddressSpace.SHARED],
-    places: Pointer[Scalar[DType.int64], MutUntrackedOrigin, address_space=AddressSpace.SHARED],
+    scores: Pointer[Scalar[ScoreDType], MutUntrackedOrigin, address_space=AddressSpace.shared],
+    places: Pointer[Scalar[DType.int64], MutUntrackedOrigin, address_space=AddressSpace.shared],
     best: Int32,
     place: Int64,
 ):
@@ -193,11 +193,11 @@ def block_best[
 @always_inline
 def staged_table(
     substitutions: Pointer[Scalar[SubstitutionDType], MutAnyOrigin], alphabet_size: Int
-) -> Pointer[Scalar[SubstitutionDType], MutAnyOrigin, address_space=AddressSpace.SHARED]:
+) -> Pointer[Scalar[SubstitutionDType], MutAnyOrigin, address_space=AddressSpace.shared]:
     """The substitution table copied into shared memory by the whole block; a barrier must follow before it
     is read."""
     var table = stack_allocation[
-        MAX_ALPHABET_SIZE * MAX_ALPHABET_SIZE, Scalar[SubstitutionDType], address_space=AddressSpace.SHARED
+        MAX_ALPHABET_SIZE * MAX_ALPHABET_SIZE, Scalar[SubstitutionDType], address_space=AddressSpace.shared
     ]()
     for index in range(Int(thread_idx.x), alphabet_size * alphabet_size, Int(block_dim.x)):
         table[unsafe_offset=index] = substitutions[unsafe_offset=index]
@@ -218,7 +218,7 @@ struct StripRow(ImplicitlyCopyable, TrivialRegisterPassable):
 def strip_row[
     mode: AlignmentMode, record: Bool
 ](
-    table: Pointer[Scalar[SubstitutionDType], MutAnyOrigin, address_space=AddressSpace.SHARED],
+    table: Pointer[Scalar[SubstitutionDType], MutAnyOrigin, address_space=AddressSpace.shared],
     table_row: Int,
     symbols: Array[Int32, STRIP_COLUMNS],
     mut scores: Array[Int32, STRIP_COLUMNS],
@@ -325,10 +325,10 @@ def batch_kernel[
         decisions_at = Int(change_offsets[unsafe_offset=pair])
 
     # One corner slot per warp in shared memory, and this warp's own disjoint carry slice.
-    var corner = stack_allocation[MAX_BATCH_WARPS, Scalar[ScoreDType], address_space=AddressSpace.SHARED]()
+    var corner = stack_allocation[MAX_BATCH_WARPS, Scalar[ScoreDType], address_space=AddressSpace.shared]()
     if lane == 0:
         corner[unsafe_offset=warp] = gaps.run(rows + columns) if mode == AlignmentMode.GLOBAL else 0
-    var carry = external_memory[Scalar[ScoreDType], address_space=AddressSpace.SHARED, alignment=16, name="carry"]()
+    var carry = external_memory[Scalar[ScoreDType], address_space=AddressSpace.shared, alignment=16, name="carry"]()
     var carry_scores = carry.unsafe_offset(warp * CARRY_LAYERS * Int(carry_stride))
     var carry_insertions = carry_scores.unsafe_offset(Int(carry_stride))
     for row in range(lane, rows + 1, STRIP_LANES):
@@ -805,8 +805,8 @@ def tile_kernel[
     var table = staged_table(substitutions, size)
     # The left column, staged by the whole warp: lane zero reads one entry a step, on the path every shuffle
     # waits for, and this tile's own right column, written as it sweeps, shares its slots with it.
-    var edge_scores = stack_allocation[TILE_SIDE, Scalar[ScoreDType], address_space=AddressSpace.SHARED]()
-    var edge_inserts = stack_allocation[TILE_SIDE, Scalar[ScoreDType], address_space=AddressSpace.SHARED]()
+    var edge_scores = stack_allocation[TILE_SIDE, Scalar[ScoreDType], address_space=AddressSpace.shared]()
+    var edge_inserts = stack_allocation[TILE_SIDE, Scalar[ScoreDType], address_space=AddressSpace.shared]()
     for index in range(Int(thread_idx.x), height, Int(block_dim.x)):
         var row = row_begin + index + 1
         if column_begin == 0:
@@ -1060,10 +1060,10 @@ def cut_kernel(
     var forward_base = Int(joins[unsafe_offset=3 * split])
     var reverse_base = Int(joins[unsafe_offset=3 * split + 1])
     var width = Int(joins[unsafe_offset=3 * split + 2])
-    var aligned = Int32.MIN
-    var aligned_at = Int64.MAX
-    var straddling = Int32.MIN
-    var straddling_at = Int64.MAX
+    var aligned = Int32.min
+    var aligned_at = Int64.max
+    var straddling = Int32.min
+    var straddling_at = Int64.max
     for offset in range(Int(thread_idx.x), width + 1, Int(block_dim.x)):
         var near = forward_base + offset
         var far = reverse_base + width - offset
@@ -1075,8 +1075,8 @@ def cut_kernel(
         if across > straddling or (across == straddling and Int64(offset) < straddling_at):
             straddling = across
             straddling_at = Int64(offset)
-    var scores = stack_allocation[THREADS_PER_BLOCK, Scalar[ScoreDType], address_space=AddressSpace.SHARED]()
-    var places = stack_allocation[THREADS_PER_BLOCK, Scalar[DType.int64], address_space=AddressSpace.SHARED]()
+    var scores = stack_allocation[THREADS_PER_BLOCK, Scalar[ScoreDType], address_space=AddressSpace.shared]()
+    var places = stack_allocation[THREADS_PER_BLOCK, Scalar[DType.int64], address_space=AddressSpace.shared]()
     block_best[True](scores, places, aligned, aligned_at)
     if thread_idx.x == 0:
         cuts[unsafe_offset=4 * split] = scores[unsafe_offset=0]

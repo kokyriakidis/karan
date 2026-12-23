@@ -121,7 +121,7 @@ def gpu_distances(
         var query = queries[index].byte_length()
         if min(reference, query) == 0:
             results[index] = max(reference, query) * scale
-        elif min(reference, query) <= LIMIT and max(reference, query) <= Int(Int32.MAX):
+        elif min(reference, query) <= LIMIT and max(reference, query) <= Int(Int32.max):
             # The device keeps a distance in 32 bits, which a longer text could pass.
             var shorter_query = query <= reference
             patterns.append(queries[index] if shorter_query else references[index])
@@ -141,7 +141,7 @@ def gpu_distances(
             host_references.append(references[index])
             host_queries.append(queries[index])
         var found = capped_distances(
-            host_references, host_queries, Costs.edit(), Mode.GLOBAL, Band(), Int.MAX, Optional[Int](placement.threads)
+            host_references, host_queries, Costs.edit(), Mode.GLOBAL, Band(), Int.max, Optional[Int](placement.threads)
         )
         for slot in range(len(on_host)):
             results[on_host[slot]] = found[slot].value() * scale
@@ -240,7 +240,7 @@ def capped_distances(
 ) raises AlignmentError -> List[Optional[Int]]:
     """Every pair's `cost_within`, on every thread asked for, longest first. With `raise_outside`, the uncapped
     `distances`', a pair no alignment inside `band` fits raises as a failed pair does, in the batch's order; else
-    it is None, as one past `max_cost` is, whatever the cap (`Int.MAX` included)."""
+    it is None, as one past `max_cost` is, whatever the cap (`Int.max` included)."""
     var pairs = pair_count(references, queries)
     var found = capped_distances_texts(
         pairs,

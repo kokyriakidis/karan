@@ -135,7 +135,7 @@ struct LongPreset(Copyable, ImplicitlyCopyable, Movable, Writable):
             min_cnt=3,
             min_chain_score=40,
             mask_level=0.5,
-            mask_len=Int(Int32.MAX),
+            mask_len=Int(Int32.max),
             pri_ratio=0.8,
             best_n=5,
             match_score=2,
@@ -353,7 +353,7 @@ def name_hash(name: StringSpan) -> UInt32:
     return h
 
 
-comptime MAX_LONG_LENGTH = Int(Int32.MAX)
+comptime MAX_LONG_LENGTH = Int(Int32.max)
 """The longest reference or query `LongAligner` takes: minimap2 packs positions in 32 bits."""
 
 

@@ -545,7 +545,7 @@ def ksw_extd2[
                 var lanes = SIMD[DType.int32, M]()
                 comptime for k in range(M):
                     lanes[k] = Int32(k)
-                var best = SIMD[DType.int32, M](Int32.MIN)
+                var best = SIMD[DType.int32, M](Int32.min)
                 var at_best = SIMD[DType.int32, M](0)
                 var tk = st0
                 while tk + M <= en1:

@@ -396,8 +396,8 @@ struct LongAligner(Movable):
         # Longest-first work-stealing schedule across workers.
         var keys = List[Int](capacity=count)
         for index in range(count):
-            var work = min(len(queries[index]) + len(seeds[index]), Int(Int32.MAX))
-            keys.append(((Int(Int32.MAX) - work) << 32) | index)
+            var work = min(len(queries[index]) + len(seeds[index]), Int(Int32.max))
+            keys.append(((Int(Int32.max) - work) << 32) | index)
         sort(keys)
         var order = List[Int](capacity=count)
         for key in keys:

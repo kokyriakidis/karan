@@ -166,7 +166,7 @@ def edit_distance(
     comptime distance_cost = StepCost(FORCED_STEP_TENTHS, EDITS_PER_STEP) if FORCE_DIAGONAL else DISTANCE_COST
     var search = two_ended_distance[distance_cost](
         profile,
-        full_matrix_steps(profile.columns, profile.rows) if short and not FORCE_DIAGONAL else Int.MAX,
+        full_matrix_steps(profile.columns, profile.rows) if short and not FORCE_DIAGONAL else Int.max,
         space.first_back,
         space.second_back,
         space.ahead,
@@ -288,7 +288,7 @@ def edit_cigar(
     second: ImmSpan[UInt8, _],
     eqx: Bool = True,
     ties: Ties = Ties.LEFT,
-    max_memory: Int = Int.MAX,
+    max_memory: Int = Int.max,
     runs: Bool = False,
 ) raises AlignmentError -> EditCigar:
     """The global edit distance between two sequences and an optimal alignment as a CIGAR string (see the
@@ -303,7 +303,7 @@ def edit_cigar(
     mut space: EditSpace,
     eqx: Bool = True,
     ties: Ties = Ties.LEFT,
-    max_memory: Int = Int.MAX,
+    max_memory: Int = Int.max,
     runs: Bool = False,
 ) raises AlignmentError -> EditCigar:
     """The global edit distance between two sequences, and an optimal alignment as a CIGAR string, `=`

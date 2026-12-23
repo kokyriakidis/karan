@@ -142,7 +142,7 @@ def random_mode(columns: Int, rows: Int) raises AlignmentError -> Mode:
     if kind == 2:
         return Mode.PREFIX if chance(0.5) else Mode.SUFFIX
     if kind == 3:
-        return Mode.ends_free(query_start=Int.MAX, query_end=Int.MAX)
+        return Mode.ends_free(query_start=Int.max, query_end=Int.max)
     if kind == 4 or kind == 5:
         var free = Mode.ends_free(
             reference_start=allowance(columns),
@@ -459,7 +459,7 @@ def scoring_mode(columns: Int, rows: Int) raises AlignmentError -> Mode:
     if kind == 1:
         return Mode.local()
     if kind == 2:
-        return [Mode.INFIX, Mode.PREFIX, Mode.SUFFIX, Mode.ends_free(query_start=Int.MAX, query_end=Int.MAX)][
+        return [Mode.INFIX, Mode.PREFIX, Mode.SUFFIX, Mode.ends_free(query_start=Int.max, query_end=Int.max)][
             draw(0, 3)
         ]
     if kind == 3 or kind == 4:

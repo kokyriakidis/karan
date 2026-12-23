@@ -419,7 +419,7 @@ def _fill_and_walk_shaped[
         var f2p = gp.unsafe_offset((ps + 3) * stride + LANES)
         # The rows to sweep: next to a cell either anti-diagonal before kept, and an edge cell that may lie on
         # an alignment of least cost; inside the matrix and the caller's diagonals (`2 i - d`).
-        var clo = Int.MAX
+        var clo = Int.max
         var chi = -1
         if lo1 <= hi1:
             clo = min(clo, lo1)
@@ -441,7 +441,7 @@ def _fill_and_walk_shaped[
         chi = min(chi, min(n, d), (d + high) // 2)
         var vs = 0
         var at = 0
-        var nlo = Int.MAX
+        var nlo = Int.max
         var nhi = -1
         buf.coff[d] = total
         if clo <= chi:
@@ -457,7 +457,7 @@ def _fill_and_walk_shaped[
             var first = V(Int32(max(clo, 1)))
             var last = V(Int32(min(chi, d - 1)))
             var left_of = V(Int32(n - m + d))
-            var live_lo = V(Int32.MAX)
+            var live_lo = V(Int32.max)
             var live_hi = V(-1)
             while at <= chi:
                 var iv = V(Int32(at)) + lane
@@ -516,7 +516,7 @@ def _fill_and_walk_shaped[
                 comptime if shape == 2:
                     e2c.unsafe_offset(at).unsafe_store(inside.select(min(de2, inf), inf))
                     f2c.unsafe_offset(at).unsafe_store(inside.select(min(f2, inf), inf))
-                live_lo = min(live_lo, any.select(iv, V(Int32.MAX)))
+                live_lo = min(live_lo, any.select(iv, V(Int32.max)))
                 live_hi = max(live_hi, any.select(iv, V(-1)))
                 cp.unsafe_offset(at).unsafe_store(dcode)
                 at += LANES
@@ -732,7 +732,7 @@ def ksw_cigar(
     low: Int = -(1 << 40),
     high: Int = 1 << 40,
     by_rows: Bool = False,
-    max_bytes: Int = Int.MAX,
+    max_bytes: Int = Int.max,
 ) -> List[UInt64]:
     """The alignment of all of `reference` to all of `query` at least cost that KSW2's rule picks, as runs
     (`cigar.run_of`, `=` `X` `I` `D`), inside the diagonals `low ..= high` (reference letters less query letters).
@@ -748,7 +748,7 @@ def ksw_cigar(
     # common factor first (the same alignments by the same rule), and a pair whose gap could still wrap, or whose
     # guide already costs past `INF`, keeps its guide, the same cost by WFA's rule.
     var reduced = reduced_costs(costs)
-    if reduced.dearest_step() >= (Int(Int32.MAX) // 2) // (max(n, m) + 1) or (
+    if reduced.dearest_step() >= (Int(Int32.max) // 2) // (max(n, m) + 1) or (
         _guide_cost(guide, reference, query, reduced) >= INF - 1 and _spans(guide, n, m)
     ):
         return _spelled(guide, reference, query)

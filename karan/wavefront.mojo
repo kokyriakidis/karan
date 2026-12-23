@@ -141,8 +141,8 @@ def rings_refused(budget: Int) -> AlignmentError:
 
 
 def kept_bytes(limit: Int) -> Int:
-    """The bytes `limit` kept fronts' entries take, `Int.MAX` past what an `Int` counts."""
-    return Int.MAX if limit >= Int.MAX // KEPT_BYTES else limit * KEPT_BYTES
+    """The bytes `limit` kept fronts' entries take, `Int.max` past what an `Int` counts."""
+    return Int.max if limit >= Int.max // KEPT_BYTES else limit * KEPT_BYTES
 
 
 def rings_within(
@@ -493,10 +493,10 @@ struct Fronts[layers: Int](Movable):
         self.spare = List[Int32]()
         self.lows = OwnLines(slots, 1)
         self.highs = OwnLines(slots, 0)
-        self.reach = OwnLines(slots, Int.MIN // 2)
+        self.reach = OwnLines(slots, Int.min // 2)
         self.dirty_lows = OwnLines(slots, 1)
         self.dirty_highs = OwnLines(slots, 0)
-        self.ring_bytes = Int.MAX
+        self.ring_bytes = Int.max
         self.full = False
 
     def reset(mut self, slots: Int, columns: Int, rows: Int):
@@ -524,7 +524,7 @@ struct Fronts[layers: Int](Movable):
             unreach(self.buffer.unsafe_ptr(), size)
         self.lows.reset(slots, 1)
         self.highs.reset(slots, 0)
-        self.reach.reset(slots, Int.MIN // 2)
+        self.reach.reset(slots, Int.min // 2)
         self.dirty_lows.reset(slots, 1)
         self.dirty_highs.reset(slots, 0)
 
@@ -664,10 +664,10 @@ def step[
     var column_limit = Lanes(Int32(columns))
     var row_limit = Lanes(Int32(rows))
     var unreached = Lanes(UNREACHED)
-    var reach = Int.MIN // 2
+    var reach = Int.min // 2
     # The gathered slides keep their furthest anti-diagonals a lane each, reduced once after the loop:
     # reducing every group put a chain of shuffles and maxima on each one's path.
-    var reaches = Lanes(Int32.MIN // 2)
+    var reaches = Lanes(Int32.min // 2)
     var diagonal = low
     while diagonal <= high:
         var diagonals = lane_diagonals + Int32(diagonal)
@@ -939,7 +939,7 @@ struct Wavefront[pieces: Int](Movable):
         self.history = History(0)
         self.cost = 0
         self.work = 0
-        self.furthest = Int.MIN // 2
+        self.furthest = Int.min // 2
         self.probe = ProbeCounts()
         self.start(first, second, penalties, origin, record, reverse, free_first, free_second, band, gaps)
 
@@ -977,7 +977,7 @@ struct Wavefront[pieces: Int](Movable):
         )
         self.cost = 0
         self.work = 0
-        self.furthest = Int.MIN // 2
+        self.furthest = Int.min // 2
         # Inside the narrowest rows, so never refused.
         _ = self.fronts.ready(-1 - LANES, 1 + LANES)
         if origin > OPENING:
@@ -1006,7 +1006,7 @@ struct Wavefront[pieces: Int](Movable):
         var kept = front
         if record:
             kept = self.history.begin(low, high)[0]
-        var reach = Int.MIN // 2
+        var reach = Int.min // 2
         for diagonal in range(low, high + 1):
             var column = slide(
                 self.first.unsafe_ptr().unsafe_offset(LINE_GUARD),
@@ -1044,8 +1044,8 @@ struct Wavefront[pieces: Int](Movable):
         var slot = self.fronts.current
         # A source before the first cost reads a slot no cost has taken yet, which reads as unreached.
         var mismatch_slot = self.fronts.back(x)
-        var low = Int.MAX
-        var high = Int.MIN
+        var low = Int.max
+        var high = Int.min
         if cost >= x and self.fronts.lows[mismatch_slot] <= self.fronts.highs[mismatch_slot]:
             low = min(low, self.fronts.lows[mismatch_slot])
             high = max(high, self.fronts.highs[mismatch_slot])
@@ -1206,7 +1206,7 @@ struct Wavefront[pieces: Int](Movable):
             kept_high -= 1
         if kept_low > kept_high:
             self.fronts.claim(slot, 1, 0)
-            self.fronts.reach[slot] = Int.MIN // 2
+            self.fronts.reach[slot] = Int.min // 2
             comptime if record:
                 self.history.finish(1, 0)
             return
@@ -1265,8 +1265,8 @@ struct Wavefront[pieces: Int](Movable):
             lanes[lane] = Int32(lane)
         var target = self.columns - self.rows
         var needed = Lanes(Int32(self.columns))
-        var kept_low = Int.MAX
-        var kept_high = Int.MIN
+        var kept_low = Int.max
+        var kept_high = Int.min
         # A lane group at a time; the slot has room for one past `high`, which reads unreached.
         var diagonal = low
         while diagonal <= high:
@@ -1316,8 +1316,8 @@ struct Wavefront[pieces: Int](Movable):
         if low > high or rest < 0:
             return
         var target = self.columns - self.rows
-        var kept_low = Int.MAX
-        var kept_high = Int.MIN
+        var kept_low = Int.max
+        var kept_high = Int.min
         comptime layers = layers_of[Self.pieces]()
         comptime Lanes = SIMD[DType.int32, LANES]
         var lanes = Lanes()
@@ -1369,6 +1369,6 @@ struct Wavefront[pieces: Int](Movable):
     def empty[record: Bool](mut self, slot: Int):
         """Leaves the cost just begun with no diagonal reached."""
         self.fronts.claim(slot, 1, 0)
-        self.fronts.reach[slot] = Int.MIN // 2
+        self.fronts.reach[slot] = Int.min // 2
         comptime if record:
             self.history.skip()

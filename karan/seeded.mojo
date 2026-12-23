@@ -333,7 +333,7 @@ def _emit_global_gap(
         writer.add(UInt8(ord("X")) if eqx else UInt8(ord("M")), 1)
         total_cost += costs.mismatch
     elif max(mdr, mdq) <= max_gap_wfa:
-        var rem = (max_cost - total_cost) if max_cost >= 0 else Int.MAX
+        var rem = (max_cost - total_cost) if max_cost >= 0 else Int.max
         var opt = _sub_align(space, reference[r_a:r_b], query[q_a:q_b], costs, Mode.GLOBAL, rem, ties, eqx, max_cells)
         if not opt:
             return False
@@ -370,7 +370,7 @@ def seeded_align_impl(
     var rlen = len(reference)
     var qlen = len(query)
     var max_cells = max_memory // KEPT_BYTES
-    var cap = max_cost if max_cost >= 0 else Int.MAX
+    var cap = max_cost if max_cost >= 0 else Int.max
     if rlen == 0 or qlen == 0:
         var found = aligned_within(reference, query, costs, mode, band, cap, ties, eqx, max_cells, space, runs)
         return optional(found^)
@@ -413,7 +413,7 @@ def seeded_align_impl(
         elif q0 <= max_gap_wfa and r0 > 0:
             var lead_pad = min(max_gap_wfa, max(256, q0 // 2))
             var lead_lo = max(0, r0 - q0 - lead_pad)
-            var rem = (max_cost - total_cost) if max_cost >= 0 else Int.MAX
+            var rem = (max_cost - total_cost) if max_cost >= 0 else Int.max
             var opt = _sub_align(
                 space, reference[lead_lo:r0], query[0:q0], costs, Mode.SUFFIX, rem, ties, eqx, max_cells
             )
@@ -494,7 +494,7 @@ def seeded_align_impl(
         elif rem_q <= max_gap_wfa and rem_r > 0:
             var trail_pad = min(max_gap_wfa, max(256, rem_q // 2))
             var trail_hi = min(rlen, r_tail + rem_q + trail_pad)
-            var rem = (max_cost - total_cost) if max_cost >= 0 else Int.MAX
+            var rem = (max_cost - total_cost) if max_cost >= 0 else Int.max
             var opt = _sub_align(
                 space, reference[r_tail:trail_hi], query[q_tail:qlen], costs, Mode.PREFIX, rem, ties, eqx, max_cells
             )

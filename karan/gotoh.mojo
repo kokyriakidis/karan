@@ -588,9 +588,9 @@ def best_cut(
     """The cut joining the two halves' last rows best, the first column on a tie: either the path crosses in
     the aligning layer, or a deletion straddles the cut, whose opening both halves charged, one of them
     refunded."""
-    var aligned = Int32.MIN
+    var aligned = Int32.min
     var aligned_offset = 0
-    var straddling = Int32.MIN
+    var straddling = Int32.min
     var straddling_offset = 0
     var refund = gaps.extend - gaps.open
     for offset in range(width + 1):

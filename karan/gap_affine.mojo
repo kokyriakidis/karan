@@ -173,7 +173,7 @@ struct Meeting(ImplicitlyCopyable, TrivialRegisterPassable):
     @staticmethod
     def none() -> Meeting:
         """No meeting yet, dearer than any."""
-        return Meeting(Int.MAX, ALIGNED, 0, 0, 0, 0)
+        return Meeting(Int.max, ALIGNED, 0, 0, 0, 0)
 
 
 @always_inline
@@ -300,7 +300,7 @@ def bidirectional[
     mut best: Meeting,
     give_up: Bool,
     limit: Int,
-    ceiling: Int = Int.MAX,
+    ceiling: Int = Int.max,
     grown_alone: Bool = False,
 ) -> Int:
     """Grows the two searches a cost at a time each in turn, lowering `best` to the cheapest place an
@@ -354,14 +354,14 @@ def bidirectional[
             return OVER
         var reached = 2 * min(forward.cost, backward.cost)
         # The cap first: an optimum just past it proves itself at the same reach.
-        # Subtracted, not added: a ceiling near `Int.MAX` would wrap past it.
+        # Subtracted, not added: a ceiling near `Int.max` would wrap past it.
         if best.cost > ceiling and reached - o - window >= ceiling:
             return OVER
-        if best.cost != Int.MAX and reached >= best.cost - 1 + o + window:
+        if best.cost != Int.max and reached >= best.cost - 1 + o + window:
             return MET
         comptime if cost_only:
             var whole = max(forward_whole, backward_whole)
-            if best.cost <= whole + 1 or (ceiling < Int.MAX and ceiling <= whole):
+            if best.cost <= whole + 1 or (ceiling < Int.max and ceiling <= whole):
                 return OVER if best.cost > ceiling else MET
         if forward.cost <= backward.cost:
             var before = forward.cost
@@ -388,7 +388,7 @@ def bidirectional[
                 backward_whole = behind
         # A band can starve a search: once its last `window` costs reached nothing, no later one will,
         # and the costs the other side may still meet it at have passed.
-        if best.cost == Int.MAX and (
+        if best.cost == Int.max and (
             forward.cost - forward.last_reached > window + 1 or backward.cost - backward.last_reached > window + 1
         ):
             return OVER
@@ -422,7 +422,7 @@ def wavefront_score(first: List[UInt8], second: List[UInt8], penalties: Penaltie
     var forward = Wavefront[1](Span(first), Span(second), penalties, FREE_START, False, False)
     var backward = Wavefront[1](Span(first), Span(second), penalties, FREE_START, False, True)
     var best = Meeting.none()
-    var status = bidirectional[1, False, cost_only=True](forward, backward, best, True, Int.MAX)
+    var status = bidirectional[1, False, cost_only=True](forward, backward, best, True, Int.max)
     if status == SWEEP and difference_bits[1](penalties) > 0:
         return penalties.score(swept_cost[1](Span(first), Span(second), penalties), letters)
     if status != MET:
@@ -516,7 +516,7 @@ def searched_distance[
     var best = Meeting.none()
     # A global pair with the whole matrix open may take the sweep in differences once it would finish first.
     var status = bidirectional[pieces, False, cost_only=True](
-        forward.value(), backward.value(), best, sweepable, Int.MAX, ceiling, grown_alone
+        forward.value(), backward.value(), best, sweepable, Int.max, ceiling, grown_alone
     )
     if status == SWEEP:
         return swept_distance[pieces](forward.value(), first, second, penalties, ceiling)
@@ -701,7 +701,7 @@ struct WavefrontSpace(Movable):
     def cap_rings(mut self, penalties: Penalties, pieces: Int, budget: Int) -> Bool:
         """Caps the rings of the two searches of `pieces` at `budget` bytes between them from now on, building
         them the first time; whether either had grown past the cap before. An engine takes a pair `rings_fit`
-        refuses with a cap and refuses it only if its rings do pass it, `Int.MAX` lifting the cap after."""
+        refuses with a cap and refuses it only if its rings do pass it, `Int.max` lifting the cap after."""
         if pieces == 2:
             return recap(self.forward2, penalties, budget // 2) | recap(self.backward2, penalties, budget // 2)
         return recap(self.forward, penalties, budget // 2) | recap(self.backward, penalties, budget // 2)
@@ -1089,7 +1089,7 @@ def solve[
     limit: Int,
     mut moves: List[UInt8],
     keep: Bool = True,
-    ceiling: Int = Int.MAX,
+    ceiling: Int = Int.max,
     band: Band = Band(),
     ties: Ties = Ties.LEFT,
     give_up: Bool = False,
@@ -1115,7 +1115,7 @@ def solve[
     limit: Int,
     mut moves: List[UInt8],
     keep: Bool = True,
-    ceiling: Int = Int.MAX,
+    ceiling: Int = Int.max,
     band: Band = Band(),
     ties: Ties = Ties.LEFT,
     give_up: Bool = False,
@@ -1232,7 +1232,7 @@ def solve[
         forward.probe.add(SEARCH_SPLITS, 1)
         forward.history.reset(0)
         backward.history.reset(0)
-    if bidirectional[pieces, False](forward, backward, best, False, Int.MAX, ceiling) == OVER:
+    if bidirectional[pieces, False](forward, backward, best, False, Int.max, ceiling) == OVER:
         return -1
     var column = best.column
     var row = column - best.diagonal
@@ -1246,10 +1246,10 @@ def solve[
             penalties,
             start,
             finish,
-            Int.MAX,
+            Int.max,
             moves,
             True,
-            Int.MAX,
+            Int.max,
             band,
             rule,
         )
@@ -1270,7 +1270,7 @@ def solve[
         limit,
         moves,
         keep_after,
-        Int.MAX,
+        Int.max,
         band.shifted(column - row),
         rule,
     )
@@ -1285,7 +1285,7 @@ def solve[
         limit,
         moves,
         keep_before,
-        Int.MAX,
+        Int.max,
         band,
         rule,
     )
@@ -1430,7 +1430,7 @@ def global_path[
     penalties: Penalties,
     limit: Int,
     mut moves: List[UInt8],
-    ceiling: Int = Int.MAX,
+    ceiling: Int = Int.max,
     band: Band = Band(),
     ties: Ties = Ties.LEFT,
 ) -> Int:
@@ -1625,7 +1625,7 @@ def reached_from[
 
 def grown_end[
     pieces: Int
-](mut ahead: Wavefront[pieces], guide: Wavefront[pieces], total: Int, limit: Int = Int.MAX) -> Bool:
+](mut ahead: Wavefront[pieces], guide: Wavefront[pieces], total: Int, limit: Int = Int.max) -> Bool:
     """Grows `ahead` on to `total`, pruned to the diagonals a path of that cost passes, as the other
     side's kept fronts tell (see `Wavefront.prune`); false once the two keep more than `limit` entries."""
     for lag in range(min(ahead.fronts.slots - 1, ahead.cost) + 1):
@@ -1640,7 +1640,7 @@ def grown_end[
 
 def grown_optimal[
     pieces: Int
-](mut ahead: Wavefront[pieces], guide: Wavefront[pieces], total: Int, limit: Int = Int.MAX) -> Bool:
+](mut ahead: Wavefront[pieces], guide: Wavefront[pieces], total: Int, limit: Int = Int.max) -> Bool:
     """`grown_end` keeping every front an optimal path passes (see `Wavefront.prune_optimal`), for KSW2's walk."""
     # The reaches are read while `ahead` grows, so held apart from it meanwhile, their memory kept.
     var reach = BackReach()
@@ -1823,7 +1823,7 @@ def free_ends_alignment[
         limit,
         moves,
         True,
-        Int.MAX,
+        Int.max,
         band.shifted(start_column - start_row),
         ties,
     )
@@ -1854,12 +1854,12 @@ struct AffineExtension(Copyable, Movable, Writable):
 
 
 def front_top[pieces: Int](mut search: Wavefront[pieces], reward: Int, scale: Int) -> Tuple[Int, Int]:
-    """The best score any layer of the current front reaches, gaps' included, and its diagonal; `Int.MIN` for a
+    """The best score any layer of the current front reaches, gaps' included, and its diagonal; `Int.min` for a
     front reaching nothing. A point inside a gap is a cell an alignment passes, which KSW2's Z-drop weighs as it
     does any other (`ksw_extd2` takes each anti-diagonal's best over all its states)."""
     var slot = search.fronts.current
     var cost = search.cost
-    var top = Int.MIN
+    var top = Int.min
     var top_diagonal = 0
     comptime for layer in range(layers_of[pieces]()):
         var front = search.fronts.row(slot, layer)
@@ -1876,12 +1876,12 @@ def front_top[pieces: Int](mut search: Wavefront[pieces], reward: Int, scale: In
 
 def front_best[pieces: Int](mut search: Wavefront[pieces], reward: Int, scale: Int) -> Tuple[Int, Int, Int]:
     """The best score an extension's current front reaches, a match earning `reward` and its cost in units of
-    `scale`, on its first diagonal to reach it, and that diagonal's column; `Int.MIN` for a front reaching
+    `scale`, on its first diagonal to reach it, and that diagonal's column; `Int.min` for a front reaching
     nothing."""
     var slot = search.fronts.current
     var cost = search.cost
     var front = search.fronts.row(slot, ALIGNED)
-    var top = Int.MIN
+    var top = Int.min
     var top_diagonal = 0
     var top_column = 0
     for diagonal in range(search.fronts.lows[slot], search.fronts.highs[slot] + 1):
@@ -1967,7 +1967,7 @@ def extend[
     var dropped = False
     # Twice the best score of an alignment through the whole second sequence, and where it ends.
     var tracking = end_bonus > 0
-    var best_end = Int.MIN
+    var best_end = Int.min
     var best_end_cost = -1
     var best_end_column = -1
 
@@ -1986,7 +1986,7 @@ def extend[
 
     # The last `window` + 1 costs' best scores over every layer, and their diagonals, for the Z-drop.
     var ring = window + 1
-    var recent = List[Int](length=ring, fill=Int.MIN)
+    var recent = List[Int](length=ring, fill=Int.min)
     var recent_diagonal = List[Int](length=ring, fill=0)
 
     while True:
@@ -1997,7 +1997,7 @@ def extend[
             var any_layer = front_top(search, reward, scale)
             recent[cost % ring] = any_layer[0]
             recent_diagonal[cost % ring] = any_layer[1]
-            if reach > Int.MIN // 4:
+            if reach > Int.min // 4:
                 var found = front_best(search, reward, scale)
                 if found[0] > best:
                     best = found[0]
@@ -2005,18 +2005,18 @@ def extend[
                     best_column = found[2]
                     best_row = best_column - found[1]
             # How far below the best so far every alignment still growing lies.
-            var top = Int.MIN
+            var top = Int.min
             var top_diagonal = 0
             for k in range(ring):
                 if recent[k] > top:
                     top = recent[k]
                     top_diagonal = recent_diagonal[k]
-            if top > Int.MIN and best - top > 2 * (
+            if top > Int.min and best - top > 2 * (
                 zdrop + drop_extension * abs(top_diagonal - (best_column - best_row))
             ):
                 dropped = True
                 break
-        elif reach > Int.MIN // 4 and reward * reach - scale * cost > best:
+        elif reach > Int.min // 4 and reward * reach - scale * cost > best:
             var found = front_best(search, reward, scale)
             if found[0] > best:
                 best = found[0]
@@ -2048,7 +2048,7 @@ def extend[
         # second sequence could both come within the bonus of that stop and match the best through it
         # so far: an equal one may be the end the rule for ties names, found at a higher cost, as one
         # covering more letters for the same score is.
-        var through = best - 2 * end_bonus if best_end == Int.MIN else max(best_end - 1, best - 2 * end_bonus)
+        var through = best - 2 * end_bonus if best_end == Int.min else max(best_end - 1, best - 2 * end_bonus)
         if beyond(best, next) and (not tracking or beyond(through, next)):
             break
         search.advance[False]()
@@ -2109,7 +2109,7 @@ def traced_extension[
         var slot = search.fronts.current
         var cost = search.cost
         var reach = search.fronts.reach[slot]
-        if reach > Int.MIN // 4 and reward * reach - scale * cost > best:
+        if reach > Int.min // 4 and reward * reach - scale * cost > best:
             var found = front_best(search, reward, scale)
             if found[0] > best:
                 best = found[0]
@@ -2193,7 +2193,7 @@ def extension_of[
         limit,
         moves,
         True,
-        Int.MAX,
+        Int.max,
         covered_band,
         ties,
     )

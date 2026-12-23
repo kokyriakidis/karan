@@ -180,7 +180,7 @@ comptime HELD = 16000
 """The dearest path a pair may have for a lane: FAR plus the most any chain of the recurrence adds to
 it stays inside 16 bits."""
 
-comptime UNHELD_END = Int.MAX
+comptime UNHELD_END = Int.max
 """Sentinel diagonal in `dealt` for a pair the lanes do not take; cannot collide with any valid diagonal."""
 
 comptime MAX_DISTANCE_LANE_LENGTH = 1536
@@ -449,7 +449,8 @@ struct LaneSpace[value: DType](Movable):
     """Whether any lane has free letters at an end, which its own allowances below give."""
     var last_columns: List[Int]
     """The lanes' last columns, each once, and the lanes ending on each, for `ends_reached`."""
-    var last_lanes: List[SIMD[DType.bool, lanes_of[Self.value]()]]
+    # Stored as uint8 (0/1) rather than bool: Mojo 1.3.0 miscompiles `List[SIMD[DType.bool, 64]]` indexing.
+    var last_lanes: List[SIMD[DType.uint8, lanes_of[Self.value]()]]
     var start_rows: SIMD[DType.int16, lanes_of[Self.value]()]
     var end_rows: SIMD[DType.int16, lanes_of[Self.value]()]
     var start_columns: SIMD[DType.int16, lanes_of[Self.value]()]
@@ -478,11 +479,11 @@ struct LaneSpace[value: DType](Movable):
         self.columns = 0
         self.row_ends = SIMD[DType.int16, lanes_of[Self.value]()](-1)
         self.column_ends = SIMD[DType.int16, lanes_of[Self.value]()](0)
-        self.stop = Int.MAX
+        self.stop = Int.max
         self.stopped = False
         self.free = False
         self.last_columns = List[Int]()
-        self.last_lanes = List[SIMD[DType.bool, lanes_of[Self.value]()]]()
+        self.last_lanes = List[SIMD[DType.uint8, lanes_of[Self.value]()]]()
         self.start_rows = SIMD[DType.int16, lanes_of[Self.value]()](0)
         self.end_rows = SIMD[DType.int16, lanes_of[Self.value]()](0)
         self.start_columns = SIMD[DType.int16, lanes_of[Self.value]()](0)
@@ -658,7 +659,7 @@ def band_costs[
             var column = Int(space.column_ends[lane])
             if column not in space.last_columns:
                 space.last_columns.append(column)
-                space.last_lanes.append(space.column_ends.eq(Int16(column)))
+                space.last_lanes.append(space.column_ends.eq(Int16(column)).cast[DType.uint8]())
     space.rows = rows
     space.columns = columns
     space.every = every
@@ -852,7 +853,7 @@ def ends_reached[
             var cell = space.scores[column]
             var diagonal = Diagonals(Int16(column - row))
             var nearer = diagonal.lt(found_diagonals) if lowest else diagonal.gt(found_diagonals)
-            var taken = space.last_lanes[slot] & reached & (cell.lt(found) | (cell.eq(found) & nearer))
+            var taken = space.last_lanes[slot].ne(0) & reached & (cell.lt(found) | (cell.eq(found) & nearer))
             found = taken.select(cell, found)
             found_diagonals = taken.select(diagonal, found_diagonals)
     # A lane's free query letters on its last row, once.
@@ -1115,7 +1116,7 @@ def dealt[
     var end_ptr = ends.unsafe_ptr()
     var extremes = List[Int](length=2 * stretches, fill=0)
     var extreme_ptr = extremes.unsafe_ptr()
-    var cap = min(max_length, Int(Int16.MAX))
+    var cap = min(max_length, Int(Int16.max))
 
     def measure(
         stretch: Int,
@@ -1462,8 +1463,8 @@ def proof[
         return REFUSED
     var top = min(band.high, columns)
     var bottom = max(band.low, -rows)
-    var beyond_high = costs.off_band(high + 1, end, ends) if high < top else Int.MAX
-    var beyond_low = costs.off_band(low - 1, end, ends) if low > bottom else Int.MAX
+    var beyond_high = costs.off_band(high + 1, end, ends) if high < top else Int.max
+    var beyond_low = costs.off_band(low - 1, end, ends) if low > bottom else Int.max
     var off = min(beyond_high, beyond_low)
     var beaten = found < off if strict else found <= off
     if beaten or off > max_cost:

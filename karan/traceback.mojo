@@ -114,7 +114,7 @@ def forward_segment(
     # The left-edge rows a path to the traced cell within `score` could start from.
     fronts.entry_diagonals.clear()
     fronts.entry_costs.clear()
-    var base = Int.MAX
+    var base = Int.max
     var middle = clamp(first_column - target, low_row, high_row)
     var row = middle
     while row >= low_row:
@@ -189,8 +189,8 @@ def forward_segment(
     var column_limit = Lanes(Int32(end_column))
     var row_limit = Lanes(Int32(end_row))
     var unreached = Lanes(UNREACHED)
-    var low = Int.MAX
-    var high = Int.MIN
+    var low = Int.max
+    var high = Int.min
     for level in range(levels):
         var cost = base + level
         var new_low = low - 1
@@ -204,8 +204,8 @@ def forward_segment(
         lows[unsafe_offset=level] = new_low
         highs[unsafe_offset=level] = new_high
         if new_low > new_high:
-            low = Int.MAX
-            high = Int.MIN
+            low = Int.max
+            high = Int.min
             continue
         var current = row_of(level)
         # The diagonals the cost before reaches: the furthest column at no more than it, then one more
@@ -614,7 +614,7 @@ struct TileTracer(Movable):
         var limit = max(WAVEFRONT_FLOOR, 3 * share)
         # A forced policy (see `probes.FORCE`): the wavefront wherever it fits `TILE_WORK`, or never.
         comptime if FORCE == "trace-wavefront":
-            limit = Int.MAX
+            limit = Int.max
         comptime if FORCE == "trace-recompute":
             limit = 0
         var left = forward_segment(

@@ -100,7 +100,7 @@ def reached_from[
     for column in range(1, columns + 1):
         top_cells[unsafe_offset=column] = Value(border(column))
         top_delete_cells[unsafe_offset=column] = Value(border(column) + opened)
-    var best_diagonal = Int.MAX
+    var best_diagonal = Int.max
     var best_row = 0
     for strip_start in range(0, rows, strip):
         # A strip's first interior cell lies on anti-diagonal `strip_start + 2`.
@@ -154,7 +154,7 @@ def reached_from[
                 cells.current[unsafe_offset=local_diagonal] = Value(border(diagonal))
                 cells.inserts[unsafe_offset=local_diagonal] = Value(border(diagonal) + opened)
             cells.advance()
-    if best_diagonal < Int.MAX:
+    if best_diagonal < Int.max:
         return (end_row - best_row, end_column - (best_diagonal - best_row))
     # The whole prefixes, which a caller with a score above zero never needs.
     return (0, 0)
@@ -198,9 +198,9 @@ def vector_align(
     substitutions: List[Scalar[DType.int8]],
     alphabet_size: Int,
     alphabet: String,
-    low_diagonal: Int = Int.MIN,
-    high_diagonal: Int = Int.MAX,
-    budget: Int = Int.MAX,
+    low_diagonal: Int = Int.min,
+    high_diagonal: Int = Int.max,
+    budget: Int = Int.max,
 ) -> GappedAlignment:
     """`serial_align`'s global alignment, swept by anti-diagonal a vector of cells a step, in lanes of 16 bits
     while the scores fit (see `anti_diagonals.fits_16_bits`), else 32.

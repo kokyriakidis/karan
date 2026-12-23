@@ -108,9 +108,9 @@ def swept_cells[
     comptime anywhere_end = kind != FROM_EDGE
     # The free letters at either end of the lanes' sequence and the other's; a local alignment's start
     # is free everywhere.
-    var down_start = Int.MAX if local else (ends.second_begin if transposed else ends.first_begin)
+    var down_start = Int.max if local else (ends.second_begin if transposed else ends.first_begin)
     var down_end = ends.second_end if transposed else ends.first_end
-    var across_start = Int.MAX if local else (ends.first_begin if transposed else ends.second_begin)
+    var across_start = Int.max if local else (ends.first_begin if transposed else ends.second_begin)
     var across_end = ends.first_end if transposed else ends.second_end
     # A gap's first letter pays the opening and its extension, each further letter the extension: a
     # gap down the lanes is of the lanes' letters, the reference's a deletion's, across them the other's.
@@ -173,7 +173,7 @@ def swept_cells[
         var finish = down_end if rows > 0 else across_end
         # Letters along the reference raise the diagonal, along the query lower it.
         var along_reference = (rows > 0) != transposed
-        var top = Int.MIN
+        var top = Int.min
         var reach = 0
         for letters in range(length + 1):
             if length - letters > finish:
@@ -188,7 +188,7 @@ def swept_cells[
             return (top, across, down, False)
         return (top, down, across, False)
 
-    var best = 0 if anywhere_end else Int.MIN
+    var best = 0 if anywhere_end else Int.min
     var best_row = 0
     var best_diagonal = 0
     # Whether a Z-drop gave the sweep up before it covered the matrix.
@@ -296,7 +296,7 @@ def swept_cells[
                 # or as high on a later diagonal, or on the same one, a strip apart, at a further row.
                 var most = Int(best_lanes.reduce_max())
                 if most > 0 and most >= best or (zdrop >= 0 and most < best):
-                    var furthest = 0 if not transposed else Int.MAX
+                    var furthest = 0 if not transposed else Int.max
                     comptime for lane in range(width):
                         if Int(best_lanes[lane]) == most:
                             var at = strip_start + low + Int(best_step[lane]) * width + lane
@@ -729,9 +729,9 @@ def global_rewarded(
     var two = costs.pieces() == 2
     var penalties = rewarded_penalties(match_score, costs)
     rings_within(penalties, len(reference), len(query), kept_bytes(limit))
-    var found = cigar_within[2](reference, query, penalties, eqx, Int.MAX, band, ties, limit) if two else cigar_within[
+    var found = cigar_within[2](reference, query, penalties, eqx, Int.max, band, ties, limit) if two else cigar_within[
         1
-    ](reference, query, penalties, eqx, Int.MAX, band, ties, limit)
+    ](reference, query, penalties, eqx, Int.max, band, ties, limit)
     if not found:
         raise outside(band)
     var cigar = found.take().cigar

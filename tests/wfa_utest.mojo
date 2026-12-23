@@ -94,10 +94,10 @@ def wfa_cigar[pieces: Int](first: String, second: String, penalties: Penalties) 
         penalties,
         FREE_START,
         FREE_START,
-        Int.MAX,
+        Int.max,
         moves,
         True,
-        Int.MAX,
+        Int.max,
         Band(),
         Ties.RIGHT,
     )

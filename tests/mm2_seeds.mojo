@@ -47,14 +47,14 @@ def sketch(seq: Span[UInt8, _], w: Int, k: Int) -> List[Tuple[UInt64, UInt64]]:
     var mask = (UInt64(1) << UInt64(2 * k)) - 1
     var kmer0 = UInt64(0)
     var kmer1 = UInt64(0)
-    var buf = List[Tuple[UInt64, UInt64]](length=w, fill=(UInt64.MAX, UInt64.MAX))
-    var best = (UInt64.MAX, UInt64.MAX)
+    var buf = List[Tuple[UInt64, UInt64]](length=w, fill=(UInt64.max, UInt64.max))
+    var best = (UInt64.max, UInt64.max)
     var l = 0
     var buf_pos = 0
     var min_pos = 0
     for i in range(len(seq)):
         var c = _nt4(seq[i])
-        var info = (UInt64.MAX, UInt64.MAX)
+        var info = (UInt64.max, UInt64.max)
         if c < 4:
             var kmer_span = min(l + 1, k)
             kmer0 = ((kmer0 << 2) | UInt64(c)) & mask
@@ -71,7 +71,7 @@ def sketch(seq: Span[UInt8, _], w: Int, k: Int) -> List[Tuple[UInt64, UInt64]]:
         else:
             l = 0
         buf[buf_pos] = info
-        if l == w + k - 1 and best[0] != UInt64.MAX:
+        if l == w + k - 1 and best[0] != UInt64.max:
             for j in range(buf_pos + 1, w):
                 if best[0] == buf[j][0] and buf[j][1] != best[1]:
                     out.append(buf[j])
@@ -79,14 +79,14 @@ def sketch(seq: Span[UInt8, _], w: Int, k: Int) -> List[Tuple[UInt64, UInt64]]:
                 if best[0] == buf[j][0] and buf[j][1] != best[1]:
                     out.append(buf[j])
         if info[0] <= best[0]:
-            if l >= w + k and best[0] != UInt64.MAX:
+            if l >= w + k and best[0] != UInt64.max:
                 out.append(best)
             best = info
             min_pos = buf_pos
         elif buf_pos == min_pos:
-            if l >= w + k - 1 and best[0] != UInt64.MAX:
+            if l >= w + k - 1 and best[0] != UInt64.max:
                 out.append(best)
-            best = (UInt64.MAX, best[1])
+            best = (UInt64.max, best[1])
             for j in range(buf_pos + 1, w):
                 if best[0] >= buf[j][0]:
                     best = buf[j]
@@ -95,7 +95,7 @@ def sketch(seq: Span[UInt8, _], w: Int, k: Int) -> List[Tuple[UInt64, UInt64]]:
                 if best[0] >= buf[j][0]:
                     best = buf[j]
                     min_pos = j
-            if l >= w + k - 1 and best[0] != UInt64.MAX:
+            if l >= w + k - 1 and best[0] != UInt64.max:
                 for j in range(buf_pos + 1, w):
                     if best[0] == buf[j][0] and best[1] != buf[j][1]:
                         out.append(buf[j])
@@ -105,7 +105,7 @@ def sketch(seq: Span[UInt8, _], w: Int, k: Int) -> List[Tuple[UInt64, UInt64]]:
         buf_pos += 1
         if buf_pos == w:
             buf_pos = 0
-    if best[0] != UInt64.MAX:
+    if best[0] != UInt64.max:
         out.append(best)
     return out^
 
@@ -145,7 +145,7 @@ struct Mm2Index(Movable):
         sort(Span(counts))
         # mm_idx_cal_max_occ at 2e-4: the count at that quantile, plus one.
         var n = len(counts)
-        var occ = counts[Int((1.0 - Float64(Float32(2e-4))) * Float64(n))] + 1 if n > 0 else Int(Int32.MAX)
+        var occ = counts[Int((1.0 - Float64(Float32(2e-4))) * Float64(n))] + 1 if n > 0 else Int(Int32.max)
         if occ < min_mid_occ:
             occ = min_mid_occ
         if max_mid_occ > min_mid_occ and occ > max_mid_occ:

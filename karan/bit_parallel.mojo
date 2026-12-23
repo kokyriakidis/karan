@@ -1281,7 +1281,7 @@ struct Trail(Movable):
     var edge_plus: List[UInt64]
     var edge_minus: List[UInt64]
     var budget: Int
-    """The most edge words kept at once, `Int.MAX` for no limit."""
+    """The most edge words kept at once, `Int.max` for no limit."""
     var stride: Int
     """While recording, the tiles a kept edge stands for: only tiles at a multiple of it keep theirs."""
     var widest: Int
@@ -1295,7 +1295,7 @@ struct Trail(Movable):
     columns, and of those the tiles swept again for the traceback and theirs (`TRAIL_*`): counted here, in a
     struct the band already carries, so that no hot function takes the probes as an argument of its own."""
 
-    def __init__(out self, columns: Int = 0, budget: Int = Int.MAX):
+    def __init__(out self, columns: Int = 0, budget: Int = Int.max):
         """Room for a round over `columns` columns, a vector's words a tile, its edges kept within `budget`
         words."""
         var tiles = columns // BAND_COLUMNS + 2

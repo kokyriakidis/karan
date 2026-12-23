@@ -6,7 +6,7 @@ what the device cannot hold.
 from std.atomic import Atomic
 from std.os import abort
 from std.ffi import c_int, c_size_t, external_call
-from std.memory import stack_allocation
+from std.memory import MutOpaquePointer, stack_allocation
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget, num_logical_cores, size_of
 
@@ -40,7 +40,7 @@ comptime THREADS_PER_BLOCK = 256
 comptime WARPS_PER_BLOCK = THREADS_PER_BLOCK // WARP_SIZE
 """The warps of such a block, each handing on one partial result."""
 
-comptime NEGATIVE_INFINITY = Int32.MIN // 4
+comptime NEGATIVE_INFINITY = Int32.min // 4
 """A score no alignment has, with room below it for a few costs added before it is compared."""
 
 comptime UNREACHED = Int32(-(1 << 28))
@@ -270,7 +270,7 @@ struct Placement(ImplicitlyCopyable, TrivialRegisterPassable):
         """`device`, the GPU numbered `gpu_id` on a GPU, and `threads` held to what the process runs."""
         self.device = device
         self.gpu_id = max(gpu_id, 0) if device == Device.GPU else 0
-        self.threads = thread_count(threads, Int.MAX)
+        self.threads = thread_count(threads, Int.max)
 
     @staticmethod
     def on_cpu(threads: Int) -> Self:
@@ -383,7 +383,7 @@ def zeroed[dtype: DType](scope: DeviceScope, count: Int) raises -> DeviceBuffer[
 
 def table_entry(name: StaticString, score: Int) raises AlignmentError -> Scalar[SubstitutionDType]:
     """`score` as a substitution table's entry; refused, `INVALID_SCORING`, past what an entry holds."""
-    if score < Int(Scalar[SubstitutionDType].MIN) or score > Int(Scalar[SubstitutionDType].MAX):
+    if score < Int(Scalar[SubstitutionDType].min) or score > Int(Scalar[SubstitutionDType].max):
         raise AlignmentError(ErrorKind.INVALID_SCORING, String(name, " ", score))
     return Scalar[SubstitutionDType](score)
 

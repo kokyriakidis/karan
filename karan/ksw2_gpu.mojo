@@ -772,8 +772,8 @@ def submit(
     gpu.submitted = count
     if count == 0:
         return
-    if t_total > Int(Int32.MAX) or q_total > Int(Int32.MAX):
-        raise Error("submit: combined target or query bytes pass Int32.MAX")
+    if t_total > Int(Int32.max) or q_total > Int(Int32.max):
+        raise Error("submit: combined target or query bytes pass Int32.max")
     # Stage segments into LanesGpu-owned host buffers so async H2D copies remain valid even if the caller drops
     # `segments` before `collect`, and coalesce transfers into two contiguous copies.
     gpu.host_shapes.clear()
@@ -971,7 +971,7 @@ def collect(mut gpu: LanesGpu, mut cigars: List[List[UInt32]]) raises:
     _gather(gpu, places, cigars, count, again)
     if len(again) > 0:
         var pairs = again.copy()
-        _launch(gpu, pairs, Int(Int32.MAX))
+        _launch(gpu, pairs, Int(Int32.max))
         again.clear()
         _gather(gpu, places, cigars, count, again)
         if len(again) > 0:

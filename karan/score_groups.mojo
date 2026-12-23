@@ -119,7 +119,7 @@ def group_scores[
     comptime pairs_per_block = THREADS_PER_BLOCK // lanes
     comptime shifted = mode == AlignmentMode.GLOBAL
     var width = Int(alphabet_size)
-    var table = stack_allocation[MAX_ALPHABET_SIZE * MAX_ALPHABET_SIZE, Int32, address_space=AddressSpace.SHARED]()
+    var table = stack_allocation[MAX_ALPHABET_SIZE * MAX_ALPHABET_SIZE, Int32, address_space=AddressSpace.shared]()
     for index in range(Int(thread_idx.x), width * width, THREADS_PER_BLOCK):
         var substitution = Int32(substitutions[unsafe_offset=index])
         comptime if shifted:
@@ -238,7 +238,7 @@ def shape_for(longest_rows: Int, longest_columns: Int) -> Int:
     """The compiled shape that spans `longest_columns` with the fewest cell updates a pair: its rows
     and the steps that fill its group, times its columns. -1 when none spans them."""
     var chosen = -1
-    var least = Int.MAX
+    var least = Int.max
     comptime for shape in range(SHAPES):
         comptime lanes = SHAPE_LANES[shape]
         comptime spanned = lanes * SHAPE_COLUMNS[shape]
@@ -319,9 +319,9 @@ def grouped_scores[
     if pairs == 0:
         return None
     var max_cols = 0
-    var min_cols = Int.MAX
+    var min_cols = Int.max
     var max_rows = 0
-    var min_rows = Int.MAX
+    var min_rows = Int.max
     for slot in range(pairs):
         var idx = indices[slot]
         var r = firsts[idx].byte_length()

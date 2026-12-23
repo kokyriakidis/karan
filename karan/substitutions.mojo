@@ -44,8 +44,8 @@ def looked_up[
 
 def table_extremes(substitutions: ImmSpan[Scalar[SubstitutionDType], _], alphabet_size: Int) -> Tuple[Int, Int]:
     """A square table's largest score and its least."""
-    var best = Int.MIN
-    var least = Int.MAX
+    var best = Int.min
+    var least = Int.max
     for cell in range(alphabet_size * alphabet_size):
         best = max(best, Int(substitutions[cell]))
         least = min(least, Int(substitutions[cell]))
@@ -97,7 +97,7 @@ struct SubstitutionLookup(Copyable, Movable):
         """The lookup of a square table of `alphabet_size` letters, row by row."""
         self.stride = alphabet_size
         self.cells = List[Int32](capacity=alphabet_size * alphabet_size)
-        self.best = Int(Int32.MIN)
+        self.best = Int(Int32.min)
         for cell in range(alphabet_size * alphabet_size):
             self.cells.append(Int32(substitutions[cell]))
             self.best = max(self.best, Int(substitutions[cell]))

@@ -45,7 +45,7 @@ def scores_fit(
     var substitution = max(b, ambi if ambi != 0 else max(e, e2))
     var gap = min(q + band * e, q2 + band * e2)
     var opening = max(q + e, q2 + e2)
-    return diagonal * a < Int(Int16.MAX) and diagonal * substitution + gap + opening < -Int(NEG)
+    return diagonal * a < Int(Int16.max) and diagonal * substitution + gap + opening < -Int(NEG)
 
 
 struct LaneBuffers[N: Int](Movable):

@@ -273,7 +273,7 @@ def first_at_least(values: List[Int32], wanted: Int) -> Int:
 
 
 struct Leftmost(Movable):
-    """The leftmost kept match's column on each diagonal of a window, `Int32.MAX` on one with none, for local
+    """The leftmost kept match's column on each diagonal of a window, `Int32.max` on one with none, for local
     pruning's shortcut (see `SeedHeuristic.worth_keeping`). A diagonal outside the window reads as holding
     none and a match there goes unrecorded, both exact: the shortcut only keeps a match sooner, and without
     it the search decides, as local pruning always may."""
@@ -286,13 +286,13 @@ struct Leftmost(Movable):
         """No match kept yet on diagonals `low ..= high`."""
         self.low = low
         self.high = high
-        self.columns = List[Int32](length=max(high - low + 1, 0), fill=Int32.MAX)
+        self.columns = List[Int32](length=max(high - low + 1, 0), fill=Int32.max)
 
     @always_inline
     def at(self, diagonal: Int) -> Int:
-        """The leftmost kept match's column on `diagonal`, `Int32.MAX` for none."""
+        """The leftmost kept match's column on `diagonal`, `Int32.max` for none."""
         if diagonal < self.low or diagonal > self.high:
-            return Int(Int32.MAX)
+            return Int(Int32.max)
         return Int(self.columns.unsafe_ptr()[unsafe_offset=diagonal - self.low])
 
     @always_inline
@@ -1162,7 +1162,7 @@ struct SeedHeuristic(Movable):
     def add_sentinel(mut self):
         """Layer zero: a point dominating everything, as no match is chained."""
         self.add_layer()
-        self.add_point(0, Int(Int32.MAX), Int(Int32.MAX))
+        self.add_point(0, Int(Int32.max), Int(Int32.max))
 
     @inline(.always)
     def contains(self, layer: Int, x: Int, y: Int) -> Bool:
@@ -1177,8 +1177,8 @@ struct SeedHeuristic(Movable):
         var lanes = Slots()
         comptime for lane in range(LAYER_SLOTS):
             lanes[lane] = Int32(lane)
-        var point_x = Slots(Int32(clamp(x, Int(Int32.MIN), Int(Int32.MAX))))
-        var point_y = Slots(Int32(clamp(y, Int(Int32.MIN), Int(Int32.MAX))))
+        var point_x = Slots(Int32(clamp(x, Int(Int32.min), Int(Int32.max))))
+        var point_y = Slots(Int32(clamp(y, Int(Int32.min), Int(Int32.max))))
         var inside = (
             lanes.lt(Int32(count))
             & point_x.le(xs.unsafe_load[width=LAYER_SLOTS]())

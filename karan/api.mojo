@@ -81,7 +81,7 @@ def distance(
     it could cross, raise the guess until the answer fits under it. Other costs take the wavefront from
     both ends, keeping only a few costs' fronts, so a few rows of memory however long the pair.
     """
-    var found = cost_within(reference.as_bytes(), query.as_bytes(), costs, mode, band, Int.MAX)
+    var found = cost_within(reference.as_bytes(), query.as_bytes(), costs, mode, band, Int.max)
     if not found:
         raise outside(band)
     return found.value()
@@ -98,7 +98,7 @@ def distance(
     """`distance` over the two sequences' bytes where they lie, a `List[UInt8]`'s or any buffer's, no
     `String` made of them: the same cost. Each single-pair call under `Costs` has such an overload, and
     every search beneath it reads the bytes alone, so the `String` overloads pass theirs down."""
-    var found = cost_within(reference, query, costs, mode, band, Int.MAX)
+    var found = cost_within(reference, query, costs, mode, band, Int.max)
     if not found:
         raise outside(band)
     return found.value()
@@ -161,7 +161,7 @@ def align(
     alignment byte for byte (see `band.retrace`). The sweeps keep a few rows whatever the cap.
     """
     var found = aligned_within(
-        reference.as_bytes(), query.as_bytes(), costs, mode, band, Int.MAX, ties, eqx, max_memory // KEPT_BYTES
+        reference.as_bytes(), query.as_bytes(), costs, mode, band, Int.max, ties, eqx, max_memory // KEPT_BYTES
     )
     if not aligned(found):
         raise outside(band)
@@ -181,7 +181,7 @@ def align(
 ) raises AlignmentError -> Alignment:
     """`align` over the two sequences' bytes where they lie, no `String` made of them (see `distance`):
     the same alignment, the CIGAR its `ties` picks byte for byte."""
-    var found = aligned_within(reference, query, costs, mode, band, Int.MAX, ties, eqx, max_memory // KEPT_BYTES)
+    var found = aligned_within(reference, query, costs, mode, band, Int.max, ties, eqx, max_memory // KEPT_BYTES)
     if not aligned(found):
         raise outside(band)
     return found^
@@ -277,7 +277,7 @@ struct Aligner(Movable):
         band: Band = Band(),
     ) raises AlignmentError -> Int:
         """`distance`, through this aligner's memory."""
-        var found = cost_within(reference.as_bytes(), query.as_bytes(), costs, mode, band, Int.MAX, self.space)
+        var found = cost_within(reference.as_bytes(), query.as_bytes(), costs, mode, band, Int.max, self.space)
         if not found:
             raise outside(band)
         return found.value()
@@ -292,7 +292,7 @@ struct Aligner(Movable):
         band: Band = Band(),
     ) raises AlignmentError -> Int:
         """`distance` over the two sequences' bytes, through this aligner's memory."""
-        var found = cost_within(reference, query, costs, mode, band, Int.MAX, self.space)
+        var found = cost_within(reference, query, costs, mode, band, Int.max, self.space)
         if not found:
             raise outside(band)
         return found.value()
@@ -342,7 +342,7 @@ struct Aligner(Movable):
             costs,
             mode,
             band,
-            Int.MAX,
+            Int.max,
             ties,
             eqx,
             max_memory // KEPT_BYTES,
@@ -371,7 +371,7 @@ struct Aligner(Movable):
         same alignment either way, both sequences the same way: a code matches only itself, never its letter. With `runs`, the CIGAR comes as `Alignment.runs`, numbers (`cigar.run_of`),
         `cigar` left empty: no text written and parsed back."""
         var found = aligned_within(
-            reference, query, costs, mode, band, Int.MAX, ties, eqx, max_memory // KEPT_BYTES, self.space, runs
+            reference, query, costs, mode, band, Int.max, ties, eqx, max_memory // KEPT_BYTES, self.space, runs
         )
         if not aligned(found):
             raise outside(band)
@@ -547,8 +547,8 @@ def score(
     if mode.kind == Mode.ENDS and mode.is_global():
         rings_within(penalties, columns, rows, DEFAULT_MAX_MEMORY)
         var cost = wavefront_distance[2](
-            reference, query, penalties, Int.MAX, EndsFree(), band
-        ) if two else wavefront_distance[1](reference, query, penalties, Int.MAX, EndsFree(), band)
+            reference, query, penalties, Int.max, EndsFree(), band
+        ) if two else wavefront_distance[1](reference, query, penalties, Int.max, EndsFree(), band)
         if cost < 0:
             raise outside(band)
         return penalties.score(cost, columns + rows)
@@ -843,7 +843,7 @@ def distances(
                 ErrorKind.INVALID_ARGUMENT, "on the GPU, distances at unit costs, globally, with no band"
             )
         return gpu_distances(references, queries, costs.unit_scale(), placement.value())
-    var found = capped_distances(references, queries, costs, mode, band, Int.MAX, threads, raise_outside=True)
+    var found = capped_distances(references, queries, costs, mode, band, Int.max, threads, raise_outside=True)
     var results = List[Int](capacity=len(found))
     for index in range(len(found)):
         results.append(found[index].value())
@@ -886,7 +886,7 @@ def alignments(
         costs,
         mode,
         band,
-        Int.MAX,
+        Int.max,
         ties,
         eqx,
         threads,
@@ -946,7 +946,7 @@ def search(
         # Every mode with a reward alike: a local alignment's lanes would drop the cap without a word.
         raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "a mode with a match score takes no cost cap")
     var workers = thread_count(threads.or_else(1), count)
-    var scores = List[Int](length=count, fill=Int.MIN)
+    var scores = List[Int](length=count, fill=Int.min)
     var ref_texts = StringTexts.of(references)
     var query_texts = SpanTexts.of(query.as_bytes())
     if mode.kind == Mode.SMITH_WATERMAN and mode.match_score > 0:
@@ -1014,7 +1014,7 @@ def search(
             costs,
             mode,
             Band(),
-            max_cost.or_else(Int.MAX),
+            max_cost.or_else(Int.max),
             Optional[Int](workers),
         )
         for index in range(count):
@@ -1064,7 +1064,7 @@ def search(
     # The best first, ties by the references' order; a reference past the cap is no hit.
     var order = List[Int](capacity=count)
     for index in range(count):
-        if scores[index] != Int.MIN:
+        if scores[index] != Int.min:
             order.append(index)
 
     def ahead(left: Int, right: Int) {imm scores} -> Bool:
@@ -1093,7 +1093,7 @@ def search(
                     costs,
                     mode,
                     Band(),
-                    Int.MAX,
+                    Int.max,
                     ties,
                     True,
                     max_fronts,
@@ -1133,7 +1133,7 @@ def search(
                     costs,
                     mode,
                     Band(),
-                    Int.MAX,
+                    Int.max,
                     ties,
                     True,
                     max_fronts,

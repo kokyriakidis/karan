@@ -325,7 +325,7 @@ struct Band(Movable):
             return True
         self.checkpoint = passed
         # Sampled every `CHECK_ROWS` rows: the sum changes by at most two a row, a few edits at most.
-        var least = Int.MAX
+        var least = Int.max
         var row = first_kept
         while True:
             least = min(least, self.edge.score(row) + heuristic.bound[seeded](end_column, row))
@@ -571,7 +571,7 @@ def band_doubling[
         # Otherwise few matches survive and the bound is one edit a seed, well short of a divergent
         # pair's distance: the projection leads, the bound only floors it.
         threshold = max(threshold, gap, probe.floor + 1, origin + SEED_SLACK)
-    var best = Int.MAX
+    var best = Int.max
     # Only the first round re-aims at checkpoints and may give itself up there: on reads whose errors
     # gather at an end, a later round given up on its own climb would jump past a bound that was enough.
     var first_round = True
@@ -621,7 +621,7 @@ def band_doubling[
             # The round pruned every row `reached` columns into its sweep, where the best alignment's
             # score plus heuristic had climbed from the heuristic at the origin past the bound;
             # that climb scaled to the whole width estimates the distance.
-            var estimate = Int.MAX
+            var estimate = Int.max
             if attempt.estimate >= 0:
                 # A checkpoint gave the round up, with its own projection.
                 estimate = attempt.estimate
@@ -630,7 +630,7 @@ def band_doubling[
                 # bound in its last tile: the bound itself is the projection, and the retry aims its
                 # margin past it rather than doubling a bound that may be nearly enough.
                 estimate = min(estimate, origin + (bound - origin) * columns // attempt.reached)
-            if estimate != Int.MAX:
+            if estimate != Int.max:
                 next_bound = max(bound + bound // 4, estimate + estimate // 8 + PROBE_MARGIN)
                 if heuristic.seeds > 0:
                     # The origin's bound is certain; only the climb above it is estimated, and the

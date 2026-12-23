@@ -144,7 +144,7 @@ struct Penalties(ImplicitlyCopyable, TrivialRegisterPassable):
 
     def cheapest_extension[pieces: Int](self) -> Int:
         """The cheapest extension, what each letter a path strays off a diagonal pays at least."""
-        var cheapest = Int.MAX
+        var cheapest = Int.max
         comptime for layer in range(1, layers_of[pieces]()):
             cheapest = min(cheapest, self.extension_of(layer))
         return cheapest

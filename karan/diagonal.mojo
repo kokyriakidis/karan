@@ -97,7 +97,7 @@ def two_ended_setup(columns: Int, rows: Int) -> Int:
     return TWO_ENDED_SETUP + (columns + rows) // 10
 
 
-comptime NO_DIAGONAL = Int.MIN
+comptime NO_DIAGONAL = Int.min
 """No diagonal: the fronts have not met."""
 
 
@@ -441,7 +441,7 @@ def step_front[
 @inline(.never)
 def diagonal_transition[
     cost: StepCost, capped: Bool = False
-](profile: Profile, mut fronts: DiagonalFronts, switch_setup: Int = -1, spend: Int = Int.MAX) -> Probe:
+](profile: Profile, mut fronts: DiagonalFronts, switch_setup: Int = -1, spend: Int = Int.max) -> Probe:
     """The edit distance by diagonal transition, as WFA computes it, while it stays cheaper than a band.
 
     Score `s` reaches, on every diagonal, the furthest cell some path of `s` edits reaches; matches
@@ -770,7 +770,7 @@ struct Meeting(ImplicitlyCopyable, TrivialRegisterPassable):
     var backward_score: Int
 
 
-def two_ended_distance[cost: StepCost](profile: Profile, ceiling: Int = Int.MAX) -> Probe:
+def two_ended_distance[cost: StepCost](profile: Profile, ceiling: Int = Int.max) -> Probe:
     """The edit distance by `two_ended`, keeping no history, giving up past `ceiling` steps too."""
     var first_back = List[UInt8]()
     var second_back = List[UInt8]()
@@ -808,8 +808,8 @@ def two_ended[
     second_back: List[UInt8],
     mut ahead: FrontPair,
     mut behind: FrontPair,
-    ceiling: Int = Int.MAX,
-    spend: Int = Int.MAX,
+    ceiling: Int = Int.max,
+    spend: Int = Int.max,
 ) -> Meeting:
     """The edit distance by diagonal transition from both ends at once, as BiWFA scores, while cheap.
 
@@ -929,13 +929,13 @@ def trusted_projection(search: Probe, projected: Probe) -> Bool:
 
 def two_ended_gives_up[
     cost: StepCost
-](total: Int, reached: Int, columns: Int, rows: Int, ceiling: Int = Int.MAX) -> Int:
+](total: Int, reached: Int, columns: Int, rows: Int, ceiling: Int = Int.max) -> Int:
     """The two-ended search's projected distance once what is left of it passes the budget, or the
     `ceiling` where that is less, or -1."""
     var estimate = total * (columns + rows) // max(reached, 1)
     # A ceiling the search's own fallback costs, widened by the projection's noise (see `noisy_budget`),
     # so a projection that overshoots does not give up a search that would have finished cheaper.
-    var cap = noisy_budget(ceiling, total) if ceiling != Int.MAX else ceiling
+    var cap = noisy_budget(ceiling, total) if ceiling != Int.max else ceiling
     # What is left, about half of `estimate² - total²` diagonals, against what a band costs.
     # Both fronts' steps, about 0.57 ns per square edit with the overlap check, in one-front steps.
     # Or a distance past what both fronts together can reach, which nothing left would settle: on 500 kbp

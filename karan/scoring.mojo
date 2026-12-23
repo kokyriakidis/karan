@@ -89,9 +89,9 @@ each, as the linear-space path's leaves store them. The banded traceback keeps a
 
 
 def cells_bytes(cells: Int) -> Int:
-    """The bytes `cells` stored cells take, saturating at `Int.MAX`."""
-    if cells >= Int.MAX // STORED_CELL_BYTES:
-        return Int.MAX
+    """The bytes `cells` stored cells take, saturating at `Int.max`."""
+    if cells >= Int.max // STORED_CELL_BYTES:
+        return Int.max
     return cells * STORED_CELL_BYTES
 
 
@@ -205,9 +205,9 @@ def gap_scores(opening: Int, extension: Int) raises AlignmentError -> AffineGapC
     if opening > 0:
         raise AlignmentError(ErrorKind.INVALID_SCORING, String("a gap opening of ", opening, " rewards a gap"))
     # Scores live in 32 bits, where a gap score past them would wrap. Each part is bounded before they are
-    # summed, so the sum cannot wrap an `Int`, and from `-Int32.MAX` up, so that negating one still fits.
-    var lowest = -Int(Int32.MAX)
-    if min(opening, extension) < lowest or extension > Int(Int32.MAX) or opening + extension < lowest:
+    # summed, so the sum cannot wrap an `Int`, and from `-Int32.max` up, so that negating one still fits.
+    var lowest = -Int(Int32.max)
+    if min(opening, extension) < lowest or extension > Int(Int32.max) or opening + extension < lowest:
         raise AlignmentError(
             ErrorKind.INVALID_SCORING, String("a gap opening of ", opening, " and extension of ", extension)
         )
@@ -1005,7 +1005,7 @@ def laned_scores(
         StringTexts.of(seconds),
         costs,
         Band(),
-        Int.MAX,
+        Int.max,
         workers,
         found.unsafe_ptr(),
         settled.unsafe_ptr(),
@@ -1051,7 +1051,7 @@ def laned_alignments(
         StringTexts.of(seconds),
         LaneCosts.of_penalties(found),
         Band(),
-        Int.MAX,
+        Int.max,
         True,
         workers,
         budget,
@@ -1267,7 +1267,7 @@ def tabled_scores[
             batch.seconds(),
             costs,
             Band(),
-            Int.MAX,
+            Int.max,
             workers,
             found.unsafe_ptr(),
             settled.unsafe_ptr(),
@@ -1364,7 +1364,7 @@ def host_batch_scores[
         if not settled[index]:
             var length = firsts[index].byte_length() + seconds[index].byte_length()
             # Longest first (invert length in top bits); tie-break by original index.
-            keys.append(((Int(Int32.MAX) - min(length, Int(Int32.MAX))) << 32) | index)
+            keys.append(((Int(Int32.max) - min(length, Int(Int32.max))) << 32) | index)
     var remaining = len(keys)
     if remaining == 0:
         return results^

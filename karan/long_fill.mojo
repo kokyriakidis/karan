@@ -500,7 +500,7 @@ struct Drop:
     var q1: Int
 
     def __init__(out self):
-        self.best = Int(Int32.MIN)
+        self.best = Int(Int32.min)
         self.max_i = -1
         self.max_j = -1
         self.max_zdrop = 0

@@ -100,8 +100,8 @@ def unreachable[dtype: DType]() -> Scalar[dtype]:
     their least, so a move added to it stays inside them, and below every score they hold (see
     `fits_16_bits`); wider lanes' a quarter of their least, below every score `lane_bits` lets them hold."""
     comptime if dtype == DType.int16:
-        return Scalar[dtype].MIN + 4096
-    return Scalar[dtype].MIN // 4
+        return Scalar[dtype].min + 4096
+    return Scalar[dtype].min // 4
 
 
 def fits_16_bits[floored: Bool](reward: Int, dearest: Int, deficit: Int, rows: Int, columns: Int) -> Bool:

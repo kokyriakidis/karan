@@ -105,7 +105,7 @@ def band_score_kernel[
     comptime mask = UInt32((1 << bits) - 1)
     comptime half = BAND // 2
     var width = Int(alphabet_size)
-    var table = stack_allocation[MAX_ALPHABET_SIZE * MAX_ALPHABET_SIZE, Int32, address_space=AddressSpace.SHARED]()
+    var table = stack_allocation[MAX_ALPHABET_SIZE * MAX_ALPHABET_SIZE, Int32, address_space=AddressSpace.shared]()
     for index in range(Int(thread_idx.x), width * width, THREADS_PER_BLOCK):
         table[unsafe_offset=index] = Int32(substitutions[unsafe_offset=index]) - 2 * extend
     barrier()
@@ -241,8 +241,8 @@ def band_score_kernel[
         return fold_opening + letters * fold_extension if letters > 0 else 0
 
     var high = low + BAND - 1
-    var off_high = gap(high + 1) + gap(high + 1 - end) if high < columns else Int.MAX
-    var off_low = gap(1 - low) + gap(end - low + 1) if low > -rows else Int.MAX
+    var off_high = gap(high + 1) + gap(high + 1 - end) if high < columns else Int.max
+    var off_low = gap(1 - low) + gap(end - low + 1) if low > -rows else Int.max
     var bound = min(off_high, off_low)
 
     var step = 0
