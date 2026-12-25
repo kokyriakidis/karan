@@ -66,15 +66,22 @@ def ksw_ll(
     return (gmax, qe, te)
 
 
-def gen_mat(a: Int, b: Int, ambi: Int) -> List[Int8]:
-    """`ksw_gen_ts_mat` with no transition score: `a` on the diagonal, `-b` off it, `-ambi` against a wildcard."""
-    var mat = List[Int8](length=25, fill=0)
+def gen_mat_into(a: Int, b: Int, ambi: Int, mut mat: List[Int8]):
+    """`ksw_gen_ts_mat` with no transition score, writing into `mat`."""
+    mat.resize(unsafe_uninit_length=25)
+    var ptr = mat.unsafe_ptr()
     for i in range(4):
         for j in range(4):
-            mat[i * 5 + j] = Int8(a) if i == j else Int8(-b)
-        mat[i * 5 + 4] = Int8(-ambi)
+            ptr[unsafe_offset=i * 5 + j] = Int8(a) if i == j else Int8(-b)
+        ptr[unsafe_offset=i * 5 + 4] = Int8(-ambi)
     for j in range(5):
-        mat[20 + j] = Int8(-ambi)
+        ptr[unsafe_offset=20 + j] = Int8(-ambi)
+
+
+def gen_mat(a: Int, b: Int, ambi: Int) -> List[Int8]:
+    """`ksw_gen_ts_mat` with no transition score: `a` on the diagonal, `-b` off it, `-ambi` against a wildcard."""
+    var mat = List[Int8]()
+    gen_mat_into(a, b, ambi, mat)
     return mat^
 
 
@@ -576,6 +583,8 @@ def align1(
     mut r: Region,
     mut a: List[Packed],
     mat: List[Int8],
+    mut qrev: List[UInt8],
+    mut trev: List[UInt8],
 ) raises AlignmentError -> Region:
     """`mm_align1`, not spliced: the region aligned, and the region split off it where a fill Z-dropped (no
     anchors when none)."""
@@ -678,12 +687,16 @@ def align1(
     if qs > 0 and rs > 0:
         # The left extension, both pieces reversed, gaps as late as the score allows (early once turned back).
         # Unequal spans can put qs0 past qs: the piece is then empty, as the C's negative length leaves KSW2 nothing.
-        var qrev = List[UInt8](capacity=max(qs - qs0, 0))
-        for index in range(qs - 1, qs0 - 1, -1):
-            qrev.append(qseq_all[index])
-        var trev = List[UInt8](capacity=rs - rs0)
-        for index in range(rs - 1, rs0 - 1, -1):
-            trev.append(reference[index])
+        var qrev_len = max(qs - qs0, 0)
+        qrev.resize(unsafe_uninit_length=qrev_len)
+        var qrev_ptr = qrev.unsafe_ptr()
+        for off in range(qrev_len):
+            qrev_ptr[unsafe_offset=off] = qseq_all[qs - 1 - off]
+        var trev_len = max(rs - rs0, 0)
+        trev.resize(unsafe_uninit_length=trev_len)
+        var trev_ptr = trev.unsafe_ptr()
+        for off in range(trev_len):
+            trev_ptr[unsafe_offset=off] = reference[rs - 1 - off]
         align_pair(
             preset,
             Span(qrev),
@@ -799,6 +812,8 @@ def align1_inv(
     r1: Region,
     r2: Region,
     mat: List[Int8],
+    mut qrev: List[UInt8],
+    mut trev: List[UInt8],
 ) raises AlignmentError -> Optional[Region]:
     """`mm_align1_inv`: between two pieces of a chain split at an inversion, the other strand's best local
     alignment, extended from its far end."""
@@ -821,12 +836,14 @@ def align1_inv(
     var qseq = qseq0[q_base : q_base + ql]
     var tseq = reference[r1.re : r1.re + tl]
     check_codes("reference", tseq, r1.re)
-    var qrev = List[UInt8](capacity=ql)
-    for index in range(ql - 1, -1, -1):
-        qrev.append(qseq[index])
-    var trev = List[UInt8](capacity=tl)
-    for index in range(tl - 1, -1, -1):
-        trev.append(tseq[index])
+    qrev.resize(unsafe_uninit_length=ql)
+    var qrev_ptr = qrev.unsafe_ptr()
+    for off in range(ql):
+        qrev_ptr[unsafe_offset=off] = qseq[ql - 1 - off]
+    trev.resize(unsafe_uninit_length=tl)
+    var trev_ptr = trev.unsafe_ptr()
+    for off in range(tl):
+        trev_ptr[unsafe_offset=off] = tseq[tl - 1 - off]
     var local = ksw_ll(Span(qrev), Span(trev), mat, preset.gap_open, preset.gap_extend)
     if local[0] < preset.min_dp_max:
         return None

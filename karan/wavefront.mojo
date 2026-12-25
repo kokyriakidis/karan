@@ -612,6 +612,103 @@ struct Fronts[layers: Int](Movable):
             self.dirty_highs[slot] = dirty_high
 
 
+@fieldwise_init
+struct _GapStep(ImplicitlyCopyable, TrivialRegisterPassable):
+    """One gap piece's source and resulting lane vectors during a `step` lane group."""
+
+    var first_gap: SIMD[DType.int32, LANES]
+    var second_gap: SIMD[DType.int32, LANES]
+    var opened_below: SIMD[DType.int32, LANES]
+    var extended_below: SIMD[DType.int32, LANES]
+    var opened_above: SIMD[DType.int32, LANES]
+    var extended_above: SIMD[DType.int32, LANES]
+
+    @staticmethod
+    @always_inline
+    def unreached() -> Self:
+        var u = SIMD[DType.int32, LANES](UNREACHED)
+        return Self(u, u, u, u, u, u)
+
+
+@always_inline
+def _step_gap_piece[
+    bounded: Bool
+](
+    opening: ImmPointer[Int32, _],
+    opening_second: ImmPointer[Int32, _],
+    first_gaps: ImmPointer[Int32, _],
+    second_gaps: ImmPointer[Int32, _],
+    opened_first: Slot,
+    opened_second: Slot,
+    diagonal: Int,
+    diagonals: SIMD[DType.int32, LANES],
+    column_limit: SIMD[DType.int32, LANES],
+    row_limit: SIMD[DType.int32, LANES],
+) -> _GapStep:
+    """Loads, clamps (when `bounded`), and stores one gap piece's deletion and insertion fronts."""
+    var opened_below = opening.unsafe_offset(diagonal - 1).unsafe_load[width=LANES]()
+    var extended_below = first_gaps.unsafe_offset(diagonal - 1).unsafe_load[width=LANES]()
+    var opened_above = opening_second.unsafe_offset(diagonal + 1).unsafe_load[width=LANES]()
+    var extended_above = second_gaps.unsafe_offset(diagonal + 1).unsafe_load[width=LANES]()
+    var below = max(opened_below, extended_below)
+    var above = max(opened_above, extended_above)
+    var first_gap: SIMD[DType.int32, LANES]
+    var second_gap: SIMD[DType.int32, LANES]
+    comptime if bounded:
+        var unreached = SIMD[DType.int32, LANES](UNREACHED)
+        first_gap = below.lt(column_limit).select(below + 1, unreached)
+        second_gap = (above - diagonals).le(row_limit).select(above, unreached)
+    else:
+        first_gap = below + 1
+        second_gap = above
+    opened_first.unsafe_offset(diagonal).unsafe_store(first_gap)
+    opened_second.unsafe_offset(diagonal).unsafe_store(second_gap)
+    return _GapStep(first_gap, second_gap, opened_below, extended_below, opened_above, extended_above)
+
+
+@always_inline
+def _step_flags[
+    pieces: Int
+](
+    substituted: SIMD[DType.int32, LANES],
+    gapped: SIMD[DType.int32, LANES],
+    piece1: _GapStep,
+    piece2: _GapStep,
+) -> SIMD[
+    DType.uint8, LANES
+]:
+    """Tie-broken backtrace flags for one lane group (see `ENTRY_MASK` and `opened_bit`).
+
+    Ties go as WFA2-lib's backtrace breaks them: a substitution, then a letter of the first sequence
+    alone before one of the second, the second gap piece before the first, and an extension before an
+    opening."""
+    comptime Lanes = SIMD[DType.int32, LANES]
+
+    @always_inline
+    def bit(won: SIMD[DType.bool, LANES], layer: Int) -> Lanes:
+        """`opened_bit(layer)` in each lane where the opening won, zero elsewhere."""
+        return won.select(Lanes(Int32(opened_bit(layer))), Lanes(0))
+
+    var deleted = piece1.first_gap
+    var inserted = piece1.second_gap
+    var deletion = Lanes(Int32(FIRST_GAP))
+    var insertion = Lanes(Int32(SECOND_GAP))
+    var opened = bit(piece1.opened_below.gt(piece1.extended_below), FIRST_GAP) | bit(
+        piece1.opened_above.gt(piece1.extended_above), SECOND_GAP
+    )
+    comptime if pieces == 2:
+        deletion = piece2.first_gap.ge(piece1.first_gap).select(Lanes(Int32(gap_layer(1, True))), deletion)
+        insertion = piece2.second_gap.ge(piece1.second_gap).select(Lanes(Int32(gap_layer(1, False))), insertion)
+        deleted = max(deleted, piece2.first_gap)
+        inserted = max(inserted, piece2.second_gap)
+        opened |= bit(piece2.opened_below.gt(piece2.extended_below), gap_layer(1, True)) | bit(
+            piece2.opened_above.gt(piece2.extended_above), gap_layer(1, False)
+        )
+    var entry = deleted.ge(inserted).select(deletion, insertion)
+    entry = substituted.ge(gapped).select(Lanes(0), entry)
+    return (entry | opened).cast[DType.uint8]()
+
+
 @inline(.never)
 def step[
     record: Bool, pieces: Int, bounded: Bool = True
@@ -672,48 +769,39 @@ def step[
     while diagonal <= high:
         var diagonals = lane_diagonals + Int32(diagonal)
         var same = mismatched.unsafe_offset(diagonal).unsafe_load[width=LANES]()
-        var opened_below = opening.unsafe_offset(diagonal - 1).unsafe_load[width=LANES]()
-        var extended_below = first_gaps.unsafe_offset(diagonal - 1).unsafe_load[width=LANES]()
-        var opened_above = opening_second.unsafe_offset(diagonal + 1).unsafe_load[width=LANES]()
-        var extended_above = second_gaps.unsafe_offset(diagonal + 1).unsafe_load[width=LANES]()
-        var below = max(opened_below, extended_below)
-        var above = max(opened_above, extended_above)
-        var first_gap: Lanes
-        var second_gap: Lanes
+        var piece1 = _step_gap_piece[bounded](
+            opening,
+            opening_second,
+            first_gaps,
+            second_gaps,
+            opened_first,
+            opened_second,
+            diagonal,
+            diagonals,
+            column_limit,
+            row_limit,
+        )
         var substituted: Lanes
         comptime if bounded:
-            first_gap = below.lt(column_limit).select(below + 1, unreached)
-            second_gap = (above - diagonals).le(row_limit).select(above, unreached)
             substituted = (same.lt(column_limit) & (same - diagonals).lt(row_limit)).select(same + 1, unreached)
         else:
-            first_gap = below + 1
-            second_gap = above
             substituted = same + 1
-        var gapped = max(first_gap, second_gap)
-        opened_first.unsafe_offset(diagonal).unsafe_store(first_gap)
-        opened_second.unsafe_offset(diagonal).unsafe_store(second_gap)
-        var opened_below2 = unreached
-        var extended_below2 = unreached
-        var opened_above2 = unreached
-        var extended_above2 = unreached
-        var first_gap2 = unreached
-        var second_gap2 = unreached
+        var gapped = max(piece1.first_gap, piece1.second_gap)
+        var piece2 = _GapStep.unreached()
         comptime if pieces == 2:
-            opened_below2 = opening2.unsafe_offset(diagonal - 1).unsafe_load[width=LANES]()
-            extended_below2 = first_gaps2.unsafe_offset(diagonal - 1).unsafe_load[width=LANES]()
-            opened_above2 = opening_second2.unsafe_offset(diagonal + 1).unsafe_load[width=LANES]()
-            extended_above2 = second_gaps2.unsafe_offset(diagonal + 1).unsafe_load[width=LANES]()
-            var below2 = max(opened_below2, extended_below2)
-            var above2 = max(opened_above2, extended_above2)
-            comptime if bounded:
-                first_gap2 = below2.lt(column_limit).select(below2 + 1, unreached)
-                second_gap2 = (above2 - diagonals).le(row_limit).select(above2, unreached)
-            else:
-                first_gap2 = below2 + 1
-                second_gap2 = above2
-            gapped = max(gapped, max(first_gap2, second_gap2))
-            opened_first2.unsafe_offset(diagonal).unsafe_store(first_gap2)
-            opened_second2.unsafe_offset(diagonal).unsafe_store(second_gap2)
+            piece2 = _step_gap_piece[bounded](
+                opening2,
+                opening_second2,
+                first_gaps2,
+                second_gaps2,
+                opened_first2,
+                opened_second2,
+                diagonal,
+                diagonals,
+                column_limit,
+                row_limit,
+            )
+            gapped = max(gapped, max(piece2.first_gap, piece2.second_gap))
         var front = aligned.unsafe_offset(diagonal)
         comptime if GATHERED_SLIDES:
             var slid = gathered_slides(first, second, max(substituted, gapped), diagonals)
@@ -729,34 +817,7 @@ def step[
                     reach = max(reach, 2 * column - diagonal - lane)
         comptime if record:
             kept.unsafe_offset(diagonal).unsafe_store(front.unsafe_load[width=LANES]())
-        comptime if record:
-            # Worked out in the fronts' own lanes and narrowed once.
-            @always_inline
-            def bit(won: SIMD[DType.bool, LANES], layer: Int) -> Lanes:
-                """`opened_bit(layer)` in each lane where the opening won, zero elsewhere."""
-                return won.select(Lanes(Int32(opened_bit(layer))), Lanes(0))
-
-            # Ties go as WFA2-lib's backtrace breaks them: a substitution, then a letter of the first
-            # sequence alone before one of the second, the second gap piece before the first, and an
-            # extension before an opening.
-            var deleted = first_gap
-            var inserted = second_gap
-            var deletion = Lanes(Int32(FIRST_GAP))
-            var insertion = Lanes(Int32(SECOND_GAP))
-            var opened = bit(opened_below.gt(extended_below), FIRST_GAP) | bit(
-                opened_above.gt(extended_above), SECOND_GAP
-            )
-            comptime if pieces == 2:
-                deletion = first_gap2.ge(first_gap).select(Lanes(Int32(gap_layer(1, True))), deletion)
-                insertion = second_gap2.ge(second_gap).select(Lanes(Int32(gap_layer(1, False))), insertion)
-                deleted = max(deleted, first_gap2)
-                inserted = max(inserted, second_gap2)
-                opened |= bit(opened_below2.gt(extended_below2), gap_layer(1, True)) | bit(
-                    opened_above2.gt(extended_above2), gap_layer(1, False)
-                )
-            var entry = deleted.ge(inserted).select(deletion, insertion)
-            entry = substituted.ge(gapped).select(Lanes(0), entry)
-            flags.unsafe_offset(diagonal).unsafe_store((entry | opened).cast[DType.uint8]())
+            flags.unsafe_offset(diagonal).unsafe_store(_step_flags[pieces](substituted, gapped, piece1, piece2))
         diagonal += LANES
     return max(reach, Int(reaches.reduce_max()))
 
@@ -808,14 +869,20 @@ struct BackReach(Movable):
             self.lows.append(new_low)
             self.highs.append(new_high)
             if new_low <= new_high:
-                self.columns.resize(start + new_high - new_low + 1, UNREACHED)
-                var out = self.columns.unsafe_ptr().unsafe_offset(start - new_low)
+                self.columns.resize(unsafe_uninit_length=start + new_high - new_low + 1)
+                var base = self.columns.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+                var out = base.unsafe_offset(start - new_low)
                 if low <= high:
-                    # Two stretches of the same list, apart: one after the other in it.
-                    var base = self.columns.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-                    Span(unsafe_ptr=base.unsafe_offset(start - new_low + low), length=high - low + 1).copy_from(
+                    # Two stretches of the same list, apart: one after the other in it; clear only new margins.
+                    if new_low < low:
+                        unreach(out.unsafe_offset(new_low), low - new_low)
+                    Span(unsafe_ptr=out.unsafe_offset(low), length=high - low + 1).copy_from(
                         Span(unsafe_ptr=base.unsafe_offset(previous), length=high - low + 1)
                     )
+                    if new_high > high:
+                        unreach(out.unsafe_offset(high + 1), new_high - high)
+                else:
+                    unreach(out.unsafe_offset(new_low), new_high - new_low + 1)
                 if kept_low <= kept_high:
                     var block_start = history.starts[cost]
                     var kept = (
@@ -1032,16 +1099,15 @@ struct Wavefront[pieces: Int](Movable):
         var slot = self.fronts.back(self.cost - cost)
         return self.fronts.lows[slot] <= self.fronts.highs[slot]
 
-    def advance[record: Bool](mut self):
-        """Grows the next cost's fronts from the ring, and with `record` keeps what the traceback needs
-        of them."""
-        self.cost += 1
+    @always_inline
+    def _advance_bounds(
+        self,
+        mut opening_slots: Array[Int, layers_of[MAX_PIECES]()],
+        mut extension_slots: Array[Int, layers_of[MAX_PIECES]()],
+    ) -> Tuple[Int, Int, Int, Int, Int]:
+        """Source ring slots and clamped diagonal range for the current cost, plus any forced opening."""
         var cost = self.cost
         var x = self.penalties.mismatch
-        var columns = self.columns
-        var rows = self.rows
-        self.fronts.current = self.fronts.back(self.fronts.slots - 1)
-        var slot = self.fronts.current
         # A source before the first cost reads a slot no cost has taken yet, which reads as unreached.
         var mismatch_slot = self.fronts.back(x)
         var low = Int.max
@@ -1051,8 +1117,6 @@ struct Wavefront[pieces: Int](Movable):
             high = max(high, self.fronts.highs[mismatch_slot])
         # Each gap layer's opening and extension sources, its gaps a diagonal either side.
         comptime layers = layers_of[Self.pieces]()
-        var opening_slots = Array[Int, layers_of[MAX_PIECES]()](fill=0)
-        var extension_slots = Array[Int, layers_of[MAX_PIECES]()](fill=0)
         comptime for layer in range(1, layers):
             var o = self.penalties.opening_of(layer)
             var e = self.penalties.extension_of(layer)
@@ -1076,37 +1140,37 @@ struct Wavefront[pieces: Int](Movable):
                 opened = diagonal
                 low = min(low, opened)
                 high = max(high, opened)
-        low = max(low, self.band_low)
-        high = min(high, self.band_high)
-        if low > high:
-            self.empty[record](slot)
-            return
-        # The step reads a lane group past `high` and a diagonal either side of the range.
-        if not self.fronts.ready(low - 1, high + LANES + 1):
-            # Past the rings' cap: nothing more is grown, and the search's caller refuses the pair.
-            self.empty[record](slot)
-            return
-        self.fronts.claim(slot, low, high)
-        var front = self.fronts.row(slot, ALIGNED)
-        # Without `record` the step writes neither, and these stand for nothing.
-        var kept = front
-        var flags = front.unsafe_bitcast[UInt8]()
-        comptime if record:
-            var room = self.history.begin(low, high)
-            kept = room[0]
-            flags = room[1]
+        return (mismatch_slot, max(low, self.band_low), min(high, self.band_high), opened, opened_layer)
+
+    @always_inline
+    def _step_slot[
+        record: Bool
+    ](
+        mut self,
+        slot: Int,
+        mismatch_slot: Int,
+        opening_slots: Array[Int, layers_of[MAX_PIECES]()],
+        extension_slots: Array[Int, layers_of[MAX_PIECES]()],
+        front: Slot,
+        kept: Slot,
+        flags: MutPointer[UInt8, MutUntrackedOrigin],
+        low: Int,
+        high: Int,
+    ) -> Int:
+        """Dispatches `step` unbounded when all sources lie strictly inside the matrix, else bounded."""
         # With one piece the second's sources and layers stand for the first's, and the step reads none.
         comptime last = Self.pieces - 1
         comptime first_last = gap_layer(last, True)
         comptime second_last = gap_layer(last, False)
+        var columns = self.columns
+        var rows = self.rows
         # No source on the matrix's last column or row, and so no move to test against them: every source
         # cell lies on an anti-diagonal, `2 column - diagonal`, at most the furthest reached, and on diagonals
         # `low - 1 ..= high + 1`, which bounds its column and its row. Bidirectional searches meet in the
         # middle, so on a long pair nearly every cost steps unbounded.
         var interior = self.furthest + high + 1 < 2 * (columns - 1) and self.furthest - (low - 1) < 2 * (rows - 1)
-        var reach: Int
         if interior:
-            reach = step[record, Self.pieces, False](
+            return step[record, Self.pieces, False](
                 self.fronts.row(mismatch_slot, ALIGNED),
                 self.fronts.row(opening_slots[FIRST_GAP], ALIGNED),
                 self.fronts.row(opening_slots[SECOND_GAP], ALIGNED),
@@ -1130,63 +1194,65 @@ struct Wavefront[pieces: Int](Movable):
                 columns,
                 rows,
             )
-        else:
-            reach = step[record, Self.pieces, True](
-                self.fronts.row(mismatch_slot, ALIGNED),
-                self.fronts.row(opening_slots[FIRST_GAP], ALIGNED),
-                self.fronts.row(opening_slots[SECOND_GAP], ALIGNED),
-                self.fronts.row(extension_slots[FIRST_GAP], FIRST_GAP),
-                self.fronts.row(extension_slots[SECOND_GAP], SECOND_GAP),
-                self.fronts.row(opening_slots[first_last], ALIGNED),
-                self.fronts.row(opening_slots[second_last], ALIGNED),
-                self.fronts.row(extension_slots[first_last], first_last),
-                self.fronts.row(extension_slots[second_last], second_last),
-                front,
-                self.fronts.row(slot, FIRST_GAP),
-                self.fronts.row(slot, SECOND_GAP),
-                self.fronts.row(slot, gap_layer(last, True)),
-                self.fronts.row(slot, gap_layer(last, False)),
-                kept,
-                flags,
-                self.first.unsafe_ptr().unsafe_offset(LINE_GUARD),
-                self.second.unsafe_ptr().unsafe_offset(LINE_GUARD),
-                low,
-                high,
-                columns,
-                rows,
-            )
-        # The step wrote whole lane groups; past `high` the slot must read unreached again, a lane group
-        # a layer, within the room `ready` made.
-        comptime for layer in range(layers_of[Self.pieces]()):
-            self.fronts.row(slot, layer).unsafe_offset(high + 1).unsafe_store(SIMD[DType.int32, LANES](UNREACHED))
-        # The gap an origin must open enters past the step, and slides as the step's columns did.
-        if opened != 0:
-            var column = 1 if opened == 1 else 0
-            self.fronts.row(slot, opened_layer)[unsafe_offset=opened] = Int32(column)
-            comptime if record:
-                flags[unsafe_offset=opened] = UInt8(opened_layer) | opened_bit(opened_layer)
-            if Int(front[unsafe_offset=opened]) < column:
-                column = slide(
-                    self.first.unsafe_ptr().unsafe_offset(LINE_GUARD),
-                    self.second.unsafe_ptr().unsafe_offset(LINE_GUARD),
-                    column,
-                    opened,
-                )
-                front[unsafe_offset=opened] = Int32(column)
-                reach = max(reach, 2 * column - opened)
-                comptime if record:
-                    kept[unsafe_offset=opened] = Int32(column)
-        comptime if record:
-            if self.history.gap_layers > 0:
-                self.history.keep_gaps(self.fronts, slot, low, high)
-        self.fronts.reach[slot] = reach
-        self.furthest = max(self.furthest, reach)
-        self.work += high - low + 1
-        self.probe.add(SEARCH_STEPS, 1)
-        self.probe.add(SEARCH_DIAGONALS, high - low + 1)
+        return step[record, Self.pieces, True](
+            self.fronts.row(mismatch_slot, ALIGNED),
+            self.fronts.row(opening_slots[FIRST_GAP], ALIGNED),
+            self.fronts.row(opening_slots[SECOND_GAP], ALIGNED),
+            self.fronts.row(extension_slots[FIRST_GAP], FIRST_GAP),
+            self.fronts.row(extension_slots[SECOND_GAP], SECOND_GAP),
+            self.fronts.row(opening_slots[first_last], ALIGNED),
+            self.fronts.row(opening_slots[second_last], ALIGNED),
+            self.fronts.row(extension_slots[first_last], first_last),
+            self.fronts.row(extension_slots[second_last], second_last),
+            front,
+            self.fronts.row(slot, FIRST_GAP),
+            self.fronts.row(slot, SECOND_GAP),
+            self.fronts.row(slot, gap_layer(last, True)),
+            self.fronts.row(slot, gap_layer(last, False)),
+            kept,
+            flags,
+            self.first.unsafe_ptr().unsafe_offset(LINE_GUARD),
+            self.second.unsafe_ptr().unsafe_offset(LINE_GUARD),
+            low,
+            high,
+            columns,
+            rows,
+        )
 
-        # Diagonals no layer reached at either end are dropped, as WFA trims them, so the range
-        # tracks the paths alive rather than every diagonal the gap costs allow.
+    @always_inline
+    def _apply_opened_origin[
+        record: Bool
+    ](
+        mut self,
+        slot: Int,
+        front: Slot,
+        kept: Slot,
+        flags: MutPointer[UInt8, MutUntrackedOrigin],
+        opened: Int,
+        opened_layer: Int,
+        reach: Int,
+    ) -> Int:
+        """Enters and slides a gap that a split-interior origin must open at this cost."""
+        var column = 1 if opened == 1 else 0
+        self.fronts.row(slot, opened_layer)[unsafe_offset=opened] = Int32(column)
+        comptime if record:
+            flags[unsafe_offset=opened] = UInt8(opened_layer) | opened_bit(opened_layer)
+        if Int(front[unsafe_offset=opened]) < column:
+            column = slide(
+                self.first.unsafe_ptr().unsafe_offset(LINE_GUARD),
+                self.second.unsafe_ptr().unsafe_offset(LINE_GUARD),
+                column,
+                opened,
+            )
+            front[unsafe_offset=opened] = Int32(column)
+            comptime if record:
+                kept[unsafe_offset=opened] = Int32(column)
+            return max(reach, 2 * column - opened)
+        return reach
+
+    @always_inline
+    def _trim_front[record: Bool](mut self, slot: Int, low: Int, high: Int):
+        """Drops diagonals no layer reached at either end, and records the kept range."""
         var base = self.fronts.row(slot, ALIGNED)
         var stride = self.fronts.stride
 
@@ -1212,9 +1278,62 @@ struct Wavefront[pieces: Int](Movable):
             return
         self.fronts.lows[slot] = kept_low
         self.fronts.highs[slot] = kept_high
-        self.last_reached = cost
+        self.last_reached = self.cost
         comptime if record:
             self.history.finish(kept_low, kept_high)
+
+    def advance[record: Bool](mut self):
+        """Grows the next cost's fronts from the ring, and with `record` keeps what the traceback needs
+        of them."""
+        self.cost += 1
+        self.fronts.current = self.fronts.back(self.fronts.slots - 1)
+        var slot = self.fronts.current
+        var opening_slots = Array[Int, layers_of[MAX_PIECES]()](fill=0)
+        var extension_slots = Array[Int, layers_of[MAX_PIECES]()](fill=0)
+        var bounds = self._advance_bounds(opening_slots, extension_slots)
+        var mismatch_slot = bounds[0]
+        var low = bounds[1]
+        var high = bounds[2]
+        var opened = bounds[3]
+        var opened_layer = bounds[4]
+        if low > high:
+            self.empty[record](slot)
+            return
+        # The step reads a lane group past `high` and a diagonal either side of the range.
+        if not self.fronts.ready(low - 1, high + LANES + 1):
+            # Past the rings' cap: nothing more is grown, and the search's caller refuses the pair.
+            self.empty[record](slot)
+            return
+        self.fronts.claim(slot, low, high)
+        var front = self.fronts.row(slot, ALIGNED)
+        # Without `record` the step writes neither, and these stand for nothing.
+        var kept = front
+        var flags = front.unsafe_bitcast[UInt8]()
+        comptime if record:
+            var room = self.history.begin(low, high)
+            kept = room[0]
+            flags = room[1]
+        var reach = self._step_slot[record](
+            slot, mismatch_slot, opening_slots, extension_slots, front, kept, flags, low, high
+        )
+        # The step wrote whole lane groups; past `high` the slot must read unreached again, a lane group
+        # a layer, within the room `ready` made.
+        comptime for layer in range(layers_of[Self.pieces]()):
+            self.fronts.row(slot, layer).unsafe_offset(high + 1).unsafe_store(SIMD[DType.int32, LANES](UNREACHED))
+        # The gap an origin must open enters past the step, and slides as the step's columns did.
+        if opened != 0:
+            reach = self._apply_opened_origin[record](slot, front, kept, flags, opened, opened_layer, reach)
+        comptime if record:
+            if self.history.gap_layers > 0:
+                self.history.keep_gaps(self.fronts, slot, low, high)
+        self.fronts.reach[slot] = reach
+        self.furthest = max(self.furthest, reach)
+        self.work += high - low + 1
+        self.probe.add(SEARCH_STEPS, 1)
+        self.probe.add(SEARCH_DIAGONALS, high - low + 1)
+        # Diagonals no layer reached at either end are dropped, as WFA trims them, so the range
+        # tracks the paths alive rather than every diagonal the gap costs allow.
+        self._trim_front[record](slot, low, high)
 
     def prune(mut self, slot: Int, cost: Int, guide: History, total: Int):
         """Unreaches every diagonal of the fronts of `cost`, in `slot`, that no path costing `total`

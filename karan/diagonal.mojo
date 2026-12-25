@@ -965,25 +965,12 @@ def full_matrix_steps(columns: Int, rows: Int) -> Int:
     return columns * ((rows + 63) // 64) * FULL_WORD_HUNDREDTHS // 100
 
 
-def grow_to(profile: Profile, mut ahead: DiagonalFronts, behind: DiagonalFronts, distance: Int):
-    """Grows the forward fronts `ahead` kept on to `distance`, which the two-ended search proved, each
-    score kept only on the diagonals an optimal path passes: where the backward fronts `behind` kept,
-    at the rest of the distance, come back as far. So `trace_diagonals` then traces the path WFA2-lib's
-    rule picks, whose every step takes the furthest source, which an optimal path passes too and the
-    pruning keeps, while each score grows only the few diagonals left. The last front the search kept
-    is pruned the same way first, so the first score grown is as narrow as the rest."""
-    var columns = profile.columns
-    var rows = profile.rows
-    var target = columns - rows
-    var first = profile.column_codes.unsafe_ptr()
-    var second = profile.row_codes.unsafe_ptr()
+@always_inline
+def _prune_top_front(
+    columns: Int, target: Int, mut ahead: DiagonalFronts, behind: DiagonalFronts, top: Int, distance: Int
+):
+    """Prunes the last kept forward front in place to diagonals that can meet `behind` at `distance - top`."""
     var last = len(behind.lows) - 1
-
-    var top = len(ahead.lows) - 1
-    if top >= distance:
-        return
-    # The last kept front, pruned in place: what it loses reads unreached, and its range narrows. Only
-    # diagonals the backward front of the rest also holds can meet it, eight at a time.
     var low = ahead.lows[top]
     var high = ahead.highs[top]
     var row = ahead.offsets.unsafe_ptr().unsafe_offset(ahead.starts[top] + FRONT_PADDING - low)
@@ -1035,79 +1022,126 @@ def grow_to(profile: Profile, mut ahead: DiagonalFronts, behind: DiagonalFronts,
     ahead.starts[top] += kept_low - low
     ahead.lows[top] = kept_low
     ahead.highs[top] = kept_high
+
+
+@always_inline
+def _grow_score_front(
+    first: ImmPointer[UInt8, _],
+    second: ImmPointer[UInt8, _],
+    columns: Int,
+    rows: Int,
+    target: Int,
+    mut ahead: DiagonalFronts,
+    behind: DiagonalFronts,
+    previous_low: Int,
+    previous_high: Int,
+    previous_start: Int,
+    rest: Int,
+) -> Tuple[Int, Int, Int]:
+    """Grows one pruned forward front from the previous row intersected with `behind` at `rest`, returning
+    `(row_start + kept_low - new_low, kept_low, kept_high)`."""
+    var new_low = max(previous_low - 1, -rows)
+    var new_high = min(previous_high + 1, columns)
+    var row_start = len(ahead.offsets)
+    # Room for the row and its padding, every slot written below; the row is narrowed to what
+    # lives once it is grown.
+    ahead.offsets.resize(unsafe_uninit_length=row_start + max(new_high - new_low + 1, 0) + 2 * FRONT_PADDING)
+    # After the resize, which moves the rows once they outgrow the room reserved above.
+    var previous = ahead.offsets.unsafe_ptr().unsafe_offset(previous_start + FRONT_PADDING - previous_low)
+    var current = ahead.offsets.unsafe_ptr().unsafe_offset(row_start + FRONT_PADDING - new_low)
+    for pad in range(1, FRONT_PADDING + 1):
+        current[unsafe_offset=new_low - pad] = UNREACHED
+        current[unsafe_offset=new_high + pad] = UNREACHED
+    # The backward front of the rest, as a row of the forward diagonals it mirrors.
+    var back_low = behind.lows.unsafe_ptr()[unsafe_offset=rest]
+    var back_high = behind.highs.unsafe_ptr()[unsafe_offset=rest]
+    var back = behind.offsets.unsafe_ptr().unsafe_offset(
+        behind.starts.unsafe_ptr()[unsafe_offset=rest] + FRONT_PADDING - back_low
+    )
+    var kept_low = new_high + 1
+    var kept_high = new_low - 1
+    for diagonal in range(new_low, new_high + 1):
+        # A diagonal the backward front of the rest does not reach meets nothing there.
+        var mirrored = target - diagonal
+        if mirrored < back_low or mirrored > back_high or back[unsafe_offset=mirrored] < 0:
+            current[unsafe_offset=diagonal] = UNREACHED
+            continue
+        # One more edit after the previous front; the previous row's padding reads unreached either side.
+        var best = furthest_source(
+            Int(previous[unsafe_offset=diagonal]),
+            Int(previous[unsafe_offset=diagonal - 1]),
+            Int(previous[unsafe_offset=diagonal + 1]),
+            diagonal,
+            columns,
+            rows,
+        )[0]
+        var column = slide_forward(first, second, best, best - diagonal) if best >= 0 else -1
+        if column >= 0 and column + Int(back[unsafe_offset=mirrored]) >= columns:
+            current[unsafe_offset=diagonal] = Int32(column)
+            kept_low = min(kept_low, diagonal)
+            kept_high = diagonal
+        else:
+            current[unsafe_offset=diagonal] = UNREACHED
+    if kept_low > kept_high:
+        kept_low = new_low
+        kept_high = new_low - 1
+    return (row_start + kept_low - new_low, kept_low, kept_high)
+
+
+def grow_to(profile: Profile, mut ahead: DiagonalFronts, behind: DiagonalFronts, distance: Int):
+    """Grows the forward fronts `ahead` kept on to `distance`, which the two-ended search proved, each
+    score kept only on the diagonals an optimal path passes: where the backward fronts `behind` kept,
+    at the rest of the distance, come back as far. So `trace_diagonals` then traces the path WFA2-lib's
+    rule picks, whose every step takes the furthest source, which an optimal path passes too and the
+    pruning keeps, while each score grows only the few diagonals left. The last front the search kept
+    is pruned the same way first, so the first score grown is as narrow as the rest."""
+    var columns = profile.columns
+    var rows = profile.rows
+    var target = columns - rows
+    var first = profile.column_codes.unsafe_ptr()
+    var second = profile.row_codes.unsafe_ptr()
+    var top = len(ahead.lows) - 1
+    if top >= distance:
+        return
+    # The last kept front, pruned in place: what it loses reads unreached, and its range narrows.
+    _prune_top_front(columns, target, ahead, behind, top, distance)
+    var previous_low = ahead.lows[top]
+    var previous_high = ahead.highs[top]
+    var previous_start = ahead.starts[top]
     # Room for every score to come at once, so the rows grow without copying what is kept.
     var scores = distance - top
-    ahead.offsets.reserve(len(ahead.offsets) + scores * (8 + 2 * FRONT_PADDING) + kept_high - kept_low + 1)
+    ahead.offsets.reserve(len(ahead.offsets) + scores * (8 + 2 * FRONT_PADDING) + previous_high - previous_low + 1)
     ahead.starts.reserve(len(ahead.starts) + scores)
     ahead.lows.reserve(len(ahead.lows) + scores)
     ahead.highs.reserve(len(ahead.highs) + scores)
     # Each score's bounds carried from the last rather than read back, and the bookkeeping written through
     # pointers into room taken at once: a score grows only a few diagonals, and on short reads the checked
     # reads and appends around them had cost more than the diagonals themselves.
-    var previous_low = kept_low
-    var previous_high = kept_high
-    var previous_start = ahead.starts[top]
     var first_score = len(ahead.lows)
     ahead.starts.resize(unsafe_uninit_length=first_score + scores)
     ahead.lows.resize(unsafe_uninit_length=first_score + scores)
     ahead.highs.resize(unsafe_uninit_length=first_score + scores)
-    var behind_lows = behind.lows.unsafe_ptr()
-    var behind_highs = behind.highs.unsafe_ptr()
-    var behind_starts = behind.starts.unsafe_ptr()
     for score in range(top + 1, distance + 1):
-        var new_low = max(previous_low - 1, -rows)
-        var new_high = min(previous_high + 1, columns)
-        var row_start = len(ahead.offsets)
-        # Room for the row and its padding, every slot written below; the row is narrowed to what
-        # lives once it is grown.
-        ahead.offsets.resize(unsafe_uninit_length=row_start + max(new_high - new_low + 1, 0) + 2 * FRONT_PADDING)
-        # After the resize, which moves the rows once they outgrow the room reserved above.
-        var previous = ahead.offsets.unsafe_ptr().unsafe_offset(previous_start + FRONT_PADDING - previous_low)
-        var current = ahead.offsets.unsafe_ptr().unsafe_offset(row_start + FRONT_PADDING - new_low)
-        for pad in range(1, FRONT_PADDING + 1):
-            current[unsafe_offset=new_low - pad] = UNREACHED
-            current[unsafe_offset=new_high + pad] = UNREACHED
-        rest = distance - score
-        # The backward front of the rest, as a row of the forward diagonals it mirrors.
-        var back_low = behind_lows[unsafe_offset=rest]
-        var back_high = behind_highs[unsafe_offset=rest]
-        var back = behind.offsets.unsafe_ptr().unsafe_offset(
-            behind_starts[unsafe_offset=rest] + FRONT_PADDING - back_low
+        var grown = _grow_score_front(
+            first,
+            second,
+            columns,
+            rows,
+            target,
+            ahead,
+            behind,
+            previous_low,
+            previous_high,
+            previous_start,
+            distance - score,
         )
-        kept_low = new_high + 1
-        kept_high = new_low - 1
-        for diagonal in range(new_low, new_high + 1):
-            # A diagonal the backward front of the rest does not reach meets nothing there.
-            var mirrored = target - diagonal
-            if mirrored < back_low or mirrored > back_high or back[unsafe_offset=mirrored] < 0:
-                current[unsafe_offset=diagonal] = UNREACHED
-                continue
-            # One more edit after the previous front; the previous row's padding reads unreached either side.
-            var best = furthest_source(
-                Int(previous[unsafe_offset=diagonal]),
-                Int(previous[unsafe_offset=diagonal - 1]),
-                Int(previous[unsafe_offset=diagonal + 1]),
-                diagonal,
-                columns,
-                rows,
-            )[0]
-            var column = slide_forward(first, second, best, best - diagonal) if best >= 0 else -1
-            if column >= 0 and column + Int(back[unsafe_offset=mirrored]) >= columns:
-                current[unsafe_offset=diagonal] = Int32(column)
-                kept_low = min(kept_low, diagonal)
-                kept_high = diagonal
-            else:
-                current[unsafe_offset=diagonal] = UNREACHED
-        if kept_low > kept_high:
-            kept_low = new_low
-            kept_high = new_low - 1
+        previous_start = grown[0]
+        previous_low = grown[1]
+        previous_high = grown[2]
         var at = first_score + score - top - 1
-        previous_start = row_start + kept_low - new_low
-        previous_low = kept_low
-        previous_high = kept_high
         ahead.starts.unsafe_ptr()[unsafe_offset=at] = previous_start
-        ahead.lows.unsafe_ptr()[unsafe_offset=at] = kept_low
-        ahead.highs.unsafe_ptr()[unsafe_offset=at] = kept_high
+        ahead.lows.unsafe_ptr()[unsafe_offset=at] = previous_low
+        ahead.highs.unsafe_ptr()[unsafe_offset=at] = previous_high
 
 
 def trace_diagonals(profile: Profile, fronts: DiagonalFronts, distance: Int, mut moves: List[UInt8]):

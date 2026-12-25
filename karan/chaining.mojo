@@ -18,7 +18,7 @@ anti-diagonal: the segment tree takes the one earlier in query order, the AVL tr
 
 
 from std.bit import count_leading_zeros
-from std.memory import bitcast
+from std.memory import bitcast, unsafe_memset
 
 comptime SEED_LONG_JOIN = UInt64(1) << 40
 """Set by the alignment on an anchor that closes a gap two of minimap2's filters found joined colinear chains."""
@@ -135,6 +135,8 @@ comptime RS_MIN_SIZE = 64
 """The `RS_MIN_SIZE` of klib: a range this short or shorter is insertion-sorted, which keeps equal keys in order."""
 comptime RS_MAX_BITS = 8
 """The `RS_MAX_BITS` of klib: a byte of the key a pass."""
+comptime RS_BUCKET_SIZE = 1 << RS_MAX_BITS
+"""The number of buckets per radix pass (256 for 8-bit passes)."""
 
 
 def _rs_insertsort(a: MutPointer[Packed, _], beg: Int, end: Int):
@@ -149,14 +151,14 @@ def _rs_insertsort(a: MutPointer[Packed, _], beg: Int, end: Int):
             a[unsafe_offset=j] = tmp
 
 
-def _rs_sort(a: MutPointer[Packed, _], beg: Int, end: Int, n_bits: Int, shift: Int):
-    """klib's `rs_sort`: an in-place most-significant-digit radix sort of `a[beg:end]` by `x`, `n_bits` a pass
+def _rs_sort(a: MutPointer[Packed, _], beg: Int, end: Int, shift: Int):
+    """klib's `rs_sort`: an in-place most-significant-digit radix sort of `a[beg:end]` by `x`, `RS_MAX_BITS` a pass
     from bit `shift` down, each bucket's elements moved by cycles of swaps, which leaves equal keys in an order
     of its own, then each bucket past `RS_MIN_SIZE` sorted on the next byte and each shorter one by insertion."""
-    var size = 1 << n_bits
-    var m = UInt64(size - 1)
-    var bucket_begin = List[Int](length=size, fill=beg)
-    var bucket_end = List[Int](length=size, fill=beg)
+    comptime size = RS_BUCKET_SIZE
+    comptime m = UInt64(size - 1)
+    var bucket_begin = Array[Int, size](fill=beg)
+    var bucket_end = Array[Int, size](fill=beg)
     var shifted = UInt64(shift)
     for i in range(beg, end):
         bucket_end[Int((a[unsafe_offset=i].x >> shifted) & m)] += 1
@@ -187,11 +189,11 @@ def _rs_sort(a: MutPointer[Packed, _], beg: Int, end: Int, n_bits: Int, shift: I
     for k2 in range(1, size):
         bucket_begin[k2] = bucket_end[k2 - 1]
     if shift > 0:
-        var next = shift - n_bits if shift > n_bits else 0
+        var next = shift - RS_MAX_BITS if shift > RS_MAX_BITS else 0
         for k2 in range(size):
             var count = bucket_end[k2] - bucket_begin[k2]
             if count > RS_MIN_SIZE:
-                _rs_sort(a, bucket_begin[k2], bucket_end[k2], n_bits, next)
+                _rs_sort(a, bucket_begin[k2], bucket_end[k2], next)
             elif count > 1:
                 _rs_insertsort(a, bucket_begin[k2], bucket_end[k2])
 
@@ -203,28 +205,36 @@ def radix_sort_128x(mut a: List[Packed]):
     if len(a) <= RS_MIN_SIZE:
         _rs_insertsort(at, 0, len(a))
     else:
-        _rs_sort(at, 0, len(a), RS_MAX_BITS, 7 * RS_MAX_BITS)
+        _rs_sort(at, 0, len(a), 7 * RS_MAX_BITS)
 
 
-def chain_backtrack(
-    f: List[Int32], p: List[Int], mut t: List[Int32], min_cnt: Int, min_sc: Int32, max_drop: Int32
-) -> Tuple[List[UInt64], List[Int]]:
-    """`mg_chain_backtrack`: chains cut from the best-scoring ends down, each anchor in one chain, a chain stopped where
-    its score has fallen `max_drop` below its best (`mg_chain_bk_end`) and kept with `min_cnt` anchors and `min_sc`.
-    Each chain's `score << 32 | anchors` and its anchors' indices, last first."""
+def chain_backtrack_into(
+    f: List[Int32],
+    p: List[Int],
+    mut t: List[Int32],
+    min_cnt: Int,
+    min_sc: Int32,
+    max_drop: Int32,
+    mut u: List[UInt64],
+    mut v: List[Int],
+    mut z: List[Packed],
+):
+    """`mg_chain_backtrack` writing into caller-provided buffers: chains cut from the best-scoring ends down, each
+    anchor in one chain, a chain stopped where its score has fallen `max_drop` below its best (`mg_chain_bk_end`) and
+    kept with `min_cnt` anchors and `min_sc`. Each chain's `score << 32 | anchors` goes into `u` and its anchors'
+    indices, last first, into `v`."""
     var n = len(f)
-    var u = List[UInt64]()
-    var v = List[Int]()
-    var z = List[Packed]()
+    u.clear()
+    v.clear()
+    z.clear()
     for i in range(n):
         if f[i] >= min_sc:
             z.append(Packed(UInt64(Int(f[i])), UInt64(i)))
     if len(z) == 0:
-        return (u^, v^)
+        return
 
     radix_sort_128x(z)
-    for i in range(n):
-        t[i] = 0
+    unsafe_memset(t.unsafe_ptr(), UInt8(0), n)
     for k in range(len(z) - 1, -1, -1):
         var top = Int(z[k].y)
         if t[top] != 0:
@@ -263,34 +273,222 @@ def chain_backtrack(
             u.append(UInt64(Int(sc)) << 32 | UInt64(count))
         else:
             v.shrink(n_v0)
+
+
+def chain_backtrack(
+    f: List[Int32], p: List[Int], mut t: List[Int32], min_cnt: Int, min_sc: Int32, max_drop: Int32
+) -> Tuple[List[UInt64], List[Int]]:
+    """`mg_chain_backtrack`: chains cut from the best-scoring ends down, each anchor in one chain, a chain stopped where
+    its score has fallen `max_drop` below its best (`mg_chain_bk_end`) and kept with `min_cnt` anchors and `min_sc`.
+    Each chain's `score << 32 | anchors` and its anchors' indices, last first."""
+    var u = List[UInt64]()
+    var v = List[Int]()
+    var z = List[Packed]()
+    chain_backtrack_into(f, p, t, min_cnt, min_sc, max_drop, u, v, z)
     return (u^, v^)
+
+
+def compact_into(
+    u: List[UInt64],
+    v: List[Int],
+    a: List[Packed],
+    mut b: List[Packed],
+    mut starts: List[Int],
+    mut w: List[Packed],
+    mut out_a: List[Packed],
+    mut out_u: List[UInt64],
+):
+    """`compact_a` writing into caller-provided buffers: each chain's anchors in reference order, the chains ordered by
+    their first anchor's `x` (ties in backtrack order)."""
+    out_a.clear()
+    out_u.clear()
+    var n_u = len(u)
+    var n_v = len(v)
+    b.resize(unsafe_uninit_length=n_v)
+    starts.resize(unsafe_uninit_length=n_u)
+    var b_ptr = b.unsafe_ptr()
+    var starts_ptr = starts.unsafe_ptr()
+    var u_ptr = u.unsafe_ptr()
+    var v_ptr = v.unsafe_ptr()
+    var a_ptr = a.unsafe_ptr()
+    var k = 0
+    for i in range(n_u):
+        var ni = Int(u_ptr[unsafe_offset=i] & 0xFFFFFFFF)
+        starts_ptr[unsafe_offset=i] = k
+        for j in range(ni):
+            b_ptr[unsafe_offset=k + j] = a_ptr[unsafe_offset=v_ptr[unsafe_offset=k + (ni - j - 1)]]
+        k += ni
+    w.resize(unsafe_uninit_length=n_u)
+    var w_ptr = w.unsafe_ptr()
+    for i in range(n_u):
+        var s = starts_ptr[unsafe_offset=i]
+        w_ptr[unsafe_offset=i] = Packed(b_ptr[unsafe_offset=s].x, UInt64(s) << 32 | UInt64(i))
+
+    radix_sort_128x(w)
+    out_a.reserve(k)
+    out_u.reserve(n_u)
+    for idx in range(n_u):
+        var j = Int(w[idx].y & 0xFFFFFFFF)
+        var uj = u_ptr[unsafe_offset=j]
+        out_u.append(uj)
+        var ni = Int(uj & 0xFFFFFFFF)
+        var s = starts_ptr[unsafe_offset=j]
+        for index in range(s, s + ni):
+            out_a.append(b_ptr[unsafe_offset=index])
 
 
 def compact(u: List[UInt64], v: List[Int], a: List[Packed]) -> ChainSet:
     """`compact_a`: each chain's anchors in reference order, the chains ordered by their first anchor's `x` (ties
     in backtrack order)."""
-    var b = List[Packed](capacity=len(v))
-    var starts = List[Int](capacity=len(u))
-    var k = 0
-    for i in range(len(u)):
-        var ni = Int(u[i] & 0xFFFFFFFF)
-        starts.append(k)
-        for j in range(ni):
-            b.append(a[v[k + (ni - j - 1)]])
-        k += ni
-    var w = List[Packed](capacity=len(u))
-    for i in range(len(u)):
-        w.append(Packed(b[starts[i]].x, UInt64(starts[i]) << 32 | UInt64(i)))
+    var b = List[Packed]()
+    var starts = List[Int]()
+    var w = List[Packed]()
+    var out_a = List[Packed]()
+    var out_u = List[UInt64]()
+    compact_into(u, v, a, b, starts, w, out_a, out_u)
+    return ChainSet(out_a^, out_u^)
 
-    radix_sort_128x(w)
-    var out = ChainSet(List[Packed](capacity=len(b)), List[UInt64](capacity=len(u)))
-    for entry in w:
-        var j = Int(entry.y & 0xFFFFFFFF)
-        out.u.append(u[j])
-        var ni = Int(u[j] & 0xFFFFFFFF)
-        for index in range(starts[j], starts[j] + ni):
-            out.a.append(b[index])
-    return out^
+
+struct ChainSpace(Movable):
+    """Reusable scratch buffers for `chain_dp_into` and `chain_rmq_into`, avoiding per-query allocations."""
+
+    var f: List[Int32]
+    var p: List[Int]
+    var t: List[Int32]
+    var u: List[UInt64]
+    var v: List[Int]
+    var z: List[Packed]
+    var b: List[Packed]
+    var starts: List[Int]
+    var w: List[Packed]
+    var order: List[Tuple[Int32, Int]]
+    var leaf_of: List[Int]
+    var leaf_y: List[Int32]
+    var leaf_x: List[Int32]
+    var leaf_span: List[Int32]
+    var leaf_i: List[Int]
+    var leaf_f: List[Int32]
+    var leaf_p: List[Int]
+    var leaf_t: List[Int32]
+    var root: RangeMin
+    var in_root: Presence
+    var inner: Presence
+
+    def __init__(out self):
+        self.f = List[Int32]()
+        self.p = List[Int]()
+        self.t = List[Int32]()
+        self.u = List[UInt64]()
+        self.v = List[Int]()
+        self.z = List[Packed]()
+        self.b = List[Packed]()
+        self.starts = List[Int]()
+        self.w = List[Packed]()
+        self.order = List[Tuple[Int32, Int]]()
+        self.leaf_of = List[Int]()
+        self.leaf_y = List[Int32]()
+        self.leaf_x = List[Int32]()
+        self.leaf_span = List[Int32]()
+        self.leaf_i = List[Int]()
+        self.leaf_f = List[Int32]()
+        self.leaf_p = List[Int]()
+        self.leaf_t = List[Int32]()
+        self.root = RangeMin()
+        self.in_root = Presence()
+        self.inner = Presence()
+
+
+def chain_dp_into(
+    max_dist_x_in: Int32,
+    max_dist_y_in: Int32,
+    bw: Int32,
+    max_skip: Int,
+    max_iter: Int,
+    min_cnt: Int,
+    min_sc: Int32,
+    pen_gap: Float32,
+    pen_skip: Float32,
+    a: List[Packed],
+    mut space: ChainSpace,
+    mut out_a: List[Packed],
+    mut out_u: List[UInt64],
+):
+    """`mg_lchain_dp` for one segment, not spliced, reusing `space` and writing results into `out_a` and `out_u`.
+    `out_a` must not alias `a`. `a` must be sorted by `x` (`radix_sort_128x`)."""
+    out_a.clear()
+    out_u.clear()
+    var n = len(a)
+    if n == 0:
+        return
+    var max_dist_x = max(max_dist_x_in, bw)
+    var max_dist_y = max(max_dist_y_in, bw)
+    var max_drop = bw
+    space.f.resize(unsafe_uninit_length=n)
+    space.p.resize(unsafe_uninit_length=n)
+    space.t.resize(unsafe_uninit_length=n)
+    unsafe_memset(space.f.unsafe_ptr(), UInt8(0), n)
+    unsafe_memset(space.p.unsafe_ptr(), UInt8(0xFF), n)
+    unsafe_memset(space.t.unsafe_ptr(), UInt8(0), n)
+    var f_ptr = space.f.unsafe_ptr()
+    var p_ptr = space.p.unsafe_ptr()
+    var t_ptr = space.t.unsafe_ptr()
+    var a_ptr = a.unsafe_ptr()
+    var st = 0
+    var max_ii = -1
+    for i in range(n):
+        var ai = a_ptr[unsafe_offset=i]
+        var max_j = -1
+        var max_f = ai.span()
+        var n_skip = 0
+        while st < i and (
+            ai.x >> 32 != a_ptr[unsafe_offset=st].x >> 32 or ai.x > a_ptr[unsafe_offset=st].x + UInt64(Int(max_dist_x))
+        ):
+            st += 1
+        if i - st > max_iter:
+            st = i - max_iter
+        var j = i - 1
+        while j >= st:
+            var sc = comput_sc(ai, a_ptr[unsafe_offset=j], max_dist_x, max_dist_y, bw, pen_gap, pen_skip)
+            if sc == NO_SCORE:
+                j -= 1
+                continue
+            sc += f_ptr[unsafe_offset=j]
+            if sc > max_f:
+                max_f = sc
+                max_j = j
+                if n_skip > 0:
+                    n_skip -= 1
+            elif t_ptr[unsafe_offset=j] == Int32(i):
+                n_skip += 1
+                if n_skip > max_skip:
+                    break
+            if p_ptr[unsafe_offset=j] >= 0:
+                t_ptr[unsafe_offset=p_ptr[unsafe_offset=j]] = Int32(i)
+            j -= 1
+        var end_j = j
+        if max_ii < 0 or ai.x - a_ptr[unsafe_offset=max_ii].x > UInt64(Int(max_dist_x)):
+            var best = Int32.min
+            max_ii = -1
+            for k in range(i - 1, st - 1, -1):
+                if best < f_ptr[unsafe_offset=k]:
+                    best = f_ptr[unsafe_offset=k]
+                    max_ii = k
+        if max_ii >= 0 and max_ii < end_j:
+            var tmp = comput_sc(ai, a_ptr[unsafe_offset=max_ii], max_dist_x, max_dist_y, bw, pen_gap, pen_skip)
+            if tmp != NO_SCORE and max_f < tmp + f_ptr[unsafe_offset=max_ii]:
+                max_f = tmp + f_ptr[unsafe_offset=max_ii]
+                max_j = max_ii
+        f_ptr[unsafe_offset=i] = max_f
+        p_ptr[unsafe_offset=i] = max_j
+        if max_ii < 0 or (
+            ai.x - a_ptr[unsafe_offset=max_ii].x <= UInt64(Int(max_dist_x))
+            and f_ptr[unsafe_offset=max_ii] < f_ptr[unsafe_offset=i]
+        ):
+            max_ii = i
+    chain_backtrack_into(space.f, space.p, space.t, min_cnt, min_sc, max_drop, space.u, space.v, space.z)
+    if len(space.u) == 0:
+        return
+    compact_into(space.u, space.v, a, space.b, space.starts, space.w, out_a, out_u)
 
 
 def chain_dp(
@@ -309,65 +507,13 @@ def chain_dp(
     within `max_dist_x` on the reference, the look stopped after `max_skip` that only rejoin a chain already reaching
     this anchor, and the best-scoring anchor in range tried as well; then the chains backtracked and compacted.
     `a` must be sorted by `x` (`radix_sort_128x`)."""
-    var n = len(a)
-    if n == 0:
-        return ChainSet(List[Packed](), List[UInt64]())
-    var max_dist_x = max(max_dist_x_in, bw)
-    var max_dist_y = max(max_dist_y_in, bw)
-    var max_drop = bw
-    var f = List[Int32](length=n, fill=0)
-    var p = List[Int](length=n, fill=-1)
-    var t = List[Int32](length=n, fill=0)
-    var st = 0
-    var max_ii = -1
-    for i in range(n):
-        var max_j = -1
-        var max_f = a[i].span()
-        var n_skip = 0
-        while st < i and (a[i].x >> 32 != a[st].x >> 32 or a[i].x > a[st].x + UInt64(Int(max_dist_x))):
-            st += 1
-        if i - st > max_iter:
-            st = i - max_iter
-        var j = i - 1
-        while j >= st:
-            var sc = comput_sc(a[i], a[j], max_dist_x, max_dist_y, bw, pen_gap, pen_skip)
-            if sc == NO_SCORE:
-                j -= 1
-                continue
-            sc += f[j]
-            if sc > max_f:
-                max_f = sc
-                max_j = j
-                if n_skip > 0:
-                    n_skip -= 1
-            elif t[j] == Int32(i):
-                n_skip += 1
-                if n_skip > max_skip:
-                    break
-            if p[j] >= 0:
-                t[p[j]] = Int32(i)
-            j -= 1
-        var end_j = j
-        if max_ii < 0 or a[i].x - a[max_ii].x > UInt64(Int(max_dist_x)):
-            var best = Int32.min
-            max_ii = -1
-            for k in range(i - 1, st - 1, -1):
-                if best < f[k]:
-                    best = f[k]
-                    max_ii = k
-        if max_ii >= 0 and max_ii < end_j:
-            var tmp = comput_sc(a[i], a[max_ii], max_dist_x, max_dist_y, bw, pen_gap, pen_skip)
-            if tmp != NO_SCORE and max_f < tmp + f[max_ii]:
-                max_f = tmp + f[max_ii]
-                max_j = max_ii
-        f[i] = max_f
-        p[i] = max_j
-        if max_ii < 0 or (a[i].x - a[max_ii].x <= UInt64(Int(max_dist_x)) and f[max_ii] < f[i]):
-            max_ii = i
-    var chains = chain_backtrack(f, p, t, min_cnt, min_sc, max_drop)
-    if len(chains[0]) == 0:
-        return ChainSet(List[Packed](), List[UInt64]())
-    return compact(chains[0], chains[1], a)
+    var space = ChainSpace()
+    var out_a = List[Packed]()
+    var out_u = List[UInt64]()
+    chain_dp_into(
+        max_dist_x_in, max_dist_y_in, bw, max_skip, max_iter, min_cnt, min_sc, pen_gap, pen_skip, a, space, out_a, out_u
+    )
+    return ChainSet(out_a^, out_u^)
 
 
 struct Presence(Movable):
@@ -376,17 +522,36 @@ struct Presence(Movable):
     16 million leaves)."""
 
     var levels: List[List[UInt64]]
+    var num_levels: Int
     var count: Int
+
+    def __init__(out self):
+        self.levels = List[List[UInt64]]()
+        self.num_levels = 0
+        self.count = 0
 
     def __init__(out self, leaves: Int):
         self.levels = List[List[UInt64]]()
+        self.num_levels = 0
+        self.count = 0
+        self.reset(leaves)
+
+    def reset(mut self, leaves: Int):
+        """Reset all bits to absent for `leaves` leaves, reusing existing level storage."""
         self.count = 0
         var words = max((leaves + 63) >> 6, 1)
+        var h = 0
         while True:
-            self.levels.append(List[UInt64](length=words, fill=0))
+            if h < len(self.levels):
+                self.levels[h].resize(unsafe_uninit_length=words)
+                unsafe_memset(self.levels[h].unsafe_ptr(), UInt8(0), words)
+            else:
+                self.levels.append(List[UInt64](length=words, fill=0))
+            h += 1
             if words == 1:
                 break
             words = (words + 63) >> 6
+        self.num_levels = h
 
     @always_inline
     def contains(self, leaf: Int) -> Bool:
@@ -396,7 +561,7 @@ struct Presence(Movable):
         """`leaf` present (it must not be)."""
         self.count += 1
         var p = leaf
-        for h in range(len(self.levels)):
+        for h in range(self.num_levels):
             var w = p >> 6
             var was = self.levels[h][w]
             self.levels[h][w] = was | (UInt64(1) << UInt64(p & 63))
@@ -408,7 +573,7 @@ struct Presence(Movable):
         """`leaf` absent (it must be present)."""
         self.count -= 1
         var p = leaf
-        for h in range(len(self.levels)):
+        for h in range(self.num_levels):
             var w = p >> 6
             var now = self.levels[h][w] & ~(UInt64(1) << UInt64(p & 63))
             self.levels[h][w] = now
@@ -428,7 +593,7 @@ struct Presence(Movable):
             if word != 0:
                 p = (w << 6) + 63 - Int(count_leading_zeros(word))
                 break
-            if h + 1 == len(self.levels):
+            if h + 1 == self.num_levels:
                 return -1
             p = w - 1
             h += 1
@@ -447,12 +612,29 @@ struct RangeMin(Movable):
     var best: List[Float64]
     var arg: List[Int32]
 
+    def __init__(out self):
+        self.size = 0
+        self.best = List[Float64]()
+        self.arg = List[Int32]()
+
     def __init__(out self, leaves: Int):
+        self.size = 0
+        self.best = List[Float64]()
+        self.arg = List[Int32]()
+        self.reset(leaves)
+
+    def reset(mut self, leaves: Int):
+        """Reset all nodes to absent for `leaves` leaves, reusing existing storage."""
         self.size = 1
         while self.size < max(leaves, 1):
             self.size <<= 1
-        self.best = List[Float64](length=2 * self.size, fill=Float64.max)
-        self.arg = List[Int32](length=2 * self.size, fill=-1)
+        var total = 2 * self.size
+        self.best.resize(unsafe_uninit_length=total)
+        self.arg.resize(unsafe_uninit_length=total)
+        var best_ptr = self.best.unsafe_ptr()
+        for i in range(total):
+            best_ptr[unsafe_offset=i] = Float64.max
+        unsafe_memset(self.arg.unsafe_ptr(), UInt8(0xFF), total)
 
     @always_inline
     def _climb(mut self, leaf: Int):
@@ -514,6 +696,192 @@ struct RangeMin(Movable):
         return Int(left_arg)
 
 
+@always_inline
+def _first_after(leaf_y: List[Int32], y: Int32) -> Int:
+    """The first leaf whose query position is above `y`."""
+    var lo = 0
+    var hi = len(leaf_y)
+    var ptr = leaf_y.unsafe_ptr()
+    while lo < hi:
+        var mid = (lo + hi) >> 1
+        if ptr[unsafe_offset=mid] <= y:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+def chain_rmq_into(
+    max_dist_in: Int32,
+    max_dist_inner_in: Int32,
+    bw: Int32,
+    max_chn_skip: Int,
+    cap_rmq_size: Int,
+    min_cnt: Int,
+    min_sc: Int32,
+    pen_gap: Float32,
+    pen_skip: Float32,
+    a: List[Packed],
+    mut space: ChainSpace,
+    mut out_a: List[Packed],
+    mut out_u: List[UInt64],
+):
+    """`mg_lchain_rmq` reusing `space` and writing results into `out_a` and `out_u`. `out_a` must not alias `a`.
+    `a` must be sorted by `x`."""
+    out_a.clear()
+    out_u.clear()
+    var n = len(a)
+    if n == 0:
+        return
+    var max_dist = max(max_dist_in, bw)
+    var max_dist_inner = min(max(max_dist_inner_in, 0), max_dist)
+    var max_drop = bw
+    space.f.resize(unsafe_uninit_length=n)
+    space.p.resize(unsafe_uninit_length=n)
+    space.t.resize(unsafe_uninit_length=n)
+    unsafe_memset(space.f.unsafe_ptr(), UInt8(0), n)
+    unsafe_memset(space.p.unsafe_ptr(), UInt8(0xFF), n)
+    # The trees' order: by query position, then index; leaf_of[j] is anchor j's leaf.
+    space.order.resize(unsafe_uninit_length=n)
+    var a_ptr = a.unsafe_ptr()
+    var order_ptr = space.order.unsafe_ptr()
+    for j in range(n):
+        order_ptr[unsafe_offset=j] = (a_ptr[unsafe_offset=j].query_end(), j)
+
+    sort(Span(space.order))
+    # Each anchor's leaf, and in leaf order what the inner look reads: positions, span, score, the predecessor's
+    # leaf and minimap2's t[] (which the backtrack clears before its own use).
+    space.leaf_of.resize(unsafe_uninit_length=n)
+    space.leaf_y.resize(unsafe_uninit_length=n)
+    space.leaf_x.resize(unsafe_uninit_length=n)
+    space.leaf_span.resize(unsafe_uninit_length=n)
+    space.leaf_i.resize(unsafe_uninit_length=n)
+    var leaf_of_ptr = space.leaf_of.unsafe_ptr()
+    var leaf_y_ptr = space.leaf_y.unsafe_ptr()
+    var leaf_x_ptr = space.leaf_x.unsafe_ptr()
+    var leaf_span_ptr = space.leaf_span.unsafe_ptr()
+    var leaf_i_ptr = space.leaf_i.unsafe_ptr()
+    for leaf in range(n):
+        var entry = order_ptr[unsafe_offset=leaf]
+        var j = entry[1]
+        var aj = a_ptr[unsafe_offset=j]
+        leaf_of_ptr[unsafe_offset=j] = leaf
+        leaf_y_ptr[unsafe_offset=leaf] = entry[0]
+        leaf_x_ptr[unsafe_offset=leaf] = aj.reference_end()
+        leaf_span_ptr[unsafe_offset=leaf] = aj.span()
+        leaf_i_ptr[unsafe_offset=leaf] = j
+    space.leaf_f.resize(unsafe_uninit_length=n)
+    space.leaf_p.resize(unsafe_uninit_length=n)
+    space.leaf_t.resize(unsafe_uninit_length=n)
+    unsafe_memset(space.leaf_f.unsafe_ptr(), UInt8(0), n)
+    unsafe_memset(space.leaf_p.unsafe_ptr(), UInt8(0xFF), n)
+    unsafe_memset(space.leaf_t.unsafe_ptr(), UInt8(0), n)
+    var f_ptr = space.f.unsafe_ptr()
+    var p_ptr = space.p.unsafe_ptr()
+    var leaf_f_ptr = space.leaf_f.unsafe_ptr()
+    var leaf_p_ptr = space.leaf_p.unsafe_ptr()
+    var leaf_t_ptr = space.leaf_t.unsafe_ptr()
+
+    space.root.reset(n)
+    space.in_root.reset(n)
+    space.inner.reset(n if max_dist_inner > 0 else 0)
+    var st = 0
+    var st_inner = 0
+    var i0 = 0
+    var half_gap = 0.5 * Float64(pen_gap)
+    for i in range(n):
+        var ai = a_ptr[unsafe_offset=i]
+        var max_j = -1
+        var max_f = ai.span()
+        var yi = ai.query_end()
+        if i0 < i and a_ptr[unsafe_offset=i0].x != ai.x:
+            for j in range(i0, i):
+                var aj = a_ptr[unsafe_offset=j]
+                var priority = -(
+                    Float64(f_ptr[unsafe_offset=j]) + half_gap * Float64(Int(aj.reference_end()) + Int(aj.query_end()))
+                )
+                var lj = leaf_of_ptr[unsafe_offset=j]
+                if not space.in_root.contains(lj):
+                    space.root.insert(lj, priority)
+                    space.in_root.insert(lj)
+                if max_dist_inner > 0 and not space.inner.contains(lj):
+                    space.inner.insert(lj)
+            i0 = i
+        while st < i and (
+            ai.x >> 32 != a_ptr[unsafe_offset=st].x >> 32
+            or ai.x > a_ptr[unsafe_offset=st].x + UInt64(Int(max_dist))
+            or space.in_root.count > cap_rmq_size
+        ):
+            var lst = leaf_of_ptr[unsafe_offset=st]
+            if space.in_root.contains(lst):
+                space.root.erase(lst)
+                space.in_root.erase(lst)
+            st += 1
+        if max_dist_inner > 0:
+            while st_inner < i and (
+                ai.x >> 32 != a_ptr[unsafe_offset=st_inner].x >> 32
+                or ai.x > a_ptr[unsafe_offset=st_inner].x + UInt64(Int(max_dist_inner))
+                or space.inner.count > cap_rmq_size
+            ):
+                var lin = leaf_of_ptr[unsafe_offset=st_inner]
+                if space.inner.contains(lin):
+                    space.inner.erase(lin)
+                st_inner += 1
+        # The closed range (y - max_dist, INT32_MAX) .. (y, 0) of krmq's order.
+        var first = _first_after(space.leaf_y, yi - max_dist)
+        var last = _first_after(space.leaf_y, yi - 1) - 1
+        if last + 1 < n and leaf_y_ptr[unsafe_offset=last + 1] == yi and leaf_i_ptr[unsafe_offset=last + 1] == 0:
+            last += 1
+        var q = space.root.least(first, last)
+        if q >= 0:
+            var j = leaf_i_ptr[unsafe_offset=q]
+            var simple = comput_sc_simple(ai, a_ptr[unsafe_offset=j], pen_gap, pen_skip)
+            var sc = f_ptr[unsafe_offset=j] + simple[0]
+            if simple[2] <= bw and sc > max_f:
+                max_f = sc
+                max_j = j
+            if not simple[1] and space.inner.count > 0 and yi > 0:
+                # The inner anchors nearest first, read in leaf order: what comput_sc_simple would give, its
+                # penalty worked out only where the score before it could beat the best.
+                var n_skip = 0
+                var xi = ai.reference_end()
+                var leaf = space.inner.last_at_most(_first_after(space.leaf_y, yi - 1) - 1)
+                while leaf >= 0:
+                    var yj = leaf_y_ptr[unsafe_offset=leaf]
+                    if yj < yi - max_dist_inner:
+                        break
+                    var dq = yi - yj
+                    var dr = xi - leaf_x_ptr[unsafe_offset=leaf]
+                    var dd = abs(dr - dq)
+                    if dd <= bw:
+                        var dg = min(dr, dq)
+                        var q_span = leaf_span_ptr[unsafe_offset=leaf]
+                        sc = leaf_f_ptr[unsafe_offset=leaf] + min(q_span, dg)
+                        if sc > max_f and (dd != 0 or dq > q_span):
+                            sc -= gap_penalty(dd, dg, pen_gap, pen_skip)
+                        if sc > max_f:
+                            max_f = sc
+                            max_j = leaf_i_ptr[unsafe_offset=leaf]
+                            if n_skip > 0:
+                                n_skip -= 1
+                        elif leaf_t_ptr[unsafe_offset=leaf] == Int32(i):
+                            n_skip += 1
+                            if n_skip > max_chn_skip:
+                                break
+                        if leaf_p_ptr[unsafe_offset=leaf] >= 0:
+                            leaf_t_ptr[unsafe_offset=leaf_p_ptr[unsafe_offset=leaf]] = Int32(i)
+                    leaf = space.inner.last_at_most(leaf - 1)
+        f_ptr[unsafe_offset=i] = max_f
+        p_ptr[unsafe_offset=i] = max_j
+        var li = leaf_of_ptr[unsafe_offset=i]
+        leaf_f_ptr[unsafe_offset=li] = max_f
+        leaf_p_ptr[unsafe_offset=li] = leaf_of_ptr[unsafe_offset=max_j] if max_j >= 0 else -1
+    chain_backtrack_into(space.f, space.p, space.t, min_cnt, min_sc, max_drop, space.u, space.v, space.z)
+    if len(space.u) == 0:
+        return
+    compact_into(space.u, space.v, a, space.b, space.starts, space.w, out_a, out_u)
+
+
 def chain_rmq(
     max_dist_in: Int32,
     max_dist_inner_in: Int32,
@@ -532,137 +900,22 @@ def chain_rmq(
     `max_dist_inner` behind on the query looked at one by one, nearest first, until `max_chn_skip` only rejoin a
     chain already reaching this anchor; a gap difference above `bw` never chains. Then the chains backtracked and
     compacted. `a` must be sorted by `x`."""
-    var n = len(a)
-    if n == 0:
-        return ChainSet(List[Packed](), List[UInt64]())
-    var max_dist = max(max_dist_in, bw)
-    var max_dist_inner = min(max(max_dist_inner_in, 0), max_dist)
-    var max_drop = bw
-    var f = List[Int32](length=n, fill=0)
-    var p = List[Int](length=n, fill=-1)
-    var t = List[Int32](length=n, fill=0)
-    # The trees' order: by query position, then index; leaf_of[j] is anchor j's leaf.
-    var order = List[Tuple[Int32, Int]](capacity=n)
-    for j in range(n):
-        order.append((a[j].query_end(), j))
-
-    sort(Span(order))
-    # Each anchor's leaf, and in leaf order what the inner look reads: positions, span, score, the predecessor's
-    # leaf and minimap2's t[] (which the backtrack clears before its own use).
-    var leaf_of = List[Int](length=n, fill=0)
-    var leaf_y = List[Int32](capacity=n)
-    var leaf_x = List[Int32](capacity=n)
-    var leaf_span = List[Int32](capacity=n)
-    var leaf_i = List[Int](capacity=n)
-    for leaf in range(n):
-        var j = order[leaf][1]
-        leaf_of[j] = leaf
-        leaf_y.append(order[leaf][0])
-        leaf_x.append(a[j].reference_end())
-        leaf_span.append(a[j].span())
-        leaf_i.append(j)
-    var leaf_f = List[Int32](length=n, fill=0)
-    var leaf_p = List[Int](length=n, fill=-1)
-    var leaf_t = List[Int32](length=n, fill=0)
-
-    @always_inline
-    def first_after(y: Int32) {imm leaf_y} -> Int:
-        """The first leaf whose query position is above `y`."""
-        var lo = 0
-        var hi = len(leaf_y)
-        while lo < hi:
-            var mid = (lo + hi) >> 1
-            if leaf_y[mid] <= y:
-                lo = mid + 1
-            else:
-                hi = mid
-        return lo
-
-    var root = RangeMin(n)
-    var in_root = Presence(n)
-    var inner = Presence(n if max_dist_inner > 0 else 0)
-    var st = 0
-    var st_inner = 0
-    var i0 = 0
-    var half_gap = 0.5 * Float64(pen_gap)
-    for i in range(n):
-        var max_j = -1
-        var max_f = a[i].span()
-        var yi = a[i].query_end()
-        if i0 < i and a[i0].x != a[i].x:
-            for j in range(i0, i):
-                var priority = -(Float64(f[j]) + half_gap * Float64(Int(a[j].reference_end()) + Int(a[j].query_end())))
-                if not in_root.contains(leaf_of[j]):
-                    root.insert(leaf_of[j], priority)
-                    in_root.insert(leaf_of[j])
-                if max_dist_inner > 0 and not inner.contains(leaf_of[j]):
-                    inner.insert(leaf_of[j])
-            i0 = i
-        while st < i and (
-            a[i].x >> 32 != a[st].x >> 32 or a[i].x > a[st].x + UInt64(Int(max_dist)) or in_root.count > cap_rmq_size
-        ):
-            if in_root.contains(leaf_of[st]):
-                root.erase(leaf_of[st])
-                in_root.erase(leaf_of[st])
-            st += 1
-        if max_dist_inner > 0:
-            while st_inner < i and (
-                a[i].x >> 32 != a[st_inner].x >> 32
-                or a[i].x > a[st_inner].x + UInt64(Int(max_dist_inner))
-                or inner.count > cap_rmq_size
-            ):
-                if inner.contains(leaf_of[st_inner]):
-                    inner.erase(leaf_of[st_inner])
-                st_inner += 1
-        # The closed range (y - max_dist, INT32_MAX) .. (y, 0) of krmq's order.
-        var first = first_after(yi - max_dist)
-        var last = first_after(yi - 1) - 1
-        if last + 1 < n and leaf_y[last + 1] == yi and leaf_i[last + 1] == 0:
-            last += 1
-        var q = root.least(first, last)
-        if q >= 0:
-            var j = leaf_i[q]
-            var simple = comput_sc_simple(a[i], a[j], pen_gap, pen_skip)
-            var sc = f[j] + simple[0]
-            if simple[2] <= bw and sc > max_f:
-                max_f = sc
-                max_j = j
-            if not simple[1] and inner.count > 0 and yi > 0:
-                # The inner anchors nearest first, read in leaf order: what comput_sc_simple would give, its
-                # penalty worked out only where the score before it could beat the best.
-                var n_skip = 0
-                var xi = a[i].reference_end()
-                var leaf = inner.last_at_most(first_after(yi - 1) - 1)
-                while leaf >= 0:
-                    var yj = leaf_y[leaf]
-                    if yj < yi - max_dist_inner:
-                        break
-                    var dq = yi - yj
-                    var dr = xi - leaf_x[leaf]
-                    var dd = abs(dr - dq)
-                    if dd <= bw:
-                        var dg = min(dr, dq)
-                        var q_span = leaf_span[leaf]
-                        sc = leaf_f[leaf] + min(q_span, dg)
-                        if sc > max_f and (dd != 0 or dq > q_span):
-                            sc -= gap_penalty(dd, dg, pen_gap, pen_skip)
-                        if sc > max_f:
-                            max_f = sc
-                            max_j = leaf_i[leaf]
-                            if n_skip > 0:
-                                n_skip -= 1
-                        elif leaf_t[leaf] == Int32(i):
-                            n_skip += 1
-                            if n_skip > max_chn_skip:
-                                break
-                        if leaf_p[leaf] >= 0:
-                            leaf_t[leaf_p[leaf]] = Int32(i)
-                    leaf = inner.last_at_most(leaf - 1)
-        f[i] = max_f
-        p[i] = max_j
-        leaf_f[leaf_of[i]] = max_f
-        leaf_p[leaf_of[i]] = leaf_of[max_j] if max_j >= 0 else -1
-    var chains = chain_backtrack(f, p, t, min_cnt, min_sc, max_drop)
-    if len(chains[0]) == 0:
-        return ChainSet(List[Packed](), List[UInt64]())
-    return compact(chains[0], chains[1], a)
+    var space = ChainSpace()
+    var out_a = List[Packed]()
+    var out_u = List[UInt64]()
+    chain_rmq_into(
+        max_dist_in,
+        max_dist_inner_in,
+        bw,
+        max_chn_skip,
+        cap_rmq_size,
+        min_cnt,
+        min_sc,
+        pen_gap,
+        pen_skip,
+        a,
+        space,
+        out_a,
+        out_u,
+    )
+    return ChainSet(out_a^, out_u^)

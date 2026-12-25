@@ -8,6 +8,8 @@ and ends through the reusable WFA/A*PA workspace of `Aligner`.
 """
 
 from std.bit import count_leading_zeros, count_trailing_zeros
+from std.memory import unsafe_memset
+from std.sys import size_of
 
 from .cigar import CigarWriter, run_letter, run_length
 from .common import FIRST_SENTINEL, ImmSpan
@@ -17,7 +19,7 @@ from .gap_affine import KEPT_BYTES
 from .long_types import Seed
 from .modes import Alignment, Band, Costs, Mode, Ties
 from .penalties import penalties_of
-from .search_space import SearchSpace
+from .search_space import SearchSpace, SeededSpace
 
 comptime DEFAULT_MAX_GAP_WFA = 16384
 """Largest inter-anchor gap dimension sent to exact WFA; larger divergent bubbles emit D+I directly."""
@@ -200,17 +202,24 @@ def _common_suffix_len(
     return i
 
 
-def _q_rank(uniq: List[Int], val: Int) -> Int:
+@always_inline
+def _q_rank_ptr(uniq: ImmPointer[Int, _], m_q: Int, val: Int) -> Int:
     """Largest 1-based rank k with uniq[k - 1] <= val, or 0 if none."""
     var lo = 0
-    var hi = len(uniq)
+    var hi = m_q
     while lo < hi:
-        var mid = (lo + hi) // 2
-        if uniq[mid] <= val:
+        var mid = lo + ((hi - lo) >> 1)
+        if uniq[unsafe_offset=mid] <= val:
             lo = mid + 1
         else:
             hi = mid
     return lo
+
+
+@always_inline
+def _fill_bytes_int(p: MutPointer[Int, _], n: Int, byte_val: UInt8):
+    if n > 0:
+        unsafe_memset(p.unsafe_bitcast[UInt8](), byte_val, n * size_of[Int]())
 
 
 @always_inline
@@ -230,6 +239,12 @@ def _collect_verified_anchors(
     var rlen = len(reference)
     var qlen = len(query)
     var raw = List[_Anchor](capacity=len(seeds))
+    var is_sorted = True
+    var has_dup = False
+    var prev_r = 0
+    var prev_q = 0
+    var prev_span = 0
+    var has_prev = False
     for i in range(len(seeds)):
         var s = seeds[i]
         if s.reverse or s.span <= 0:
@@ -238,19 +253,34 @@ def _collect_verified_anchors(
             continue
         if not _exact_match(reference, query, s.reference, s.query, s.span):
             continue
+        if has_prev:
+            if s.reference < prev_r or (s.reference == prev_r and s.query < prev_q):
+                is_sorted = False
+            elif s.reference == prev_r and s.query == prev_q:
+                has_dup = True
+                if s.span > prev_span:
+                    is_sorted = False
+        prev_r = s.reference
+        prev_q = s.query
+        prev_span = s.span
+        has_prev = True
         raw.append(_Anchor(s.reference, s.query, s.span))
     var n = len(raw)
     if n == 0:
         return List[_Anchor]()
+    if is_sorted and not has_dup:
+        return raw^
 
-    def by_rq(a: _Anchor, b: _Anchor) -> Bool:
-        if a.r != b.r:
-            return a.r < b.r
-        if a.q != b.q:
-            return a.q < b.q
-        return a.span > b.span
+    if not is_sorted:
 
-    sort(Span(raw), by_rq)
+        def by_rq(a: _Anchor, b: _Anchor) -> Bool:
+            if a.r != b.r:
+                return a.r < b.r
+            if a.q != b.q:
+                return a.q < b.q
+            return a.span > b.span
+
+        sort(Span(raw), by_rq)
     var anchors = List[_Anchor](capacity=n)
     for a in raw:
         if len(anchors) > 0:
@@ -261,73 +291,76 @@ def _collect_verified_anchors(
     return anchors^
 
 
-def _fenwick_chain(
-    anchors: List[_Anchor],
-    costs: Costs,
-    is_infix: Bool,
-    max_cost: Int,
-) -> Tuple[List[Int], Int]:
-    """O(N log N) Fenwick-tree + bounded-window diagonal DP over sorted verified anchors. Returns `(pred, best_last)`.
-    """
+def _fenwick_dp[
+    packed: Bool
+](anchors: List[_Anchor], costs: Costs, is_infix: Bool, max_cost: Int, m_q: Int, mut scratch: SeededSpace,) -> Int:
+    """Runs the Fenwick + 64-anchor local-window DP using populated `scratch` rank/order buffers."""
     var n = len(anchors)
-    if n == 0:
-        return (List[Int](), -1)
+    scratch.bit_score.resize(unsafe_uninit_length=m_q + 1)
+    scratch.bit_idx.resize(unsafe_uninit_length=m_q + 1)
+    scratch.dp.resize(unsafe_uninit_length=n)
+    scratch.pred.resize(unsafe_uninit_length=n)
 
-    var q_coords = List[Int](capacity=n)
-    for i in range(n):
-        q_coords.append(anchors[i].q + anchors[i].span)
-    sort(Span(q_coords))
-    var uniq_q = List[Int](capacity=n)
-    for x in q_coords:
-        if len(uniq_q) == 0 or uniq_q[len(uniq_q) - 1] != x:
-            uniq_q.append(x)
-    var m_q = len(uniq_q)
+    var bsp = scratch.bit_score.unsafe_ptr()
+    var bip = scratch.bit_idx.unsafe_ptr()
+    var dpp = scratch.dp.unsafe_ptr()
+    var predp = scratch.pred.unsafe_ptr()
+    _fill_bytes_int(bsp, m_q + 1, 0)
+    _fill_bytes_int(bip, m_q + 1, 0xFF)
+    _fill_bytes_int(dpp, n, 0)
+    _fill_bytes_int(predp, n, 0xFF)
 
-    var bit_score = List[Int](length=m_q + 1, fill=0)
-    var bit_idx = List[Int](length=m_q + 1, fill=-1)
-    var by_rend = List[Tuple[Int, Int]](capacity=n)
-    for i in range(n):
-        by_rend.append((anchors[i].r + anchors[i].span, i))
+    var ap = anchors.unsafe_ptr()
+    var up = scratch.uniq_q.unsafe_ptr()
+    var qrkp = scratch.q_end_rank.unsafe_ptr()
+    var rkp = scratch.r_keys.unsafe_ptr()
+    var rpp = scratch.r_pairs.unsafe_ptr()
 
-    def by_first(a: Tuple[Int, Int], b: Tuple[Int, Int]) -> Bool:
-        return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1])
-
-    sort(Span(by_rend), by_first)
-
-    var dp = List[Int](length=n, fill=0)
-    var pred = List[Int](length=n, fill=-1)
     var pending = 0
     var best_score = 0
     var best_last = -1
 
     for i in range(n):
-        var ai = anchors[i]
-        while pending < n and by_rend[pending][0] <= ai.r:
-            var j = by_rend[pending][1]
-            if j < i and dp[j] > 0:
-                var rk = _q_rank(uniq_q, anchors[j].q + anchors[j].span)
-                var sc_j = dp[j]
-                while rk <= m_q:
-                    if sc_j > bit_score[rk]:
-                        bit_score[rk] = sc_j
-                        bit_idx[rk] = j
-                    rk += rk & -rk
+        var ai = ap[unsafe_offset=i]
+        while pending < n:
+            var pend_r: Int
+            var j: Int
+            comptime if packed:
+                var rkey = rkp[unsafe_offset=pending]
+                pend_r = rkey >> 32
+                j = rkey & 0xFFFFFFFF
+            else:
+                var rp = rpp[unsafe_offset=pending]
+                pend_r = rp[0]
+                j = rp[1]
+            if pend_r > ai.r:
+                break
+            if j < i:
+                var sc_j = dpp[unsafe_offset=j]
+                if sc_j > 0:
+                    var rk = qrkp[unsafe_offset=j]
+                    while rk <= m_q:
+                        if sc_j > bsp[unsafe_offset=rk]:
+                            bsp[unsafe_offset=rk] = sc_j
+                            bip[unsafe_offset=rk] = j
+                        rk += rk & -rk
             pending += 1
 
         var best = ai.span
         var best_p = -1
         # Global O(log N) Fenwick query for strictly non-overlapping SV jumps.
-        var qr = _q_rank(uniq_q, ai.q)
+        var qr = _q_rank_ptr(up, m_q, ai.q)
         var f_sc = 0
         var f_idx = -1
         var k = qr
         while k > 0:
-            if bit_score[k] > f_sc:
-                f_sc = bit_score[k]
-                f_idx = bit_idx[k]
+            var bk = bsp[unsafe_offset=k]
+            if bk > f_sc:
+                f_sc = bk
+                f_idx = bip[unsafe_offset=k]
             k -= k & -k
         if f_idx >= 0:
-            var af = anchors[f_idx]
+            var af = ap[unsafe_offset=f_idx]
             var f_dr = ai.r - (af.r + af.span)
             var f_dq = ai.q - (af.q + af.span)
             var f_ddiff = abs(f_dr - f_dq)
@@ -345,7 +378,7 @@ def _fenwick_chain(
         var lo = max(0, i - _CHAIN_WINDOW)
         var diag_i = ai.r - ai.q
         for j in range(i - 1, lo - 1, -1):
-            var aj = anchors[j]
+            var aj = ap[unsafe_offset=j]
             if aj.r >= ai.r or aj.q >= ai.q:
                 continue
             var dr = ai.r - aj.r
@@ -358,34 +391,122 @@ def _fenwick_chain(
             if ddiff > 0:
                 var base_pen = min(_SV_JUMP_PENALTY, 2 + (ddiff // 16) + 1)
                 pen = base_pen + (ddiff // 256 if is_infix else ddiff // 1024)
-            var cand = dp[j] + step - pen
+            var cand = dpp[unsafe_offset=j] + step - pen
             if cand > best:
                 best = cand
                 best_p = j
 
-        dp[i] = best
-        pred[i] = best_p
+        dpp[unsafe_offset=i] = best
+        predp[unsafe_offset=i] = best_p
         if best > best_score:
             best_score = best
             best_last = i
 
-    return (pred^, best_last)
+    return best_last
 
 
-def _merge_chain(anchors: List[_Anchor], pred: List[Int], best_last: Int) -> List[_Anchor]:
-    """Traces back from `best_last`, trims overlaps, and merges abutting same-diagonal match runs."""
+def _fenwick_chain(
+    anchors: List[_Anchor],
+    costs: Costs,
+    is_infix: Bool,
+    max_cost: Int,
+    mut scratch: SeededSpace,
+) -> Int:
+    """O(N log N) Fenwick-tree + bounded-window diagonal DP over sorted verified anchors.
+
+    Reuses `scratch` buffers, stores predecessor indices in `scratch.pred`, and returns `best_last` (-1 if empty).
+    """
+    var n = len(anchors)
+    if n == 0:
+        return -1
+
+    var ap = anchors.unsafe_ptr()
+    var can_pack = size_of[Int]() == 8 and n < (1 << 31)
+    if can_pack:
+        scratch.q_keys.resize(unsafe_uninit_length=n)
+        scratch.r_keys.resize(unsafe_uninit_length=n)
+        var qkp = scratch.q_keys.unsafe_ptr()
+        var rkp = scratch.r_keys.unsafe_ptr()
+        var or_ends = 0
+        for i in range(n):
+            var a = ap[unsafe_offset=i]
+            var re = a.r + a.span
+            var qe = a.q + a.span
+            or_ends |= re | qe
+            qkp[unsafe_offset=i] = (qe << 32) | i
+            rkp[unsafe_offset=i] = (re << 32) | i
+        if or_ends < 0 or or_ends >= (1 << 31):
+            can_pack = False
+
+    scratch.uniq_q.resize(unsafe_uninit_length=n)
+    scratch.q_end_rank.resize(unsafe_uninit_length=n)
+    var up = scratch.uniq_q.unsafe_ptr()
+    var qrkp = scratch.q_end_rank.unsafe_ptr()
+    var m_q = 0
+
+    if can_pack:
+        sort(Span(scratch.q_keys))
+        sort(Span(scratch.r_keys))
+        var qkp = scratch.q_keys.unsafe_ptr()
+        var prev_q = -1
+        for t in range(n):
+            var key = qkp[unsafe_offset=t]
+            var qe = key >> 32
+            var orig_i = key & 0xFFFFFFFF
+            if m_q == 0 or qe != prev_q:
+                up[unsafe_offset=m_q] = qe
+                prev_q = qe
+                m_q += 1
+            qrkp[unsafe_offset=orig_i] = m_q
+        return _fenwick_dp[True](anchors, costs, is_infix, max_cost, m_q, scratch)
+
+    # Fallback for >2 Gbp coordinates or >=2^31 anchors.
+    scratch.q_pairs.clear()
+    scratch.r_pairs.clear()
+    scratch.q_pairs.reserve(n)
+    scratch.r_pairs.reserve(n)
+    for i in range(n):
+        var a = ap[unsafe_offset=i]
+        scratch.q_pairs.append((a.q + a.span, i))
+        scratch.r_pairs.append((a.r + a.span, i))
+
+    def by_first(a: Tuple[Int, Int], b: Tuple[Int, Int]) -> Bool:
+        return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1])
+
+    sort(Span(scratch.q_pairs), by_first)
+    sort(Span(scratch.r_pairs), by_first)
+    var qpp = scratch.q_pairs.unsafe_ptr()
+    var prev_q = -1
+    for t in range(n):
+        var pair = qpp[unsafe_offset=t]
+        var qe = pair[0]
+        var orig_i = pair[1]
+        if m_q == 0 or qe != prev_q:
+            up[unsafe_offset=m_q] = qe
+            prev_q = qe
+            m_q += 1
+        qrkp[unsafe_offset=orig_i] = m_q
+    return _fenwick_dp[False](anchors, costs, is_infix, max_cost, m_q, scratch)
+
+
+def _merge_chain(anchors: List[_Anchor], mut scratch: SeededSpace, best_last: Int) -> List[_Anchor]:
+    """Traces back from `best_last` via `scratch.pred`/`scratch.rev_idx`, trims overlaps, and merges abutting runs."""
     if best_last < 0:
         return List[_Anchor]()
 
-    var rev_chain = List[_Anchor]()
+    scratch.rev_idx.clear()
+    var ap = anchors.unsafe_ptr()
+    var pp = scratch.pred.unsafe_ptr()
     var cur = best_last
     while cur >= 0:
-        rev_chain.append(anchors[cur])
-        cur = pred[cur]
+        scratch.rev_idx.append(cur)
+        cur = pp[unsafe_offset=cur]
 
-    var out = List[_Anchor](capacity=len(rev_chain))
-    for k in range(len(rev_chain) - 1, -1, -1):
-        var a = rev_chain[k]
+    var m = len(scratch.rev_idx)
+    var rp = scratch.rev_idx.unsafe_ptr()
+    var out = List[_Anchor](capacity=m)
+    for k in range(m - 1, -1, -1):
+        var a = ap[unsafe_offset=rp[unsafe_offset=k]]
         if len(out) > 0:
             var last = out[len(out) - 1]
             var r_end = last.r + last.span
@@ -582,8 +703,8 @@ def seeded_align_impl(
 
     var is_infix = mode == Mode.INFIX
     var anchors = _collect_verified_anchors(reference, query, seeds)
-    var chained = _fenwick_chain(anchors, costs, is_infix, max_cost)
-    var chain = _merge_chain(anchors, chained[0], chained[1])
+    var best_last = _fenwick_chain(anchors, costs, is_infix, max_cost, space.seeded)
+    var chain = _merge_chain(anchors, space.seeded, best_last)
     if len(chain) == 0:
         var found = aligned_within(reference, query, costs, mode, band, cap, ties, eqx, max_cells, space, runs)
         return optional(found^)

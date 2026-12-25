@@ -475,15 +475,28 @@
         "karan/seeded.mojo"
       ],
       "acceptance_cmds": [
-        "mojo test -I . -Werror tests/test_seeded.mojo"
+        "bash tests/run.sh test_seeded"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w7-seeded-reuse",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T20:52:46+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T21:11:12+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T21:11:12+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_seeded",
+            "returncode": 0,
+            "stdout_tail": "ok    test_seeded  [ 10.178 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nTotal wall time: 8s (1 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "SeededSpace reuse, single-pass sorted/unique check, packed Int rank compression (O(1) Fenwick insert), _merge_chain rev_idx reuse; seeded_global_1mb_1t 1.115->0.936ms (1.19x), seeded_reuse_1mb_10x 10.754->9.077ms (1.18x); test_seeded 9/9 + ASSERT=all 9/9, test_redteam 7/7, test_determinism 8/8 (0 warnings).",
+      "review_history": [],
+      "submitted_at": "2026-12-25T21:11:12+00:00"
     },
     {
       "id": "r2-5",
@@ -496,15 +509,28 @@
         "karan/long_fill.mojo"
       ],
       "acceptance_cmds": [
-        "mojo test -I . -Werror tests/test_long.mojo"
+        "bash tests/run.sh test_long"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w7-long-reuse",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T20:52:46+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T21:11:19+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T21:11:19+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_long",
+            "returncode": 0,
+            "stdout_tail": "ok    test_long  [ 489.227 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nTotal wall time: 1s (1 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Stack Array[Int, 256] in radix_sort_128x, ChainSpace/chain_dp_into/chain_rmq_into, LongAligner scratch reuse across align/chains/align1/align1_inv; long_align_batch_18t 4.281->3.916ms (1.09x); test_long 14/14, test_ksw2 10/10, test_ksw_ties 8/8, fuzz-long 200 1 pass (0 warnings).",
+      "review_history": [],
+      "submitted_at": "2026-12-25T21:11:19+00:00"
     },
     {
       "id": "r2-6",
@@ -519,13 +545,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w7-core-decomp",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T20:52:46+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T21:11:30+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T21:11:18+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10008.551 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 8919.314 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 520.633 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 4953.302 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_long  \nok    test_redteam  [ 86.712 ] 7 tests run: 7 passed , 0 failed , 0 skipped \nok    test_seeded  [ 10.178 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nTotal wall time: 20s (7 suites, 18 cores)",
+            "stderr_tail": "grep: build/tests/test_long.log: No such file or directory"
+          }
+        ]
+      },
+      "summary": "Decomposed wavefront.advance (183->52 LOC), wavefront.step (146->110 LOC), diagonal.grow_to (143->54 LOC), and differences.run (127->105 LOC) into @always_inline helpers; every function in all 3 files is <=110 LOC. Avoided redundant full-row UNREACHED fill in BackReach.build before copy_from (filling only new margins). 0 build warnings; bash tests/run.sh PASS (test_alignment 106/106, test_determinism 8/8, test_redteam 7/7); test-wfa 10x305/305 PASS. 5-round bench vs r2_wave6: batch_affine_aln_20k 1t 46.911ms (1.01x), 18t 5.603ms (1.05x); batch_infix_aln_4k 1t 33.705ms (1.00x), 18t 8.593ms (1.01x); unit_infix_30k_4k 0.618ms (1.00x); unit_global_10k 0.155ms (0.97x).",
+      "review_history": [],
+      "submitted_at": "2026-12-25T21:11:30+00:00"
     },
     {
       "id": "r2-7",

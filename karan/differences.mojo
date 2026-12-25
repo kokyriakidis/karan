@@ -181,6 +181,44 @@ def traced[
     return cost
 
 
+@always_inline
+def _difference_flag[
+    value: DType, WIDTH: Int, two: Bool
+](
+    equal: SIMD[DType.bool, WIDTH],
+    substituted: SIMD[value, WIDTH],
+    cost: SIMD[value, WIDTH],
+    deletion: SIMD[value, WIDTH],
+    insertion: SIMD[value, WIDTH],
+    deletion2: SIMD[value, WIDTH],
+    insertion2: SIMD[value, WIDTH],
+    extended_deletion: SIMD[value, WIDTH],
+    extended_insertion: SIMD[value, WIDTH],
+    extended_deletion2: SIMD[value, WIDTH],
+    extended_insertion2: SIMD[value, WIDTH],
+    opened_deletion: SIMD[value, WIDTH],
+    opened_insertion: SIMD[value, WIDTH],
+    opened_deletion2: SIMD[value, WIDTH],
+    opened_insertion2: SIMD[value, WIDTH],
+) -> SIMD[DType.uint8, WIDTH]:
+    """The wavefront-priority backtrace flag and gap-extension bits for one diagonal lane group."""
+    comptime Flags = SIMD[DType.uint8, WIDTH]
+    # The lowest priority first, each source as cheap as the cell taking over from the last.
+    var flag = insertion.eq(cost).select(Flags(UInt8(SECOND_GAP)), Flags(UInt8(ALIGNED)))
+    comptime if two:
+        flag = insertion2.eq(cost).select(Flags(UInt8(SECOND_INSERTION)), flag)
+    flag = deletion.eq(cost).select(Flags(UInt8(FIRST_GAP)), flag)
+    comptime if two:
+        flag = deletion2.eq(cost).select(Flags(UInt8(SECOND_DELETION)), flag)
+    flag = (~equal & substituted.eq(cost)).select(Flags(UInt8(ALIGNED)), flag)
+    flag |= extended_deletion.le(opened_deletion).select(Flags(layer_bit(FIRST_GAP)), Flags(0))
+    flag |= extended_insertion.le(opened_insertion).select(Flags(layer_bit(SECOND_GAP)), Flags(0))
+    comptime if two:
+        flag |= extended_deletion2.le(opened_deletion2).select(Flags(layer_bit(SECOND_DELETION)), Flags(0))
+        flag |= extended_insertion2.le(opened_insertion2).select(Flags(layer_bit(SECOND_INSERTION)), Flags(0))
+    return flag
+
+
 struct DifferenceSweep[value: DType, pieces: Int](Movable):
     """A pair's sweep in differences (see the module's notes): its letters, laid out for a diagonal's lanes,
     the costs as lanes, and one anti-diagonal of every layer, a cell at its row, which each diagonal's sweep
@@ -245,6 +283,37 @@ struct DifferenceSweep[value: DType, pieces: Int](Movable):
                 count=self.rows + 1,
             )
 
+    @always_inline
+    def _write_borders(
+        mut self, diagonal: Int, delete_open: Int, insert_open: Int, delete_open2: Int, insert_open2: Int
+    ):
+        """Restores row-zero and column-zero borders after a diagonal's spare lanes may have run over them."""
+        comptime Value = Self.Value
+        comptime two = Self.pieces == 2
+        var span = self.span
+        var cells = self.cells.unsafe_ptr()
+        # Row zero's cell is at index zero: an insertion of every column so far, no deletion run reaching it.
+        if diagonal <= self.columns:
+            cells[unsafe_offset=Self.LEFT * span] = Value(
+                gap_cost[Self.pieces](self.penalties, diagonal, False)
+                - gap_cost[Self.pieces](self.penalties, diagonal - 1, False)
+            )
+            cells[unsafe_offset=Self.DELETES * span] = Value(delete_open + 1)
+            comptime if two:
+                cells[unsafe_offset=(Self.DELETES + 2) * span] = Value(delete_open2 + 1)
+        # Column zero's is at its row: a deletion of every row so far, no insertion run reaching it.
+        if diagonal <= self.rows:
+            cells[unsafe_offset=Self.UP * span + diagonal] = Value(
+                gap_cost[Self.pieces](self.penalties, diagonal, True)
+                - gap_cost[Self.pieces](self.penalties, diagonal - 1, True)
+            )
+            cells[unsafe_offset=(Self.DELETES + 1) * span + diagonal] = Value(insert_open + 1)
+            comptime if two:
+                cells[unsafe_offset=(Self.DELETES + 3) * span + diagonal] = Value(insert_open2 + 1)
+        # The last row's cell on this diagonal, `(rows, diagonal - rows)`.
+        if diagonal > self.rows:
+            self.total += Int(cells[unsafe_offset=Self.LEFT * span + self.rows])
+
     def run[record: Bool](mut self, start: Int, end: Int, mut flags: List[UInt8]):
         """Sweeps diagonals `start ..= end`, the last swept `start - 1`; with `record`, each interior cell's flag
         in `flags`, anti-diagonal after anti-diagonal, each by row, from diagonal `start`'s first.
@@ -257,7 +326,6 @@ struct DifferenceSweep[value: DType, pieces: Int](Movable):
         comptime WIDTH = Self.WIDTH
         comptime Lanes = Self.Lanes
         comptime Value = Self.Value
-        comptime Flags = SIMD[DType.uint8, WIDTH]
         comptime two = Self.pieces == 2
         var rows = self.rows
         var columns = self.columns
@@ -281,9 +349,9 @@ struct DifferenceSweep[value: DType, pieces: Int](Movable):
         var insertion_extension2 = Lanes(Value(penalties.extension2 if two else 0))
         var nothing = Lanes(0)
 
-        var down_letters = self.down.unsafe_ptr()
-        var across_letters = self.across.unsafe_ptr()
-        var cells = self.cells.unsafe_ptr()
+        var down_letters = self.down.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        var across_letters = self.across.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        var cells = self.cells.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var up_cells = cells.unsafe_offset(Self.UP * span)
         var left_cells = cells.unsafe_offset(Self.LEFT * span)
         var delete_cells = cells.unsafe_offset(Self.DELETES * span)
@@ -330,48 +398,27 @@ struct DifferenceSweep[value: DType, pieces: Int](Movable):
                 delete_cells.unsafe_offset(row).unsafe_store(deletion - cost + deletion_extension)
                 insert_cells.unsafe_offset(row).unsafe_store(insertion - cost + insertion_extension)
                 comptime if record:
-                    # The lowest priority first, each source as cheap as the cell taking over from the last.
-                    var flag = insertion.eq(cost).select(Flags(UInt8(SECOND_GAP)), Flags(UInt8(ALIGNED)))
-                    comptime if two:
-                        flag = insertion2.eq(cost).select(Flags(UInt8(SECOND_INSERTION)), flag)
-                    flag = deletion.eq(cost).select(Flags(UInt8(FIRST_GAP)), flag)
-                    comptime if two:
-                        flag = deletion2.eq(cost).select(Flags(UInt8(SECOND_DELETION)), flag)
-                    flag = (~equal & substituted.eq(cost)).select(Flags(UInt8(ALIGNED)), flag)
-                    flag |= extended_deletion.le(opened_deletion).select(Flags(layer_bit(FIRST_GAP)), Flags(0))
-                    flag |= extended_insertion.le(opened_insertion).select(Flags(layer_bit(SECOND_GAP)), Flags(0))
-                    comptime if two:
-                        flag |= extended_deletion2.le(opened_deletion2).select(
-                            Flags(layer_bit(SECOND_DELETION)), Flags(0)
-                        )
-                        flag |= extended_insertion2.le(opened_insertion2).select(
-                            Flags(layer_bit(SECOND_INSERTION)), Flags(0)
-                        )
+                    var flag = _difference_flag[Self.value, WIDTH, two](
+                        equal,
+                        substituted,
+                        cost,
+                        deletion,
+                        insertion,
+                        deletion2,
+                        insertion2,
+                        extended_deletion,
+                        extended_insertion,
+                        extended_deletion2,
+                        extended_insertion2,
+                        opened_deletion,
+                        opened_insertion,
+                        opened_deletion2,
+                        opened_insertion2,
+                    )
                     flag_cells.unsafe_offset(written + row - low).unsafe_store(flag)
                 row -= WIDTH
             written += max(high - low + 1, 0)
-            # The borders, written after the step's spare lanes may have run over them. Row zero's cell is at
-            # index zero: an insertion of every column so far, no deletion run reaching it. Column zero's is at
-            # its row: a deletion of every row so far, no insertion run reaching it.
-            if diagonal <= columns:
-                left_cells[unsafe_offset=0] = Value(
-                    gap_cost[Self.pieces](penalties, diagonal, False)
-                    - gap_cost[Self.pieces](penalties, diagonal - 1, False)
-                )
-                delete_cells[unsafe_offset=0] = Value(delete_open + 1)
-                comptime if two:
-                    delete2_cells[unsafe_offset=0] = Value(delete_open2 + 1)
-            if diagonal <= rows:
-                up_cells[unsafe_offset=diagonal] = Value(
-                    gap_cost[Self.pieces](penalties, diagonal, True)
-                    - gap_cost[Self.pieces](penalties, diagonal - 1, True)
-                )
-                insert_cells[unsafe_offset=diagonal] = Value(insert_open + 1)
-                comptime if two:
-                    insert2_cells[unsafe_offset=diagonal] = Value(insert_open2 + 1)
-            # The last row's cell on this diagonal, `(rows, diagonal - rows)`.
-            if diagonal > rows:
-                self.total += Int(left_cells[unsafe_offset=rows])
+            self._write_borders(diagonal, delete_open, insert_open, delete_open2, insert_open2)
 
 
 struct Walk(Movable):

@@ -42,9 +42,17 @@ minimap2 is looked up by name:
 
 from std.atomic import Atomic
 
-from .chaining import SEED_TANDEM, ChainSet, Packed, chain_dp, chain_rmq, radix_sort_128x
+from .chaining import (
+    SEED_TANDEM,
+    ChainSet,
+    ChainSpace,
+    Packed,
+    chain_dp_into,
+    chain_rmq_into,
+    radix_sort_128x,
+)
 from .ksw2 import KswBuffers, KswResult
-from .long_fill import align1, align1_inv, gen_mat
+from .long_fill import align1, align1_inv, gen_mat_into
 from .common import next_share, spread, thread_count
 from .errors import AlignmentError, ErrorKind
 from .long_regions import (
@@ -79,18 +87,18 @@ from .long_types import (
 )
 
 
-def trace_chains(stage: StaticString, chains: ChainSet):
+def trace_chains(stage: StaticString, a: List[Packed], u: List[UInt64]):
     """Each chain's trace line: its score, anchors, strand and its first and last anchors' ends (reference, query on
     the chain's strand)."""
     comptime if LONG_TRACE:
         var k = 0
-        for index in range(len(chains.u)):
-            var count = Int(chains.u[index] & 0xFFFFFFFF)
-            var first = chains.a[k]
-            var last = chains.a[k + count - 1]
+        for index in range(len(u)):
+            var count = Int(u[index] & 0xFFFFFFFF)
+            var first = a[k]
+            var last = a[k + count - 1]
             trace(
                 String(
-                    t"{stage}\tchain={index}\tscore={Int(chains.u[index] >> 32)}\tcnt={count}\t"
+                    t"{stage}\tchain={index}\tscore={Int(u[index] >> 32)}\tcnt={count}\t"
                     t"{'-' if first.reverse() else '+'}\tfirst={first.reference_end()},{first.query_end()}\t"
                     t"last={last.reference_end()},{last.query_end()}"
                 )
@@ -106,19 +114,36 @@ def chain_seeds(
     name_hash: UInt32,
     mut regs: List[Region],
     mut a: List[Packed],
+    mut chains_u: List[UInt64],
+    mut input_order: List[Tuple[Int, Int, Int]],
+    mut packed: List[Packed],
+    mut mini: List[UInt64],
+    mut mini_pos: List[UInt64],
+    mut chain_space: ChainSpace,
 ):
     """Minimap2's `mm_map_frag` up to its alignment: the seeds chained, re-chained across long gaps, the chains
     ranked, primaries chosen, and secondaries on the other strand filtered by divergence."""
+    regs.clear()
+    a.clear()
+    chains_u.clear()
+    input_order.clear()
+    packed.clear()
+    mini.clear()
+    mini_pos.clear()
+    var n_seeds = len(seeds)
     # collect_seed_hits' input: the query's minimizers by position, each one's hits in the index's order, by
     # reference position; then minimap2's radix sort by x, which orders equal ones its own way.
-    var input_order = List[Tuple[Int, Int, Int]](capacity=len(seeds))
-    for index in range(len(seeds)):
-        input_order.append((seeds[index].query, seeds[index].reference, index))
+    input_order.resize(unsafe_uninit_length=n_seeds)
+    var order_ptr = input_order.unsafe_ptr()
+    for index in range(n_seeds):
+        order_ptr[unsafe_offset=index] = (seeds[index].query, seeds[index].reference, index)
     sort(Span(input_order))
-    var packed = List[Packed](capacity=len(seeds))
-    var mini = List[UInt64](capacity=len(seeds))
-    for entry in input_order:
-        var s = seeds[entry[2]]
+    packed.resize(unsafe_uninit_length=n_seeds)
+    mini.resize(unsafe_uninit_length=n_seeds)
+    var packed_ptr = packed.unsafe_ptr()
+    var mini_ptr = mini.unsafe_ptr()
+    for i in range(n_seeds):
+        var s = seeds[order_ptr[unsafe_offset=i][2]]
         var span = UInt64(s.span & 0xFF)
         var x = UInt64(s.reference + s.span - 1)
         var y = span << 32
@@ -129,11 +154,10 @@ def chain_seeds(
             y |= UInt64(s.query + s.span - 1)
         if s.tandem:
             y |= SEED_TANDEM
-        packed.append(Packed(x, y))
-        mini.append(span << 32 | UInt64(s.query + s.span - 1))
+        packed_ptr[unsafe_offset=i] = Packed(x, y)
+        mini_ptr[unsafe_offset=i] = span << 32 | UInt64(s.query + s.span - 1)
 
     radix_sort_128x(packed)
-    a = packed^
 
     # The query's seeded minimizers, by position, once each (mm_collect_matches' mini_pos).
     def by_pos(left: UInt64, right: UInt64) -> Bool:
@@ -142,7 +166,7 @@ def chain_seeds(
         )
 
     sort(Span(mini), by_pos)
-    var mini_pos = List[UInt64](capacity=len(mini))
+    mini_pos.reserve(n_seeds)
     for value in mini:
         if len(mini_pos) == 0 or (mini_pos[len(mini_pos) - 1] & 0xFFFFFFFF) != (value & 0xFFFFFFFF):
             mini_pos.append(value)
@@ -150,9 +174,8 @@ def chain_seeds(
     var pen_gap = Float32(Float64(preset.chain_gap_scale) * 0.01 * Float64(preset.k))
     var pen_skip = Float32(Float64(preset.chain_skip_scale) * 0.01 * Float64(preset.k))
     var max_chain_gap_ref = preset.max_gap_ref if preset.max_gap_ref > 0 else preset.max_gap
-    var chains: ChainSet
     if preset.rmq:
-        chains = chain_rmq(
+        chain_rmq_into(
             Int32(preset.max_gap),
             Int32(preset.rmq_inner_dist),
             Int32(preset.bw),
@@ -162,10 +185,14 @@ def chain_seeds(
             Int32(preset.min_chain_score),
             pen_gap,
             pen_skip,
+            packed,
+            chain_space,
             a,
+            chains_u,
         )
+        trace_chains("mg_lchain_rmq", a, chains_u)
     else:
-        chains = chain_dp(
+        chain_dp_into(
             Int32(max_chain_gap_ref),
             Int32(preset.max_gap),
             Int32(preset.bw),
@@ -175,18 +202,19 @@ def chain_seeds(
             Int32(preset.min_chain_score),
             pen_gap,
             pen_skip,
+            packed,
+            chain_space,
             a,
+            chains_u,
         )
-    if preset.rmq:
-        trace_chains("mg_lchain_rmq", chains)
-    else:
-        trace_chains("mg_lchain_dp", chains)
-    if preset.bw_long > preset.bw and preset.long_join and len(chains.u) > 1:
-        var st = Int(chains.a[0].query_end())
-        var en = Int(chains.a[Int(chains.u[0] & 0xFFFFFFFF) - 1].query_end())
+        trace_chains("mg_lchain_dp", a, chains_u)
+    if preset.bw_long > preset.bw and preset.long_join and len(chains_u) > 1:
+        var st = Int(a[0].query_end())
+        var en = Int(a[Int(chains_u[0] & 0xFFFFFFFF) - 1].query_end())
         if qlen - (en - st) > preset.rmq_rescue_size or Float32(en - st) > Float32(qlen) * preset.rmq_rescue_ratio:
-            radix_sort_128x(chains.a)
-            chains = chain_rmq(
+            radix_sort_128x(a)
+            # Reuse `packed` as the destination so input `a` and output never alias.
+            chain_rmq_into(
                 Int32(preset.max_gap),
                 Int32(preset.rmq_inner_dist),
                 Int32(preset.bw_long),
@@ -196,10 +224,19 @@ def chain_seeds(
                 Int32(preset.min_chain_score),
                 pen_gap,
                 pen_skip,
-                chains.a,
+                a,
+                chain_space,
+                packed,
+                chains_u,
             )
-            trace_chains("long_join", chains)
+            swap(a, packed)
+            trace_chains("long_join", a, chains_u)
     var hash = wang32(name_hash ^ (wang32(UInt32(qlen)) + wang32(11)))
+    var tmp_a = List[Packed]()
+    var tmp_u = List[UInt64]()
+    swap(tmp_a, a)
+    swap(tmp_u, chains_u)
+    var chains = ChainSet(tmp_a^, tmp_u^)
     regs = gen_regs(hash, qlen, chains)
     trace_regions("mm_gen_regs", regs)
     set_parent(regs, preset.mask_level, preset.mask_len, preset.match_score * 2 + preset.mismatch)
@@ -207,7 +244,8 @@ def chain_seeds(
     est_err(qlen, reference_length, regs, chains.a, mini_pos)
     filter_strand_retained(regs)
     trace_regions("mm_filter_strand_retained", regs)
-    a = chains^.anchors()
+    swap(a, chains.a)
+    swap(chains_u, chains.u)
 
 
 struct LongAligner(Movable):
@@ -226,13 +264,56 @@ struct LongAligner(Movable):
 
     var buf: KswBuffers
     var ez: KswResult
+    var regs: List[Region]
+    var a: List[Packed]
+    var chains_u: List[UInt64]
+    var qseq0: List[UInt8]
+    var by_start: List[Tuple[Int, Int]]
+    var squeezed: List[Packed]
+    var input_order: List[Tuple[Int, Int, Int]]
+    var packed: List[Packed]
+    var mini: List[UInt64]
+    var mini_pos: List[UInt64]
+    var chain_space: ChainSpace
+    var qrev: List[UInt8]
+    var trev: List[UInt8]
+    var mat: List[Int8]
 
     def __init__(out self):
         self.buf = KswBuffers()
         self.ez = KswResult()
+        self.regs = List[Region]()
+        self.a = List[Packed]()
+        self.chains_u = List[UInt64]()
+        self.qseq0 = List[UInt8]()
+        self.by_start = List[Tuple[Int, Int]]()
+        self.squeezed = List[Packed]()
+        self.input_order = List[Tuple[Int, Int, Int]]()
+        self.packed = List[Packed]()
+        self.mini = List[UInt64]()
+        self.mini_pos = List[UInt64]()
+        self.chain_space = ChainSpace()
+        self.qrev = List[UInt8]()
+        self.trev = List[UInt8]()
+        self.mat = List[Int8]()
+
+    def _clear_scratch(mut self):
+        """Clear all per-query scratch lists while keeping their allocations."""
+        self.regs.clear()
+        self.a.clear()
+        self.chains_u.clear()
+        self.qseq0.clear()
+        self.by_start.clear()
+        self.squeezed.clear()
+        self.input_order.clear()
+        self.packed.clear()
+        self.mini.clear()
+        self.mini_pos.clear()
+        self.qrev.clear()
+        self.trev.clear()
 
     def chains(
-        self,
+        mut self,
         reference_length: Int,
         query_length: Int,
         seeds: ImmSpan[Seed, _],
@@ -242,15 +323,28 @@ struct LongAligner(Movable):
         """The chains minimap2 would go on to align, best first, without aligning them: the seeds chained and
         re-chained, primaries and secondaries chosen. Raises as `align` does, on the preset or a seed past either
         length."""
+        self._clear_scratch()
         preset.check()
         check_seeds(reference_length, query_length, seeds)
-        var regs = List[Region]()
-        var a = List[Packed]()
         if query_length == 0 or reference_length == 0 or len(seeds) == 0:
             return List[LongChain]()
-        chain_seeds(reference_length, query_length, seeds, preset, name_hash, regs, a)
-        var out = List[LongChain](capacity=len(regs))
-        for r in regs:
+        chain_seeds(
+            reference_length,
+            query_length,
+            seeds,
+            preset,
+            name_hash,
+            self.regs,
+            self.a,
+            self.chains_u,
+            self.input_order,
+            self.packed,
+            self.mini,
+            self.mini_pos,
+            self.chain_space,
+        )
+        var out = List[LongChain](capacity=len(self.regs))
+        for r in self.regs:
             out.append(LongChain(r.qs, r.qe, r.rs, r.re, r.rev, r.score, r.cnt, r.id == r.parent))
         return out^
 
@@ -272,6 +366,7 @@ struct LongAligner(Movable):
         Raises an `AlignmentError` on a preset minimap2 refuses (`LongPreset.check`), a sequence longer than
         2^31 - 1 letters, a seed outside 1 to 255 letters inside both sequences, or a byte other than the codes 0 to 4
         in the query or in the stretch of the reference an alignment reads."""
+        self._clear_scratch()
         preset.check()
         check_inputs(len(reference), query, seeds)
         var qlen = len(query)
@@ -280,58 +375,98 @@ struct LongAligner(Movable):
             trace(String(t"query\tqlen={qlen}\treference={len(reference)}\tseeds={len(seeds)}\tname_hash={name_hash}"))
         if qlen == 0 or len(reference) == 0 or len(seeds) == 0:
             return out^
-        var regs = List[Region]()
-        var a = List[Packed]()
-        chain_seeds(len(reference), qlen, seeds, preset, name_hash, regs, a)
-        if len(regs) == 0:
+        chain_seeds(
+            len(reference),
+            qlen,
+            seeds,
+            preset,
+            name_hash,
+            self.regs,
+            self.a,
+            self.chains_u,
+            self.input_order,
+            self.packed,
+            self.mini,
+            self.mini_pos,
+            self.chain_space,
+        )
+        if len(self.regs) == 0:
             return out^
         # The query's two strands, the reverse complement after the forward.
-        var qseq0 = List[UInt8](capacity=2 * qlen)
+        self.qseq0.resize(unsafe_uninit_length=2 * qlen)
+        var qseq0_ptr = self.qseq0.unsafe_ptr()
         for index in range(qlen):
-            qseq0.append(query[index])
-        for index in range(qlen - 1, -1, -1):
-            var c = query[index]
-            qseq0.append(3 - c if c < 4 else 4)
-        var mat = gen_mat(preset.match_score, preset.mismatch, preset.ambiguous)
+            qseq0_ptr[unsafe_offset=index] = query[index]
+        for index in range(qlen):
+            var c = query[qlen - 1 - index]
+            qseq0_ptr[unsafe_offset=qlen + index] = 3 - c if c < 4 else 4
+        gen_mat_into(preset.match_score, preset.mismatch, preset.ambiguous, self.mat)
 
         # mm_squeeze_a: the regions' anchors laid one after another in the order of their starts.
-        var by_start = List[Tuple[Int, Int]](capacity=len(regs))
-        for index in range(len(regs)):
-            by_start.append((regs[index].as_, index))
+        var n_regs = len(self.regs)
+        self.by_start.resize(unsafe_uninit_length=n_regs)
+        var by_start_ptr = self.by_start.unsafe_ptr()
+        for index in range(n_regs):
+            by_start_ptr[unsafe_offset=index] = (self.regs[index].as_, index)
 
-        sort(Span(by_start))
-        var squeezed = List[Packed](capacity=len(a))
-        for entry in by_start:
-            var start = len(squeezed)
-            for index in range(regs[entry[1]].as_, regs[entry[1]].as_ + regs[entry[1]].cnt):
-                squeezed.append(a[index])
-            regs[entry[1]].as_ = start
-        a = squeezed^
+        sort(Span(self.by_start))
+        self.squeezed.clear()
+        self.squeezed.reserve(len(self.a))
+        for entry in self.by_start:
+            var start = len(self.squeezed)
+            for index in range(self.regs[entry[1]].as_, self.regs[entry[1]].as_ + self.regs[entry[1]].cnt):
+                self.squeezed.append(self.a[index])
+            self.regs[entry[1]].as_ = start
+        swap(self.a, self.squeezed)
 
         var i = 0
-        while i < len(regs):
-            var r2 = align1(self.buf, self.ez, preset, reference, Span(qseq0), qlen, regs[i], a, mat)
+        while i < len(self.regs):
+            var r2 = align1(
+                self.buf,
+                self.ez,
+                preset,
+                reference,
+                Span(self.qseq0),
+                qlen,
+                self.regs[i],
+                self.a,
+                self.mat,
+                self.qrev,
+                self.trev,
+            )
             if r2.cnt > 0:
-                regs.insert(i + 1, r2^)
-            if i > 0 and regs[i].split_inv and preset.inversions:
-                var inv = align1_inv(self.buf, self.ez, preset, reference, Span(qseq0), qlen, regs[i - 1], regs[i], mat)
+                self.regs.insert(i + 1, r2^)
+            if i > 0 and self.regs[i].split_inv and preset.inversions:
+                var inv = align1_inv(
+                    self.buf,
+                    self.ez,
+                    preset,
+                    reference,
+                    Span(self.qseq0),
+                    qlen,
+                    self.regs[i - 1],
+                    self.regs[i],
+                    self.mat,
+                    self.qrev,
+                    self.trev,
+                )
                 if inv:
-                    regs.insert(i + 1, inv.take())
+                    self.regs.insert(i + 1, inv.take())
                     i += 1
             i += 1
-        trace_regions("mm_align1", regs)
-        filter_regs(regs, preset, qlen)
+        trace_regions("mm_align1", self.regs)
+        filter_regs(self.regs, preset, qlen)
         if qlen >= preset.rank_min_len:
-            update_dp_max(qlen, regs, preset.rank_frac, preset.match_score, preset.mismatch)
-            trace_regions("mm_update_dp_max", regs)
-            filter_regs(regs, preset, qlen)
-        hit_sort(regs)
-        set_parent(regs, preset.mask_level, preset.mask_len, preset.match_score * 2 + preset.mismatch)
-        select_sub(regs, preset.pri_ratio, preset.k * 2, preset.best_n, False, Int(Float64(preset.max_gap) * 0.8))
-        _ = set_sam_pri(regs)
-        set_mapq(regs, preset.min_chain_score, preset.match_score, repeat_length)
-        trace_regions("mm_set_mapq", regs)
-        for r in regs:
+            update_dp_max(qlen, self.regs, preset.rank_frac, preset.match_score, preset.mismatch)
+            trace_regions("mm_update_dp_max", self.regs)
+            filter_regs(self.regs, preset, qlen)
+        hit_sort(self.regs)
+        set_parent(self.regs, preset.mask_level, preset.mask_len, preset.match_score * 2 + preset.mismatch)
+        select_sub(self.regs, preset.pri_ratio, preset.k * 2, preset.best_n, False, Int(Float64(preset.max_gap) * 0.8))
+        _ = set_sam_pri(self.regs)
+        set_mapq(self.regs, preset.min_chain_score, preset.match_score, repeat_length)
+        trace_regions("mm_set_mapq", self.regs)
+        for r in self.regs:
             if not r.has_p:
                 continue
             out.append(
