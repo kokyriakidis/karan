@@ -137,7 +137,8 @@ def banded_last_row[free_start: Bool](mut profile: Profile, bound: Int, latest: 
             # their scores carried into the anchor. The top word then reads `+1` from above, the cost of
             # a real path, as the global band's does: every score stays at least the true one, and one
             # within the bound, whose optimal path stays inside the band, exact.
-            var new_top = min(max(top, (first_column - bound) // WORD_BITS), end_word - 1, last)
+            var tight = min(bound, best)
+            var new_top = min(max(top, (first_column - tight) // WORD_BITS), end_word - 1, last)
             anchor += frontier.climb(top, new_top, rows)
             top = new_top
         if end_word == words:
@@ -187,12 +188,16 @@ def banded_last_row[free_start: Bool](mut profile: Profile, bound: Int, latest: 
         anchor += end_column - first_column
         var running = anchor if not free_start else 0
         var least = running
+        # Tighten dynamically once a match within `bound` is found: keeping cells <= min(bound, best)
+        # still preserves every optimal alignment (including rightmost ties when `latest` is True).
+        var tight = min(bound, best)
         reach = 0
         for word in range(top, end_word):
-            var top = running
+            var word_top = running
             running += word_value(frontier.vertical_plus[word], frontier.vertical_minus[word])
-            least = min(least, max((top + running - WORD_BITS) // 2, 0))
-            if (top + running - WORD_BITS) // 2 <= bound:
+            var word_least = (word_top + running - WORD_BITS) // 2
+            least = min(least, max(word_least, 0))
+            if word_least <= tight:
                 reach = min((word + 1) * WORD_BITS, rows)
         deepest = max(deepest, reach)
         comptime if not free_start:

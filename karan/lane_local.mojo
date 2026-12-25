@@ -8,7 +8,7 @@ from std.bit import count_leading_zeros
 from std.math import ceildiv
 
 from .common import next_share, short_workers, spread
-from .lanes import BLOCK, TABLE_ENTRIES, Texts, lanes_of, side_by_side
+from .lanes import BLOCK, TABLE_ENTRIES, Texts, lanes_of, pair_has_sentinel, side_by_side
 from .modes import Costs
 from .substitutions import looked_up
 
@@ -26,6 +26,7 @@ struct LocalSpace[value: DType](Movable):
     var score_row: List[Self.Lanes]
     var deletion_row: List[Self.Lanes]
     var deletion2_row: List[Self.Lanes]
+    var group_has_sentinel: Bool
 
     def __init__(out self):
         self.row_letters = List[UInt8]()
@@ -35,6 +36,7 @@ struct LocalSpace[value: DType](Movable):
         self.score_row = List[Self.Lanes]()
         self.deletion_row = List[Self.Lanes]()
         self.deletion2_row = List[Self.Lanes]()
+        self.group_has_sentinel = False
 
 
 @fieldwise_init
@@ -225,6 +227,8 @@ def local_stage[
     var groups = ceildiv(held_pairs, WIDTH)
     var taken = Atomic[Int64](0)
     var group_workers = min(short_workers(workers), groups)
+    var skipped_by_worker = List[Int](length=group_workers, fill=0)
+    var skipped_ptr = skipped_by_worker.unsafe_ptr()
 
     def sweep(
         worker: Int,
@@ -242,13 +246,16 @@ def local_stage[
         imm order_ptr,
         imm scores_out,
         imm settled,
+        imm skipped_ptr,
     }:
         """Takes groups until none is left, scoring each pair."""
         var space = LocalSpace[value]()
         var last_share = 0
+        var worker_skipped = 0
         while True:
             var share = next_share(taken, groups, group_workers, last_share)
             if share[0] >= groups:
+                skipped_ptr[unsafe_offset=worker] = worker_skipped
                 return
             for group in range(share[0], share[1]):
                 space.members.clear()
@@ -268,12 +275,20 @@ def local_stage[
                     best = local_band_scores[R, Q, value, 2](references, queries, space, costs, pads)
                 else:
                     best = local_band_scores[R, Q, value, 1](references, queries, space, costs, pads)
+                var check_sentinels = space.group_has_sentinel
                 for lane in range(len(space.members)):
-                    scores_out[unsafe_offset=space.members[lane]] = Int32(best[lane])
-                    settled[unsafe_offset=space.members[lane]] = True
+                    var member = space.members[lane]
+                    if check_sentinels and pair_has_sentinel(references, queries, member):
+                        worker_skipped += 1
+                        continue
+                    scores_out[unsafe_offset=member] = Int32(best[lane])
+                    settled[unsafe_offset=member] = True
 
     spread(sweep, group_workers, group_workers)
-    return held_pairs
+    var skipped = 0
+    for worker in range(group_workers):
+        skipped += skipped_by_worker[worker]
+    return held_pairs - skipped
 
 
 def local_band_scores[
@@ -300,12 +315,13 @@ def local_band_scores[
         columns = max(columns, queries.length(space.members[lane]))
     space.row_letters.resize(unsafe_uninit_length=ceildiv(max(rows, 1), BLOCK) * BLOCK * WIDTH)
     space.column_letters.resize(unsafe_uninit_length=ceildiv(max(columns, 1), BLOCK) * BLOCK * WIDTH)
-    side_by_side[R, WIDTH](
+    var row_sent = side_by_side[R, WIDTH](
         references, space.members, rows, space.staging, space.row_letters.unsafe_ptr(), False, Int(pads[0])
     )
-    side_by_side[Q, WIDTH](
+    var col_sent = side_by_side[Q, WIDTH](
         queries, space.members, columns, space.staging, space.column_letters.unsafe_ptr(), False, Int(pads[1])
     )
+    space.group_has_sentinel = row_sent or col_sent
     # A gap layer no path has entered: below any score a gap opened from a cell, which is at least the
     # dearest gap's first letter.
     comptime NONE = -16000 if value == DType.int16 else -(1 << 29)

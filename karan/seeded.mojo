@@ -7,9 +7,11 @@ for arbitrary-length structural variant jumps), coalesces abutting match runs, a
 and ends through the reusable WFA/A*PA workspace of `Aligner`.
 """
 
+from std.bit import count_leading_zeros, count_trailing_zeros
+
 from .cigar import CigarWriter, run_letter, run_length
-from .common import ImmSpan
-from .engines import aligned_within, optional, refuse_sentinels
+from .common import FIRST_SENTINEL, ImmSpan
+from .engines import aligned_within, optional
 from .errors import AlignmentError, ErrorKind
 from .gap_affine import KEPT_BYTES
 from .long_types import Seed
@@ -56,11 +58,146 @@ struct _Anchor(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
     var span: Int
 
 
+def _has_sentinel(text: ImmSpan[UInt8, _]) -> Bool:
+    """Fast 4-way unrolled NEON-friendly `umax` scan for 0xFE / 0xFF end-marker bytes."""
+    comptime CHUNK = 16
+    var ptr = text.unsafe_ptr()
+    var count = len(text)
+    if count >= CHUNK:
+        var acc0 = SIMD[DType.uint8, CHUNK](0)
+        var i = 0
+        if count >= 4 * CHUNK:
+            var acc1 = SIMD[DType.uint8, CHUNK](0)
+            var acc2 = SIMD[DType.uint8, CHUNK](0)
+            var acc3 = SIMD[DType.uint8, CHUNK](0)
+            while i + 4 * CHUNK <= count:
+                acc0 = max(acc0, ptr.unsafe_offset(i).unsafe_load[width=CHUNK]())
+                acc1 = max(acc1, ptr.unsafe_offset(i + CHUNK).unsafe_load[width=CHUNK]())
+                acc2 = max(acc2, ptr.unsafe_offset(i + 2 * CHUNK).unsafe_load[width=CHUNK]())
+                acc3 = max(acc3, ptr.unsafe_offset(i + 3 * CHUNK).unsafe_load[width=CHUNK]())
+                i += 4 * CHUNK
+            acc0 = max(max(acc0, acc1), max(acc2, acc3))
+        while i + CHUNK <= count:
+            acc0 = max(acc0, ptr.unsafe_offset(i).unsafe_load[width=CHUNK]())
+            i += CHUNK
+        if i < count:
+            acc0 = max(acc0, ptr.unsafe_offset(count - CHUNK).unsafe_load[width=CHUNK]())
+        return acc0.reduce_max() >= FIRST_SENTINEL
+    for i in range(count):
+        if ptr[unsafe_offset=i] >= FIRST_SENTINEL:
+            return True
+    return False
+
+
+def _refuse_sentinels(reference: ImmSpan[UInt8, _], query: ImmSpan[UInt8, _]) raises AlignmentError:
+    """Raises on a 0xFE or 0xFF byte, matching `engines.refuse_sentinels` using `umax` SIMD."""
+    if _has_sentinel(reference) or _has_sentinel(query):
+        raise AlignmentError(ErrorKind.UNKNOWN_SYMBOL, "a 0xFE or 0xFF byte, the wavefront's end markers")
+
+
 def _exact_match(reference: ImmSpan[UInt8, _], query: ImmSpan[UInt8, _], r: Int, q: Int, span: Int) -> Bool:
+    if span <= 0:
+        return True
+    var rp = reference.unsafe_ptr().unsafe_offset(r)
+    var qp = query.unsafe_ptr().unsafe_offset(q)
+    if span >= 32:
+        var i = 0
+        while i + 32 <= span:
+            var diff = rp.unsafe_offset(i).unsafe_load[width=32]() ^ qp.unsafe_offset(i).unsafe_load[width=32]()
+            if diff.reduce_max() != 0:
+                return False
+            i += 32
+        if i < span:
+            var tail = (
+                rp.unsafe_offset(span - 32).unsafe_load[width=32]()
+                ^ qp.unsafe_offset(span - 32).unsafe_load[width=32]()
+            )
+            return tail.reduce_max() == 0
+        return True
+    if span >= 16:
+        var head = rp.unsafe_load[width=16]() ^ qp.unsafe_load[width=16]()
+        var tail = (
+            rp.unsafe_offset(span - 16).unsafe_load[width=16]() ^ qp.unsafe_offset(span - 16).unsafe_load[width=16]()
+        )
+        return max(head, tail).reduce_max() == 0
+    if span >= 8:
+        var head = rp.unsafe_bitcast[UInt64]().unsafe_load() ^ qp.unsafe_bitcast[UInt64]().unsafe_load()
+        var tail = (
+            rp.unsafe_offset(span - 8).unsafe_bitcast[UInt64]().unsafe_load()
+            ^ qp.unsafe_offset(span - 8).unsafe_bitcast[UInt64]().unsafe_load()
+        )
+        return (head | tail) == 0
     for i in range(span):
-        if reference[r + i] != query[q + i]:
+        if rp[unsafe_offset=i] != qp[unsafe_offset=i]:
             return False
     return True
+
+
+def _common_prefix_len(
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    r0: Int,
+    q0: Int,
+    limit: Int,
+) -> Int:
+    """Exact common prefix length of `reference[r0:]` and `query[q0:]`, up to `limit` bytes."""
+    if limit <= 0:
+        return 0
+    comptime CHUNK = 32
+    var rp = reference.unsafe_ptr().unsafe_offset(r0)
+    var qp = query.unsafe_ptr().unsafe_offset(q0)
+    var i = 0
+    while i + CHUNK <= limit:
+        var diff = rp.unsafe_offset(i).unsafe_load[width=CHUNK]() ^ qp.unsafe_offset(i).unsafe_load[width=CHUNK]()
+        if diff.reduce_max() != 0:
+            break
+        i += CHUNK
+    while i + 8 <= limit:
+        var diff64 = (
+            rp.unsafe_offset(i).unsafe_bitcast[UInt64]().unsafe_load()
+            ^ qp.unsafe_offset(i).unsafe_bitcast[UInt64]().unsafe_load()
+        )
+        if diff64 != 0:
+            return i + (Int(count_trailing_zeros(diff64)) >> 3)
+        i += 8
+    while i < limit and rp[unsafe_offset=i] == qp[unsafe_offset=i]:
+        i += 1
+    return i
+
+
+def _common_suffix_len(
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    r_end: Int,
+    q_end: Int,
+    limit: Int,
+) -> Int:
+    """Exact common suffix length ending at `reference[:r_end]` and `query[:q_end]`, up to `limit` bytes."""
+    if limit <= 0:
+        return 0
+    comptime CHUNK = 32
+    var rp = reference.unsafe_ptr().unsafe_offset(r_end)
+    var qp = query.unsafe_ptr().unsafe_offset(q_end)
+    var i = 0
+    while i + CHUNK <= limit:
+        var diff = (
+            rp.unsafe_offset(-(i + CHUNK)).unsafe_load[width=CHUNK]()
+            ^ qp.unsafe_offset(-(i + CHUNK)).unsafe_load[width=CHUNK]()
+        )
+        if diff.reduce_max() != 0:
+            break
+        i += CHUNK
+    while i + 8 <= limit:
+        var diff64 = (
+            rp.unsafe_offset(-(i + 8)).unsafe_bitcast[UInt64]().unsafe_load()
+            ^ qp.unsafe_offset(-(i + 8)).unsafe_bitcast[UInt64]().unsafe_load()
+        )
+        if diff64 != 0:
+            return i + (Int(count_leading_zeros(diff64)) >> 3)
+        i += 8
+    while i < limit and rp[unsafe_offset=-(i + 1)] == qp[unsafe_offset=-(i + 1)]:
+        i += 1
+    return i
 
 
 def _q_rank(uniq: List[Int], val: Int) -> Int:
@@ -370,9 +507,7 @@ def _emit_global_gap(
     if dr == 0 and dq == 0:
         return True
     var lim = min(dr, dq)
-    var pref = 0
-    while pref < lim and reference[r0 + pref] == query[q0 + pref]:
-        pref += 1
+    var pref = _common_prefix_len(reference, query, r0, q0, lim)
     if pref > 0:
         writer.add(match_op, pref)
     var r_a = r0 + pref
@@ -380,9 +515,7 @@ def _emit_global_gap(
     var rem_r = r1 - r_a
     var rem_q = q1 - q_a
     var rem_lim = min(rem_r, rem_q)
-    var suff = 0
-    while suff < rem_lim and reference[r1 - 1 - suff] == query[q1 - 1 - suff]:
-        suff += 1
+    var suff = _common_suffix_len(reference, query, r1, q1, rem_lim)
     var r_b = r1 - suff
     var q_b = q1 - suff
     var mdr = r_b - r_a
@@ -438,7 +571,7 @@ def seeded_align_impl(
     if max_gap_wfa < 0:
         raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "max_gap_wfa must be non-negative")
     _ = penalties_of(costs)
-    refuse_sentinels(reference, query)
+    _refuse_sentinels(reference, query)
     var rlen = len(reference)
     var qlen = len(query)
     var max_cells = max_memory // KEPT_BYTES
@@ -457,18 +590,14 @@ def seeded_align_impl(
 
     if is_infix:
         var a0 = chain[0]
-        var ext_l = 0
-        while ext_l < a0.r and ext_l < a0.q and reference[a0.r - 1 - ext_l] == query[a0.q - 1 - ext_l]:
-            ext_l += 1
+        var ext_l = _common_suffix_len(reference, query, a0.r, a0.q, min(a0.r, a0.q))
         if ext_l > 0:
             chain[0] = _Anchor(a0.r - ext_l, a0.q - ext_l, a0.span + ext_l)
         var last_i = len(chain) - 1
         var alast = chain[last_i]
         var r_end0 = alast.r + alast.span
         var q_end0 = alast.q + alast.span
-        var ext_r = 0
-        while r_end0 + ext_r < rlen and q_end0 + ext_r < qlen and reference[r_end0 + ext_r] == query[q_end0 + ext_r]:
-            ext_r += 1
+        var ext_r = _common_prefix_len(reference, query, r_end0, q_end0, min(rlen - r_end0, qlen - q_end0))
         if ext_r > 0:
             chain[last_i] = _Anchor(alast.r, alast.q, alast.span + ext_r)
 

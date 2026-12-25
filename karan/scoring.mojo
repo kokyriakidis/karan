@@ -363,15 +363,13 @@ def host_score[
     wavefront, whose work grows with the score rather than the matrix, and whose rings the default memory
     holds; the wavefront hands a pair a sweep would finish sooner to the sweep in differences (see
     `gap_affine.wavefront_score`). Everything else is swept (see `swept_score`)."""
-    var first_codes = List[UInt8](first)
-    var second_codes = List[UInt8](second)
     comptime if mode == AlignmentMode.GLOBAL:
         var penalties = scoring.penalties()
-        if penalties and rings_fit(penalties.value(), len(first_codes), len(second_codes), DEFAULT_MAX_MEMORY):
-            var found = wavefront_score(first_codes, second_codes, penalties.value())
+        if penalties and rings_fit(penalties.value(), len(first), len(second), DEFAULT_MAX_MEMORY):
+            var found = wavefront_score(first, second, penalties.value())
             if found:
                 return Int32(found.value())
-    return Int32(swept_score[mode](Span(first_codes), Span(second_codes), scoring))
+    return Int32(swept_score[mode](first, second, scoring))
 
 
 def host_text_score[mode: AlignmentMode](first: String, second: String, scoring: Scoring) raises -> Int32:
@@ -436,13 +434,9 @@ def global_on_host(
         return serial_align[AlignmentMode.GLOBAL](
             first, second, scoring.substitutions, scoring.alphabet_size(), scoring.gaps, scoring.alphabet
         )
-    var first_codes = List[UInt8](first)
-    var second_codes = List[UInt8](second)
     var penalties = scoring.penalties()
-    if penalties and rings_fit(penalties.value(), len(first_codes), len(second_codes), cells_bytes(stored_cells)):
-        var traced = wavefront_align(
-            first_codes, second_codes, penalties.value(), scoring.alphabet, fronts_within(stored_cells)
-        )
+    if penalties and rings_fit(penalties.value(), len(first), len(second), cells_bytes(stored_cells)):
+        var traced = wavefront_align(first, second, penalties.value(), scoring.alphabet, fronts_within(stored_cells))
         return GappedAlignment(Int32(traced[0]), traced[1], traced[2])
     var lookup = SubstitutionLookup(scoring.substitutions, scoring.alphabet_size())
     # Not `known.or_else(...)`, whose argument would sweep for the score even when it is known.
@@ -450,10 +444,10 @@ def global_on_host(
     if known:
         best = known.value()
     else:
-        var certified = certified_alignment(first_codes, second_codes, lookup, scoring, stored_cells)
+        var certified = certified_alignment(first, second, lookup, scoring, stored_cells)
         if certified:
             return certified.take()
-        best = swept_score[AlignmentMode.GLOBAL](Span(first_codes), Span(second_codes), scoring)
+        best = swept_score[AlignmentMode.GLOBAL](first, second, scoring)
     var band = optimal_band(len(first), len(second), lookup.best, scoring.gaps, best)
     var width = min(band[1], len(second)) - max(band[0], -len(first)) + 1
     # Counted with its indexes and its diagonals of scores, which a narrow band's decisions are fewer than; past
@@ -461,8 +455,8 @@ def global_on_host(
     if vector_bytes(len(first), len(second), (len(first) + 1) * width) > cells_bytes(stored_cells):
         return linear_global(first, second, scoring, threads)
     return vector_align(
-        first_codes,
-        second_codes,
+        first,
+        second,
         lookup,
         scoring.gaps,
         scoring.substitutions,
@@ -475,7 +469,7 @@ def global_on_host(
 
 
 def certified_alignment(
-    first: List[UInt8], second: List[UInt8], lookup: SubstitutionLookup, scoring: Scoring, stored_cells: Int
+    first: ImmSpan[UInt8, _], second: ImmSpan[UInt8, _], lookup: SubstitutionLookup, scoring: Scoring, stored_cells: Int
 ) -> Optional[GappedAlignment]:
     """An optimal global alignment traced in bands of diagonals that grow until one proves itself, or None
     when the next would pass `stored_cells`' bytes.
@@ -558,15 +552,13 @@ def local_by_span(
     lanes of 16 bits while the scores fit (see `tabulated_end`); a sweep back from that cell to where the
     score is earned starts it (see `reach_back`); and the letters between, aligned globally, score the same.
     Only the forward sweep covers the matrix."""
-    var first_codes = List[UInt8](first)
-    var second_codes = List[UInt8](second)
-    var end = tabulated_end[ANYWHERE](Span(first_codes), Span(second_codes), scoring, EndsFree(), True)
+    var end = tabulated_end[ANYWHERE](first, second, scoring, EndsFree(), True)
     var best = end[0]
     if best <= 0:
         return GappedAlignment(0, String(), String())
     var lookup = SubstitutionLookup(scoring.substitutions, scoring.alphabet_size())
     var narrow = table_bits[FROM_EDGE](scoring, end[1], end[2]) == 16
-    var start = reach_back(first_codes, second_codes, end[1], end[2], lookup, scoring.gaps, Int32(best), narrow)
+    var start = reach_back(first, second, end[1], end[2], lookup, scoring.gaps, Int32(best), narrow)
     return global_on_host(first[start[0] : end[1]], second[start[1] : end[2]], scoring, stored_cells, best, threads)
 
 

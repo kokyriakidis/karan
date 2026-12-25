@@ -53,7 +53,7 @@ from std.atomic import Atomic
 from .ablation import ABLATE_CERTIFIED
 from .cigar import reverse_bytes, reversed_text
 from .substitutions import SHUFFLED_ENTRIES, looked_up
-from .common import next_share, short_workers, spread
+from .common import FIRST_SENTINEL, next_share, short_workers, spread
 from .wavefront import EndsFree
 from .penalties import ALIGNED, ENTRY_MASK, Penalties, FIRST_GAP, SECOND_GAP, gap_layer, layer_bit
 from .modes import Band, Costs, Mode
@@ -460,6 +460,8 @@ struct LaneSpace[value: DType](Movable):
     var lowest_end: Bool
     """Of the cells a lane may end on at its least cost, whether `found_diagonals` keeps the one on the
     lowest diagonal, or the highest."""
+    var group_has_sentinel: Bool
+    """Whether any lane's real sequence bytes in the last `band_costs` group held `>= FIRST_SENTINEL`."""
     var members: List[Int]
     var retries: List[List[Int]]
     """The pairs its first bands did not prove, filed by the width of the band that will (see
@@ -490,6 +492,7 @@ struct LaneSpace[value: DType](Movable):
         self.end_columns = SIMD[DType.int16, lanes_of[Self.value]()](0)
         self.found_diagonals = SIMD[DType.int16, lanes_of[Self.value]()](0)
         self.lowest_end = True
+        self.group_has_sentinel = False
         self.members = List[Int]()
         self.retries = List[List[Int]]()
         for _ in range(BUCKETS):
@@ -519,6 +522,37 @@ def word_order[groups: Int]() -> Array[SIMDLength, groups * BLOCK]:
     return mask^
 
 
+def holds_sentinel(bytes: ImmPointer[UInt8, _], count: Int) -> Bool:
+    """Whether `bytes[0..count)` holds `FIRST_SENTINEL` (0xFE) or `SECOND_SENTINEL` (0xFF)."""
+    comptime CHUNK = 32
+    comptime HALF = CHUNK // 2
+    if count >= CHUNK:
+        var found = SIMD[DType.bool, CHUNK](fill=False)
+        var index = 0
+        while index + CHUNK <= count:
+            found |= bytes.unsafe_offset(index).unsafe_load[width=CHUNK]().ge(FIRST_SENTINEL)
+            index += CHUNK
+        if index < count:
+            found |= bytes.unsafe_offset(count - CHUNK).unsafe_load[width=CHUNK]().ge(FIRST_SENTINEL)
+        return found.reduce_or()
+    if count >= HALF:
+        var found = bytes.unsafe_load[width=HALF]().ge(FIRST_SENTINEL)
+        found |= bytes.unsafe_offset(count - HALF).unsafe_load[width=HALF]().ge(FIRST_SENTINEL)
+        return found.reduce_or()
+    for index in range(count):
+        if bytes[unsafe_offset=index] >= FIRST_SENTINEL:
+            return True
+    return False
+
+
+@always_inline
+def pair_has_sentinel[R: Texts, Q: Texts](references: R, queries: Q, index: Int) -> Bool:
+    """Whether pair `index`'s reference or query holds a sentinel byte (`>= FIRST_SENTINEL`)."""
+    return holds_sentinel(references.letters(index), references.length(index)) or holds_sentinel(
+        queries.letters(index), queries.length(index)
+    )
+
+
 def side_by_side[
     T: Texts, width: Int
 ](
@@ -529,64 +563,117 @@ def side_by_side[
     target: MutPointer[UInt8, _],
     reverse: Bool = False,
     pad: Int = -1,
-):
+) -> Bool:
     """The members' texts, each back to front with `reverse`, position `p` of every lane at
-    `target[p width:(p + 1) width]`: each text copied whole into `staging`, a lane's stretch padded to
-    whole blocks, then a block of `BLOCK` positions at a time, every lane's letters of the block one load,
-    the block turned in registers in two steps: eight lanes' bytes inside 64 at a time, then the 64-bit
-    words of all of them. Past a lane's own letters each position holds `pad`, if one is given, else
-    whatever was there."""
+    `target[p width:(p + 1) width]`, returning whether any lane's real bytes `[0..count)` hold
+    `>= FIRST_SENTINEL` (padding bytes are never inspected).
+
+    For a full forward unpadded group (`width >= 8`), interior blocks up to every lane's shortest
+    prefix transpose straight from the source texts into `target` with no `staging` copy, accumulating
+    the maximum byte over the loaded vectors. Only unequal-length tails, partial groups, reversed
+    copies, or padded groups touch `staging`."""
     comptime groups = width // 8
     comptime bytes = byte_order()
     comptime words = word_order[groups]()
+    comptime CHUNK = 16
+    var member_count = len(members)
+    if member_count == 0:
+        return False
     var stride = ceildiv(max(length, 1), BLOCK) * BLOCK
-    staging.resize(unsafe_uninit_length=width * stride)
+    var direct_end = 0
+    var max_direct = SIMD[DType.uint8, 64](0)
+    comptime if width >= 8:
+        if not reverse and pad < 0 and member_count == width:
+            var ptrs = Array[ImmPointer[UInt8, ImmUntrackedOrigin], width](fill=texts.letters(members[0]))
+            var min_count = texts.length(members[0])
+            comptime for lane in range(1, width):
+                var index = members[lane]
+                ptrs[lane] = texts.letters(index)
+                min_count = min(min_count, texts.length(index))
+            direct_end = (min(min_count, stride) // BLOCK) * BLOCK
+            for start in range(0, direct_end, BLOCK):
+                var turned = SIMD[DType.uint64, groups * BLOCK]()
+                comptime for group in range(groups):
+                    var chunk = SIMD[DType.uint64, BLOCK]()
+                    comptime for lane in range(BLOCK):
+                        chunk[lane] = (
+                            ptrs[group * BLOCK + lane]
+                            .unsafe_offset(start)
+                            .unsafe_bitcast[UInt64]()
+                            .unsafe_load[alignment=1]()
+                        )
+                    var raw = bitcast[DType.uint8, 64](chunk)
+                    max_direct = max(max_direct, raw)
+                    var inner = bitcast[DType.uint64, BLOCK](raw.shuffle[bytes]())
+                    comptime for position in range(BLOCK):
+                        turned[group * BLOCK + position] = inner[position]
+                target.unsafe_offset(start * width).unsafe_bitcast[UInt64]().unsafe_store(turned.shuffle[words]())
+            if direct_end == stride:
+                return max_direct.reduce_max() >= FIRST_SENTINEL
+
+    var tail_stride = stride - direct_end
+    staging.resize(unsafe_uninit_length=width * tail_stride)
     var lanes = staging.unsafe_ptr()
-    for lane in range(len(members)):
+    var max_tail = SIMD[DType.uint8, CHUNK](0)
+    var tail_sentinel = False
+    for lane in range(member_count):
         var index = members[lane]
         var count = texts.length(index)
+        var destination = lanes.unsafe_offset(lane * tail_stride)
         if pad >= 0:
-            # Sixteen at a time, then the rest: a lane's padding runs up to a block past its text.
-            comptime CHUNK = 16
+            # Sixteen at a time, then the rest: padding is never folded into `max_tail`.
             var fill = SIMD[DType.uint8, CHUNK](UInt8(pad))
             var position = count
-            var row = lanes.unsafe_offset(lane * stride)
-            while position + CHUNK <= stride:
-                row.unsafe_offset(position).unsafe_store(fill)
+            while position + CHUNK <= tail_stride:
+                destination.unsafe_offset(position).unsafe_store(fill)
                 position += CHUNK
-            while position < stride:
-                row[unsafe_offset=position] = UInt8(pad)
+            while position < tail_stride:
+                destination[unsafe_offset=position] = UInt8(pad)
                 position += 1
         if reverse:
             var source = texts.letters(index)
-            var destination = lanes.unsafe_offset(lane * stride)
-            comptime CHUNK = 16
             var position = 0
             while position + CHUNK <= count:
-                destination.unsafe_offset(position).unsafe_store(
-                    source.unsafe_offset(count - position - CHUNK).unsafe_load[width=CHUNK]().reversed()
-                )
+                var vec = source.unsafe_offset(count - position - CHUNK).unsafe_load[width=CHUNK]().reversed()
+                max_tail = max(max_tail, vec)
+                destination.unsafe_offset(position).unsafe_store(vec)
                 position += CHUNK
             while position < count:
-                destination[unsafe_offset=position] = source[unsafe_offset=count - 1 - position]
+                var byte = source[unsafe_offset=count - 1 - position]
+                if byte >= FIRST_SENTINEL:
+                    tail_sentinel = True
+                destination[unsafe_offset=position] = byte
                 position += 1
         else:
-            Span(unsafe_ptr=lanes.unsafe_offset(lane * stride), length=count).copy_from(
-                Span(unsafe_ptr=texts.letters(index), length=count)
-            )
+            var source = texts.letters(index).unsafe_offset(direct_end)
+            var tail_count = count - direct_end
+            var position = 0
+            while position + CHUNK <= tail_count:
+                var vec = source.unsafe_offset(position).unsafe_load[width=CHUNK]()
+                max_tail = max(max_tail, vec)
+                destination.unsafe_offset(position).unsafe_store(vec)
+                position += CHUNK
+            while position < tail_count:
+                var byte = source[unsafe_offset=position]
+                if byte >= FIRST_SENTINEL:
+                    tail_sentinel = True
+                destination[unsafe_offset=position] = byte
+                position += 1
     comptime if width < 8:
         # Too few lanes for a block's 64-bit words, which 32-bit lanes on NEON's 128 bits leave: a byte at a
         # time.
-        for start in range(stride):
+        for start in range(tail_stride):
             comptime for lane in range(width):
-                target[unsafe_offset=start * width + lane] = lanes[unsafe_offset=lane * stride + start]
+                target[unsafe_offset=start * width + lane] = lanes[unsafe_offset=lane * tail_stride + start]
+        return tail_sentinel or max_tail.reduce_max() >= FIRST_SENTINEL
     else:
         var block = Array[UInt8, width * BLOCK](fill=0)
         var block_ptr = block.unsafe_ptr()
-        for start in range(0, stride, BLOCK):
+        for offset in range(0, tail_stride, BLOCK):
+            var start = direct_end + offset
             comptime for lane in range(width):
                 block_ptr.unsafe_offset(lane * BLOCK).unsafe_bitcast[UInt64]().unsafe_store(
-                    lanes.unsafe_offset(lane * stride + start).unsafe_bitcast[UInt64]().unsafe_load()
+                    lanes.unsafe_offset(lane * tail_stride + offset).unsafe_bitcast[UInt64]().unsafe_load()
                 )
             var turned = SIMD[DType.uint64, groups * BLOCK]()
             comptime for group in range(groups):
@@ -596,6 +683,7 @@ def side_by_side[
                 comptime for position in range(BLOCK):
                     turned[group * BLOCK + position] = inner[position]
             target.unsafe_offset(start * width).unsafe_bitcast[UInt64]().unsafe_store(turned.shuffle[words]())
+        return tail_sentinel or max_tail.reduce_max() >= FIRST_SENTINEL or max_direct.reduce_max() >= FIRST_SENTINEL
 
 
 comptime SECOND_PIECE_DELETION = gap_layer(1, True)
@@ -668,8 +756,13 @@ def band_costs[
     comptime WIDTH = lanes_of[value]()
     space.row_letters.resize(unsafe_uninit_length=ceildiv(max(rows, 1), BLOCK) * BLOCK * WIDTH)
     space.column_letters.resize(unsafe_uninit_length=ceildiv(max(columns, 1), BLOCK) * BLOCK * WIDTH)
-    side_by_side[R, WIDTH](references, space.members, rows, space.staging, space.row_letters.unsafe_ptr(), reverse)
-    side_by_side[Q, WIDTH](queries, space.members, columns, space.staging, space.column_letters.unsafe_ptr(), reverse)
+    var row_sent = side_by_side[R, WIDTH](
+        references, space.members, rows, space.staging, space.row_letters.unsafe_ptr(), reverse
+    )
+    var col_sent = side_by_side[Q, WIDTH](
+        queries, space.members, columns, space.staging, space.column_letters.unsafe_ptr(), reverse
+    )
+    space.group_has_sentinel = row_sent or col_sent
     if costs.letters > 0:
         if costs.pieces == 2:
             return pieced_band_costs[value, 2, True](space, low, high, costs, every)
@@ -1355,8 +1448,11 @@ def lane_stage[
                 if low > high:
                     continue
                 var found = band_costs(references, queries, space, low, high, costs, False, 0, mode)
+                var check_sentinels = space.group_has_sentinel
                 for lane in range(len(space.members)):
                     var index = space.members[lane]
+                    if check_sentinels and pair_has_sentinel(references, queries, index):
+                        continue
                     var cost = Int(found[lane])
                     var rows = references.length(index)
                     var columns = queries.length(index)
@@ -1427,7 +1523,11 @@ def lane_stage[
                 # Within the band as the first pass is: the diagonal the group started from may lie outside it.
                 low, high = _clamp_band(low, high, band)
                 var found = band_costs(references, queries, space, low, high, costs, False, 0, mode)
+                var check_sentinels = space.group_has_sentinel
                 for lane in range(len(space.members)):
+                    var index = space.members[lane]
+                    if check_sentinels and pair_has_sentinel(references, queries, index):
+                        continue
                     var slot = group * WIDTH + lane
                     # A path as cheap as the first band's cost the first band found already; one cheaper is
                     # under 255, so no byte saturates on it. Located, the band holds the first one, every
@@ -1799,9 +1899,12 @@ def lane_alignment_stage[
                 if traced_bytes[value](rows, high - low + 1, every, costs.pieces) > budget:
                     continue
                 var found = band_costs[T, T, value](references, queries, space, low, high, costs, left, every)
+                var check_sentinels = space.group_has_sentinel
                 walks.clear()
                 for lane in range(len(space.members)):
                     var index = space.members[lane]
+                    if check_sentinels and pair_has_sentinel(references, queries, index):
+                        continue
                     var cost = Int(found[lane])
                     var verdict = proof[value, True](
                         index,
@@ -1875,10 +1978,13 @@ def lane_alignment_stage[
                 if traced_bytes[value](rows, high - low + 1, every, costs.pieces) > budget:
                     continue
                 var found = band_costs[T, T, value](references, queries, space, low, high, costs, left, every)
+                var check_sentinels = space.group_has_sentinel
                 walks.clear()
                 for lane in range(len(space.members)):
                     # The band holds the first one, so its cost is no dearer, and under a byte's 255.
                     var index = space.members[lane]
+                    if check_sentinels and pair_has_sentinel(references, queries, index):
+                        continue
                     var cost = Int(found[lane])
                     if cost <= max_cost:
                         walks.append(walk_of(lane, index, cost, references, queries))

@@ -181,13 +181,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_redteam test_determinism"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "scoring-opt-worker",
       "created_at": "2026-12-25T20:16:14+00:00",
-      "updated_at": "2026-12-25T20:16:14+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T20:40:14+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T20:40:08+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_redteam test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 12517.972 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_redteam  [ 112.974 ] 7 tests run: 7 passed , 0 failed , 0 skipped \nok    test_determinism  [ 11094.716 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nTotal wall time: 35s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Changed wavefront_score, wavefront_align, reach_back, reached_from, vector_align, traced_band, BandSweep.__init__, BandWalk.through, BandWalk.finish, and certified_alignment to take ImmSpan[UInt8, _] and removed all 6 redundant List[UInt8] copies in scoring.mojo (host_score, global_on_host, local_by_span). Tightened vector_score.optimal_band by subtracting 4 * max(0, Int(gaps.extend) - Int(gaps.open)) from slack for the >=2 distinct gap runs any detour t >= 1 requires. Verified zero compiler warnings, test_alignment (106/106), test_redteam (7/7), test_determinism (8/8), fuzz 2000 (2000/2000 agree), and board verify exit 0. Note: bench_suite.py ran under concurrent host build load (peak_rss_mb 35.72 vs 36.00 baseline; scoring_global_3k_1t 1.117 vs 0.690, scoring_local_3k_1t 4.170 vs 2.862, scoring_linear_3k_1t 3.218 vs 2.866, scoring_linear_3k_18t 2.855 vs 2.968; unrelated batch_unit_dist_20k_1t was 0.38x baseline).",
+      "review_history": [],
+      "submitted_at": "2026-12-25T20:40:14+00:00"
     },
     {
       "id": "wave4-bitpar-seeded",
@@ -201,13 +214,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_seeded test_ksw_ties test_redteam"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "bitpar-seeded-worker",
       "created_at": "2026-12-25T20:16:14+00:00",
-      "updated_at": "2026-12-25T20:16:14+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T20:41:30+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T20:41:24+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_seeded test_ksw_ties test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10351.109 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_seeded  [ 11.278 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 4909.644 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_redteam  [ 82.967 ] 7 tests run: 7 passed , 0 failed , 0 skipped \nTotal wall time: 20s (4 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "edit_search.mojo: dynamic mid-round bound tightening with tight=min(bound,best) for new_top and reach (<= tight preserves rightmost optimal ties); unit_infix_30k_4k_1t 0.642 ms vs 0.659 ms baseline (1.03x), fuzz 2000 pass. seeded.mojo: 4-way unrolled umax 16B sentinel scan (_refuse_sentinels: 0.677->0.020 ms, 33.9x) + 32B/16B/8B SIMD _exact_match (collect: 0.050->0.030 ms) + SIMD _common_prefix_len/_common_suffix_len with ctz/clz (gaps: 0.361->0.025 ms, 14.4x); seeded_global_1mb_1t 2.251 ms (wave3) / 1.412 ms (baseline) -> 1.109 ms (1.27x vs baseline, 2.03x vs wave3). All 4 test suites pass with zero warnings; exhaustive edge checks on lengths 0..80 (sentinels) and 0..72 (match/prefix/suffix) pass.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T20:41:30+00:00"
     },
     {
       "id": "wave4-lanes-pack",
@@ -220,13 +246,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_ksw2 test_ksw_ties test_determinism"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "lanes-pack-worker",
       "created_at": "2026-12-25T20:16:14+00:00",
-      "updated_at": "2026-12-25T20:16:14+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T20:41:29+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T20:41:23+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_ksw2 test_ksw_ties test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10469.678 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 537.631 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 4909.644 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9356.506 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nTotal wall time: 15s (4 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Fused >= FIRST_SENTINEL detection into lanes.side_by_side (real bytes only, never padding) and added direct-transpose interior fast path for full forward unpadded groups (width>=8), caching per-lane source pointers and skipping staging completely when direct_end==stride. Added group_has_sentinel to LaneSpace/LocalSpace, guarded lane_stage (both passes, incl. located/framed_spans), lane_alignment_stage (both passes), and local_stage to skip sentinel lanes without settling/retrying/walking. Removed redundant unsettle_sentinels in batches.mojo and per-reference _holds_sentinel scan in search.mojo (reusing lanes.holds_sentinel for query). Formatted only owned files. Zero warnings. Passed test_alignment (106/106), test_ksw2 (10/10), test_ksw_ties (8/8), test_determinism (8/8), test_redteam (7/7), and board verify PASS. Bench vs baseline (rounds=3): batch_unit_dist_20k_1t 2.794-2.856 ms vs 3.079 ms (1.08-1.10x, recovered from 5.184 ms Wave 3); batch_unit_dist_20k_18t 2.211 ms (1.09x vs 2.420 ms) / 2.821 ms rerun (concurrent workers active on host); peak_rss 35.77-35.89 MB vs 36.00 MB.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T20:41:29+00:00"
     },
     {
       "id": "wave3-sentinels",

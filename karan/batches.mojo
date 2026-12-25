@@ -15,7 +15,6 @@ from .engines import (
     alignments_in_lanes,
     cost_within,
     distances_in_lanes,
-    holds_sentinel,
     optional,
     spelled_from_lanes,
 )
@@ -149,36 +148,6 @@ def gpu_distances(
     return results^
 
 
-def unsettle_sentinels[
-    R: Texts, Q: Texts
-](pairs: Int, references: R, queries: Q, workers: Int, settled: MutPointer[Bool, _],) -> Int:
-    """Clears `settled` on any lane-settled pair holding 0xFE or 0xFF so the per-pair fallback raises
-    `ErrorKind.UNKNOWN_SYMBOL` in exact input order, and returns how many pairs were cleared."""
-    var stretches = max(min(short_workers(workers), pairs // 256), 1)
-    var counts = List[Int](length=stretches, fill=0)
-    var count_ptr = counts.unsafe_ptr()
-
-    def check(stretch: Int) {imm references, imm queries, imm pairs, imm stretches, imm settled, imm count_ptr}:
-        var cleared = 0
-        for index in range(pairs * stretch // stretches, pairs * (stretch + 1) // stretches):
-            if settled[unsafe_offset=index] and (
-                holds_sentinel(Span(unsafe_ptr=references.letters(index), length=references.length(index)))
-                or holds_sentinel(Span(unsafe_ptr=queries.letters(index), length=queries.length(index)))
-            ):
-                settled[unsafe_offset=index] = False
-                cleared += 1
-        count_ptr[unsafe_offset=stretch] = cleared
-
-    if stretches > 1:
-        spread(check, stretches, stretches)
-    else:
-        check(0)
-    var total = 0
-    for stretch in range(stretches):
-        total += counts[stretch]
-    return total
-
-
 def capped_distances_texts[
     R: Texts, Q: Texts
 ](
@@ -207,8 +176,6 @@ def capped_distances_texts[
     var settled_count = distances_in_lanes(
         pairs, reference_texts, query_texts, costs, mode, band, max_cost, workers, out, settled_ptr
     )
-    if settled_count > 0:
-        settled_count -= unsettle_sentinels(pairs, reference_texts, query_texts, workers, settled_ptr)
     if settled_count == pairs:
         for index in range(pairs):
             if not results[index] and raise_outside:
@@ -350,8 +317,6 @@ def capped_alignments(
             span_ptr,
             settled_ptr,
         )
-        if penalties:
-            _ = unsettle_sentinels(pairs, reference_texts, query_texts, workers, settled_ptr)
 
     def alignment_one(
         index: Int, mut space: SearchSpace

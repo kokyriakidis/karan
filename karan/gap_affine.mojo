@@ -414,17 +414,17 @@ def bidirectional[
                 return SWEEP
 
 
-def wavefront_score(first: List[UInt8], second: List[UInt8], penalties: Penalties) -> Optional[Int]:
+def wavefront_score(first: ImmSpan[UInt8, _], second: ImmSpan[UInt8, _], penalties: Penalties) -> Optional[Int]:
     """The optimal global score of two encoded sequences, or None once a full sweep would be cheaper."""
     var letters = len(first) + len(second)
     if len(first) == 0 or len(second) == 0:
         return penalties.score(gapped_cost[1](penalties, letters, len(second) == 0), letters)
-    var forward = Wavefront[1](Span(first), Span(second), penalties, FREE_START, False, False)
-    var backward = Wavefront[1](Span(first), Span(second), penalties, FREE_START, False, True)
+    var forward = Wavefront[1](first, second, penalties, FREE_START, False, False)
+    var backward = Wavefront[1](first, second, penalties, FREE_START, False, True)
     var best = Meeting.none()
     var status = bidirectional[1, False, cost_only=True](forward, backward, best, True, Int.max)
     if status == SWEEP and difference_bits[1](penalties) > 0:
-        return penalties.score(swept_cost[1](Span(first), Span(second), penalties), letters)
+        return penalties.score(swept_cost[1](first, second, penalties), letters)
     if status != MET:
         return None
     return penalties.score(best.cost, letters)
@@ -1293,7 +1293,11 @@ def solve[
 
 
 def wavefront_align(
-    first: List[UInt8], second: List[UInt8], penalties: Penalties, alphabet: String, limit: Int = HISTORY_LIMIT
+    first: ImmSpan[UInt8, _],
+    second: ImmSpan[UInt8, _],
+    penalties: Penalties,
+    alphabet: String,
+    limit: Int = HISTORY_LIMIT,
 ) -> Tuple[Int, String, String]:
     """The optimal global score of two encoded sequences and the gapped rows of an alignment that earns
     it, keeping at most `limit` entries of fronts at once (see `solve`)."""
@@ -1301,7 +1305,7 @@ def wavefront_align(
     var moves = List[UInt8](capacity=letters)
     var forward: Optional[Wavefront[1]] = None
     var backward: Optional[Wavefront[1]] = None
-    var cost = global_path[1](forward, backward, Span(first), Span(second), penalties, limit, moves)
+    var cost = global_path[1](forward, backward, first, second, penalties, limit, moves)
     comptime GAP = UInt8(ord("-"))
     var symbols = alphabet.as_bytes()
     var top = List[UInt8](capacity=len(moves))

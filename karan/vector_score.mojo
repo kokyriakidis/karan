@@ -33,8 +33,8 @@ comptime WIDTH = 16
 
 
 def reach_back(
-    first: List[UInt8],
-    second: List[UInt8],
+    first: ImmSpan[UInt8, _],
+    second: ImmSpan[UInt8, _],
     end_row: Int,
     end_column: Int,
     lookup: SubstitutionLookup,
@@ -61,8 +61,8 @@ def reach_back(
 def reached_from[
     dtype: DType, width: Int
 ](
-    first: List[UInt8],
-    second: List[UInt8],
+    first: ImmSpan[UInt8, _],
+    second: ImmSpan[UInt8, _],
     end_row: Int,
     end_column: Int,
     lookup: SubstitutionLookup,
@@ -111,7 +111,7 @@ def reached_from[
         var below = strip_end < rows
         # Row `i` reads the `i`-th letter back from the end, and so does column `j`.
         var sweep = AntiDiagonals[dtype, width](
-            Span(first)[end_row - strip_end : end_row - strip_start], Span(second)[:end_column], 0, True, True
+            first[end_row - strip_end : end_row - strip_start], second[:end_column], 0, True, True
         )
         var cells = sweep.cells()
         cells.two_back[unsafe_offset=0] = Value(border(strip_start))
@@ -191,8 +191,8 @@ def band_stretch(diagonals: Int, rows: Int, band_cells: Int, value_bytes: Int) -
 
 
 def vector_align(
-    first: List[UInt8],
-    second: List[UInt8],
+    first: ImmSpan[UInt8, _],
+    second: ImmSpan[UInt8, _],
     lookup: SubstitutionLookup,
     gaps: AffineGapCosts,
     substitutions: List[Scalar[DType.int8]],
@@ -230,8 +230,8 @@ def vector_align(
 def traced_band[
     dtype: DType, width: Int
 ](
-    first: List[UInt8],
-    second: List[UInt8],
+    first: ImmSpan[UInt8, _],
+    second: ImmSpan[UInt8, _],
     lookup: SubstitutionLookup,
     gaps: AffineGapCosts,
     alphabet: String,
@@ -314,8 +314,8 @@ struct BandSweep[dtype: DType, width: Int](Movable):
 
     def __init__(
         out self,
-        first: List[UInt8],
-        second: List[UInt8],
+        first: ImmSpan[UInt8, _],
+        second: ImmSpan[UInt8, _],
         lookup: SubstitutionLookup,
         gaps: AffineGapCosts,
         low_diagonal: Int,
@@ -337,8 +337,8 @@ struct BandSweep[dtype: DType, width: Int](Movable):
             self.lows[diagonal] = low
             self.highs[diagonal] = high
             self.starts[diagonal + 1] = self.starts[diagonal] + max(high - low + 1, 0)
-        self.letters = row_letters[Self.width](Span(first))
-        self.reversed = column_letters[Self.width](Span(second))
+        self.letters = row_letters[Self.width](first)
+        self.reversed = column_letters[Self.width](second)
         self.lookup = lookup.copy()
         self.gaps = gaps
         self.span = self.rows + 2 + 2 * Self.width
@@ -500,8 +500,8 @@ struct BandWalk(Movable):
     ](
         mut self,
         sweep: BandSweep[dtype, width],
-        first: List[UInt8],
-        second: List[UInt8],
+        first: ImmSpan[UInt8, _],
+        second: ImmSpan[UInt8, _],
         alphabet: String,
         decisions: List[UInt8],
         before: Int,
@@ -520,7 +520,7 @@ struct BandWalk(Movable):
             self.column += step.column_advance
             self.layer = step.lands_in
 
-    def finish(mut self, first: List[UInt8], second: List[UInt8], alphabet: String):
+    def finish(mut self, first: ImmSpan[UInt8, _], second: ImmSpan[UInt8, _], alphabet: String):
         """A global alignment's rest from the first row or column: gaps against the letters left."""
         var symbols = alphabet.as_bytes()
         for letter in range(self.row, 0, -1):
@@ -548,14 +548,18 @@ def optimal_band(rows: Int, columns: Int, reward: Int, gaps: AffineGapCosts, sco
     table whose largest score is `reward`.
 
     No substitution earns more than `reward`, so an alignment of `n` and `m` letters with `g` of them in
-    gaps scores at most `reward (n + m - g) / 2 + e g`, `e` the extension's score: each gapped letter
-    gives up at least `2 e + reward` of the most `reward (n + m)` it could score twice over. A path
-    reaching diagonal `t` past the start's 0 and the end's `m - n` gaps at least `|m - n|` letters plus
-    twice the detour, so an optimal one never strays further than what it gave up allows. With nothing
-    to spend on gaps the band is the two diagonals and the run between them.
+    `k` gap runs scores at most `reward (n + m - g) / 2 + e g - k (e - o)`, `o` and `e` a gap's opening
+    and extension scores (`o <= e <= 0`): each gapped letter gives up at least `reward - 2 e` of the most
+    `reward (n + m)` it could score twice over, and each run pays `2 (e - o)` more. A path reaching
+    diagonal `t >= 1` past the start's 0 and the end's `m - n` gaps at least `|m - n| + 2 t` letters
+    across at least one deletion run and one insertion run (`k >= 2`), so it pays at least `4 (e - o)`
+    in gap-opening surcharges. With nothing to spend past that, the band is the two diagonals and the run
+    between them.
     """
     var difference = columns - rows
     var per_gap = 2 * -Int(gaps.extend) + reward
     var cost = reward * (rows + columns) - 2 * score
-    var reach = max(0, (cost - per_gap * abs(difference)) // (2 * per_gap)) if per_gap > 0 else rows + columns
+    var surcharge = max(0, Int(gaps.extend) - Int(gaps.open))
+    var slack = cost - per_gap * abs(difference) - 4 * surcharge
+    var reach = max(0, slack // (2 * per_gap)) if per_gap > 0 else rows + columns
     return (min(0, difference) - reach, max(0, difference) + reach)
