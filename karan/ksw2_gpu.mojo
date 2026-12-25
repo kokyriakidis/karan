@@ -64,6 +64,155 @@ def _store_codes[K: Int](dest: MutPointer[UInt8, MutAnyOrigin], pending: Array[U
         dest.unsafe_offset(at2).unsafe_store[alignment=align](v.slice[2, offset=at2]())
 
 
+@always_inline
+def _int_cell_update(
+    tc: UInt8,
+    qc: UInt8,
+    h_cur: Int32,
+    up_h: Int32,
+    up_e1: Int32,
+    up_e2: Int32,
+    left_h: Int32,
+    left_f1: Int32,
+    left_f2: Int32,
+    a: Int32,
+    b: Int32,
+    ambi: Int32,
+    q: Int32,
+    e: Int32,
+    q2: Int32,
+    e2: Int32,
+    qe: Int32,
+    qe2: Int32,
+    neg: Int32,
+) -> Tuple[Int32, Int32, Int32, Int32, Int32, UInt8]:
+    """One cell's dual-affine recurrence and traceback code byte in 32-bit scores."""
+    var sc = a if tc == qc else -b
+    if tc == 4 or qc == 4:
+        sc = -ambi
+    var z = h_cur + sc
+    var de1 = max(max(up_h - qe, up_e1 - e), neg)
+    var de2 = max(max(up_h - qe2, up_e2 - e2), neg)
+    var df1 = max(max(left_h - qe, left_f1 - e), neg)
+    var df2 = max(max(left_h - qe2, left_f2 - e2), neg)
+    var c = UInt8(0)
+    if de1 > z:
+        c = 1
+    z = max(z, de1)
+    if df1 > z:
+        c = 2
+    z = max(z, df1)
+    if de2 > z:
+        c = 3
+    z = max(z, de2)
+    if df2 > z:
+        c = 4
+    z = max(z, df2)
+    # Whether the next cell's gap of each layer continues this one.
+    if de1 > z - q:
+        c |= 0x08
+    if df1 > z - q:
+        c |= 0x10
+    if de2 > z - q2:
+        c |= 0x20
+    if df2 > z - q2:
+        c |= 0x40
+    return (z, de1, de2, df1, df2, c)
+
+
+@always_inline
+def _int_step[
+    K: Int
+](
+    r: Int,
+    lane: Int,
+    base: Int,
+    n: Int,
+    m: Int,
+    w: Int,
+    stride: Int,
+    target: ImmPointer[UInt8, MutAnyOrigin],
+    query: ImmPointer[UInt8, MutAnyOrigin],
+    code: MutPointer[UInt8, MutAnyOrigin],
+    mut h: Array[Int32, K],
+    mut e1: Array[Int32, K],
+    mut e2v: Array[Int32, K],
+    mut f1: Array[Int32, K],
+    mut f2: Array[Int32, K],
+    mut pending: Array[UInt8, K],
+    a: Int32,
+    b: Int32,
+    ambi: Int32,
+    q: Int32,
+    e: Int32,
+    q2: Int32,
+    e2: Int32,
+    qe: Int32,
+    qe2: Int32,
+    neg: Int32,
+):
+    """Updates one anti-diagonal `r` across all lanes of the warp and stores completed odd rows of codes."""
+    # The edge diagonals of the lanes either side, from the previous anti-diagonal.
+    var one: UInt32 = 1
+    var next_h = warp.shuffle_down(h[0], one)
+    var next_e1 = warp.shuffle_down(e1[0], one)
+    var next_e2 = warp.shuffle_down(e2v[0], one)
+    var prev_h = warp.shuffle_up(h[K - 1], one)
+    var prev_f1 = warp.shuffle_up(f1[K - 1], one)
+    var prev_f2 = warp.shuffle_up(f2[K - 1], one)
+    if lane == PAIR_LANES - 1:
+        next_h = neg
+        next_e1 = neg
+        next_e2 = neg
+    if lane == 0:
+        prev_h = neg
+        prev_f1 = neg
+        prev_f2 = neg
+    var parity = (r + w) & 1
+    comptime for s in range(K):
+        if (s & 1) == parity:
+            var t = base + s
+            var d = t - w
+            var i = (r - d) >> 1
+            var j = r - i
+            if t < 2 * w and i >= 1 and i <= n and j >= 1 and j <= m:
+                var up_h = h[s + 1] if s + 1 < K else next_h
+                var up_e1 = e1[s + 1] if s + 1 < K else next_e1
+                var up_e2 = e2v[s + 1] if s + 1 < K else next_e2
+                var left_h = h[s - 1] if s > 0 else prev_h
+                var left_f1 = f1[s - 1] if s > 0 else prev_f1
+                var left_f2 = f2[s - 1] if s > 0 else prev_f2
+                var z, de1, de2, df1, df2, c = _int_cell_update(
+                    target[unsafe_offset=i - 1],
+                    query[unsafe_offset=j - 1],
+                    h[s],
+                    up_h,
+                    up_e1,
+                    up_e2,
+                    left_h,
+                    left_f1,
+                    left_f2,
+                    a,
+                    b,
+                    ambi,
+                    q,
+                    e,
+                    q2,
+                    e2,
+                    qe,
+                    qe2,
+                    neg,
+                )
+                pending[s] = c
+                h[s] = z
+                e1[s] = de1
+                e2v[s] = de2
+                f1[s] = df1
+                f2[s] = df2
+    if (r & 1) == 1 and r <= n + m + 1 and base < 2 * w:
+        _store_codes[K](code.unsafe_offset((r >> 1) * stride + base), pending)
+
+
 def _gpu_kernel[
     K: Int
 ](
@@ -128,92 +277,34 @@ def _gpu_kernel[
             var gap = Int32(abs(d))
             h[s] = Int32(0) if d == 0 else -min(q + gap * e, q2 + gap * e2)
     for r in range(2, steps + 1):
-        # The edge diagonals of the lanes either side, from the previous anti-diagonal.
-        var one: UInt32 = 1
-        var next_h = warp.shuffle_down(h[0], one)
-        var next_e1 = warp.shuffle_down(e1[0], one)
-        var next_e2 = warp.shuffle_down(e2v[0], one)
-        var prev_h = warp.shuffle_up(h[K - 1], one)
-        var prev_f1 = warp.shuffle_up(f1[K - 1], one)
-        var prev_f2 = warp.shuffle_up(f2[K - 1], one)
-        if lane == PAIR_LANES - 1:
-            next_h = neg
-            next_e1 = neg
-            next_e2 = neg
-        if lane == 0:
-            prev_h = neg
-            prev_f1 = neg
-            prev_f2 = neg
-        var parity = (r + w) & 1
-        comptime for s in range(K):
-            if (s & 1) == parity:
-                var t = base + s
-                var d = t - w
-                var i = (r - d) >> 1
-                var j = r - i
-                if t < 2 * w and i >= 1 and i <= n and j >= 1 and j <= m:
-                    var up_h: Int32
-                    var up_e1: Int32
-                    var up_e2: Int32
-                    comptime if s + 1 < K:
-                        up_h = h[s + 1]
-                        up_e1 = e1[s + 1]
-                        up_e2 = e2v[s + 1]
-                    else:
-                        up_h = next_h
-                        up_e1 = next_e1
-                        up_e2 = next_e2
-                    var left_h: Int32
-                    var left_f1: Int32
-                    var left_f2: Int32
-                    comptime if s > 0:
-                        left_h = h[s - 1]
-                        left_f1 = f1[s - 1]
-                        left_f2 = f2[s - 1]
-                    else:
-                        left_h = prev_h
-                        left_f1 = prev_f1
-                        left_f2 = prev_f2
-                    var tc = target[unsafe_offset=i - 1]
-                    var qc = query[unsafe_offset=j - 1]
-                    var sc = a if tc == qc else -b
-                    if tc == 4 or qc == 4:
-                        sc = -ambi
-                    var z = h[s] + sc
-                    var de1 = max(max(up_h - qe, up_e1 - e), neg)
-                    var de2 = max(max(up_h - qe2, up_e2 - e2), neg)
-                    var df1 = max(max(left_h - qe, left_f1 - e), neg)
-                    var df2 = max(max(left_h - qe2, left_f2 - e2), neg)
-                    var c = UInt8(0)
-                    if de1 > z:
-                        c = 1
-                    z = max(z, de1)
-                    if df1 > z:
-                        c = 2
-                    z = max(z, df1)
-                    if de2 > z:
-                        c = 3
-                    z = max(z, de2)
-                    if df2 > z:
-                        c = 4
-                    z = max(z, df2)
-                    # Whether the next cell's gap of each layer continues this one.
-                    if de1 > z - q:
-                        c |= 0x08
-                    if df1 > z - q:
-                        c |= 0x10
-                    if de2 > z - q2:
-                        c |= 0x20
-                    if df2 > z - q2:
-                        c |= 0x40
-                    pending[s] = c
-                    h[s] = z
-                    e1[s] = de1
-                    e2v[s] = de2
-                    f1[s] = df1
-                    f2[s] = df2
-        if (r & 1) == 1 and r <= n + m + 1 and base < 2 * w:
-            _store_codes[K](code.unsafe_offset((r >> 1) * stride + base), pending)
+        _int_step[K](
+            r,
+            lane,
+            base,
+            n,
+            m,
+            w,
+            stride,
+            target,
+            query,
+            code,
+            h,
+            e1,
+            e2v,
+            f1,
+            f2,
+            pending,
+            a,
+            b,
+            ambi,
+            q,
+            e,
+            q2,
+            e2,
+            qe,
+            qe2,
+            neg,
+        )
     # A pair whose last anti-diagonal is even and the warp's last: its last row is not stored yet.
     if active and ((n + m) & 1) == 0 and n + m == steps and base < 2 * w:
         _store_codes[K](code.unsafe_offset(((n + m) >> 1) * stride + base), pending)
@@ -358,6 +449,239 @@ comptime _RECENTRE = 32
 """Anti-diagonals between the half kernel's re-centrings of its scores."""
 
 
+@fieldwise_init
+struct _HalfCosts(ImplicitlyCopyable, TrivialRegisterPassable):
+    """Dual-affine scoring parameters cached in fp16 for `_half_kernel`."""
+
+    var ninf: Float16
+    var match_score: Float16
+    var mismatch: Float16
+    var wild: Float16
+    var qh: Float16
+    var q2h: Float16
+    var eh: Float16
+    var e2h: Float16
+    var qe: Float16
+    var qe2: Float16
+
+    @always_inline
+    def __init__(out self, a: Int32, b: Int32, ambi: Int32, q: Int32, e: Int32, q2: Int32, e2: Int32):
+        self.ninf = neg_inf[DType.float16]()
+        self.match_score = Float16(a)
+        self.mismatch = Float16(-b)
+        self.wild = Float16(-ambi)
+        self.qh = Float16(q)
+        self.q2h = Float16(q2)
+        self.eh = Float16(e)
+        self.e2h = Float16(e2)
+        self.qe = Float16(q + e)
+        self.qe2 = Float16(q2 + e2)
+
+
+@fieldwise_init
+struct _HalfState[KH: Int](ImplicitlyCopyable, TrivialRegisterPassable):
+    """A lane's even and odd diagonal vectors of `H`, `E1`, `E2`, `F1`, `F2` in fp16."""
+
+    var h_even: SIMD[DType.float16, Self.KH]
+    var h_odd: SIMD[DType.float16, Self.KH]
+    var e1_even: SIMD[DType.float16, Self.KH]
+    var e1_odd: SIMD[DType.float16, Self.KH]
+    var e2_even: SIMD[DType.float16, Self.KH]
+    var e2_odd: SIMD[DType.float16, Self.KH]
+    var f1_even: SIMD[DType.float16, Self.KH]
+    var f1_odd: SIMD[DType.float16, Self.KH]
+    var f2_even: SIMD[DType.float16, Self.KH]
+    var f2_odd: SIMD[DType.float16, Self.KH]
+
+    @always_inline
+    def __init__(out self, ninf: Float16, base: Int, w: Int, q: Int32, e: Int32, q2: Int32, e2: Int32):
+        comptime H = SIMD[DType.float16, Self.KH]
+        self.h_even = H(ninf)
+        self.h_odd = H(ninf)
+        self.e1_even = H(ninf)
+        self.e1_odd = H(ninf)
+        self.e2_even = H(ninf)
+        self.e2_odd = H(ninf)
+        self.f1_even = H(ninf)
+        self.f1_odd = H(ninf)
+        self.f2_even = H(ninf)
+        self.f2_odd = H(ninf)
+        comptime for k in range(Self.KH):
+            comptime for p in range(2):
+                var t = base + 2 * k + p
+                if t < 2 * w:
+                    var d = t - w
+                    var gap = Int32(abs(d))
+                    var value = Float16(0) if d == 0 else Float16(-min(q + gap * e, q2 + gap * e2))
+                    if p == 0:
+                        self.h_even[k] = value
+                    else:
+                        self.h_odd[k] = value
+
+
+@always_inline
+def _half_neighbors[
+    KH: Int
+](
+    state: _HalfState[KH],
+    parity: Int,
+    lane: Int,
+    ninf: Float16,
+    mut up_h: SIMD[DType.float16, KH],
+    mut up_e1: SIMD[DType.float16, KH],
+    mut up_e2: SIMD[DType.float16, KH],
+    mut left_h: SIMD[DType.float16, KH],
+    mut left_f1: SIMD[DType.float16, KH],
+    mut left_f2: SIMD[DType.float16, KH],
+    mut diag: SIMD[DType.float16, KH],
+):
+    """Gathers the previous anti-diagonal's upper, left, and diagonal neighbors via warp shuffles."""
+    var one: UInt32 = 1
+    if parity == 0:
+        var from_h = warp.shuffle_up(state.h_odd[KH - 1], one)
+        var from_f1 = warp.shuffle_up(state.f1_odd[KH - 1], one)
+        var from_f2 = warp.shuffle_up(state.f2_odd[KH - 1], one)
+        if lane == 0:
+            from_h = ninf
+            from_f1 = ninf
+            from_f2 = ninf
+        up_h = state.h_odd
+        up_e1 = state.e1_odd
+        up_e2 = state.e2_odd
+        left_h = state.h_odd.shift_right[1]()
+        left_f1 = state.f1_odd.shift_right[1]()
+        left_f2 = state.f2_odd.shift_right[1]()
+        left_h[0] = from_h
+        left_f1[0] = from_f1
+        left_f2[0] = from_f2
+        diag = state.h_even
+    else:
+        var from_h = warp.shuffle_down(state.h_even[0], one)
+        var from_e1 = warp.shuffle_down(state.e1_even[0], one)
+        var from_e2 = warp.shuffle_down(state.e2_even[0], one)
+        if lane == PAIR_LANES - 1:
+            from_h = ninf
+            from_e1 = ninf
+            from_e2 = ninf
+        up_h = state.h_even.shift_left[1]()
+        up_e1 = state.e1_even.shift_left[1]()
+        up_e2 = state.e2_even.shift_left[1]()
+        up_h[KH - 1] = from_h
+        up_e1[KH - 1] = from_e1
+        up_e2[KH - 1] = from_e2
+        left_h = state.h_even
+        left_f1 = state.f1_even
+        left_f2 = state.f2_even
+        diag = state.h_odd
+
+
+@always_inline
+def _half_recentre[
+    KH: Int
+](mut state: _HalfState[KH], valid: SIMD[DType.bool, KH], z: SIMD[DType.float16, KH], ninf: Float16):
+    """Shifts the warp's highest score of this step's cells to zero; minus infinity stays minus infinity.
+    (Diagonals past the matrix keep stale scores, which may drift out of fp16's exact range; no cell reads them.)"""
+    var top = valid.select(z, SIMD[DType.float16, KH](ninf)).reduce_max()
+    var high = Int32(top) if top > Float16(-30000) else Int32(-30000)
+    comptime for delta_shift in range(5):
+        high = max(high, warp.shuffle_xor(high, UInt32(1 << delta_shift)))
+    if high != 0 and high != -30000:
+        var shift = SIMD[DType.float16, KH](Float16(high))
+        state.h_even -= shift
+        state.h_odd -= shift
+        state.e1_even -= shift
+        state.e1_odd -= shift
+        state.e2_even -= shift
+        state.e2_odd -= shift
+        state.f1_even -= shift
+        state.f1_odd -= shift
+        state.f2_even -= shift
+        state.f2_odd -= shift
+
+
+@always_inline
+def _half_step[
+    K: Int, KH: Int
+](
+    r: Int,
+    lane: Int,
+    base: Int,
+    n: Int,
+    m: Int,
+    w: Int,
+    stride: Int,
+    offsets: SIMD[DType.int32, KH],
+    target: ImmPointer[UInt8, MutAnyOrigin],
+    query: ImmPointer[UInt8, MutAnyOrigin],
+    code: MutPointer[UInt8, MutAnyOrigin],
+    costs: _HalfCosts,
+    mut state: _HalfState[KH],
+    mut pending: Array[UInt8, K],
+):
+    """Computes one fp16 anti-diagonal `r`, stores completed odd code rows, and re-centres every `_RECENTRE`."""
+    comptime H = SIMD[DType.float16, KH]
+    comptime I = SIMD[DType.int32, KH]
+    comptime U = SIMD[DType.uint8, KH]
+    var parity = (r + w) & 1
+    var t = I(Int32(base + parity)) + offsets
+    var i = (I(Int32(r)) - (t - Int32(w))) >> 1
+    var j = I(Int32(r)) - i
+    var valid = t.lt(Int32(2 * w)) & i.ge(1) & i.le(Int32(n)) & j.ge(1) & j.le(Int32(m))
+    var tc = U(0)
+    var qc = U(0)
+    comptime for k in range(KH):
+        if valid[k]:
+            tc[k] = target[unsafe_offset=Int(i[k]) - 1]
+            qc[k] = query[unsafe_offset=Int(j[k]) - 1]
+    var sc = (tc.eq(4) | qc.eq(4)).select(H(costs.wild), tc.eq(qc).select(H(costs.match_score), H(costs.mismatch)))
+    var up_h = H(0)
+    var up_e1 = H(0)
+    var up_e2 = H(0)
+    var left_h = H(0)
+    var left_f1 = H(0)
+    var left_f2 = H(0)
+    var diag = H(0)
+    _half_neighbors[KH](state, parity, lane, costs.ninf, up_h, up_e1, up_e2, left_h, left_f1, left_f2, diag)
+    var z = diag + sc
+    var de1 = max(up_h - costs.qe, up_e1 - costs.eh)
+    var de2 = max(up_h - costs.qe2, up_e2 - costs.e2h)
+    var df1 = max(left_h - costs.qe, left_f1 - costs.eh)
+    var df2 = max(left_h - costs.qe2, left_f2 - costs.e2h)
+    var c = de1.gt(z).select(U(1), U(0))
+    z = max(z, de1)
+    c = df1.gt(z).select(U(2), c)
+    z = max(z, df1)
+    c = de2.gt(z).select(U(3), c)
+    z = max(z, de2)
+    c = df2.gt(z).select(U(4), c)
+    z = max(z, df2)
+    c |= de1.gt(z - costs.qh).select(U(0x08), U(0))
+    c |= df1.gt(z - costs.qh).select(U(0x10), U(0))
+    c |= de2.gt(z - costs.q2h).select(U(0x20), U(0))
+    c |= df2.gt(z - costs.q2h).select(U(0x40), U(0))
+    comptime for k in range(KH):
+        if parity == 0:
+            pending[2 * k] = c[k]
+        else:
+            pending[2 * k + 1] = c[k]
+    if parity == 0:
+        state.h_even = valid.select(z, state.h_even)
+        state.e1_even = valid.select(de1, state.e1_even)
+        state.e2_even = valid.select(de2, state.e2_even)
+        state.f1_even = valid.select(df1, state.f1_even)
+        state.f2_even = valid.select(df2, state.f2_even)
+    else:
+        state.h_odd = valid.select(z, state.h_odd)
+        state.e1_odd = valid.select(de1, state.e1_odd)
+        state.e2_odd = valid.select(de2, state.e2_odd)
+        state.f1_odd = valid.select(df1, state.f1_odd)
+        state.f2_odd = valid.select(df2, state.f2_odd)
+    if (r & 1) == 1 and r <= n + m + 1 and base < 2 * w:
+        _store_codes[K](code.unsafe_offset((r >> 1) * stride + base), pending)
+    if r % _RECENTRE == 0:
+        _half_recentre[KH](state, valid, z, costs.ninf)
+
+
 def _half_kernel[
     K: Int
 ](
@@ -390,9 +714,6 @@ def _half_kernel[
     score ever reaches."""
     comptime assert K % 4 == 0, "two vectors of an even width"
     comptime KH = K // 2
-    comptime H = SIMD[DType.float16, KH]
-    comptime I = SIMD[DType.int32, KH]
-    comptime U = SIMD[DType.uint8, KH]
     var slot = Int(block_idx.x) * (_WARPS * WARP_SIZE // PAIR_LANES) + Int(thread_idx.x) // PAIR_LANES
     var active = slot < Int(group)
     var pair = Int(pair_ids[unsafe_offset=slot]) if active else 0
@@ -406,163 +727,15 @@ def _half_kernel[
     var code = codes.unsafe_offset(Int(code_offsets[unsafe_offset=pair]))
     var steps = Int(warp.max(Int32(n + m)))
     var stride = code_stride(w, K)
-    var ninf = neg_inf[DType.float16]()
-    var qe = Float16(q + e)
-    var qe2 = Float16(q2 + e2)
-    var qh = Float16(q)
-    var q2h = Float16(q2)
-    var eh = Float16(e)
-    var e2h = Float16(e2)
-    var match_score = Float16(a)
-    var mismatch = Float16(-b)
-    var wild = Float16(-ambi)
     var base = lane * K
-    # Even and odd diagonals' latest cells: the boundary cells first.
-    var h_even = H(ninf)
-    var h_odd = H(ninf)
-    comptime for k in range(KH):
-        comptime for p in range(2):
-            var t = base + 2 * k + p
-            if t < 2 * w:
-                var d = t - w
-                var gap = Int32(abs(d))
-                var value = Float16(0) if d == 0 else Float16(-min(q + gap * e, q2 + gap * e2))
-                if p == 0:
-                    h_even[k] = value
-                else:
-                    h_odd[k] = value
-    var e1_even = H(ninf)
-    var e1_odd = H(ninf)
-    var e2_even = H(ninf)
-    var e2_odd = H(ninf)
-    var f1_even = H(ninf)
-    var f1_odd = H(ninf)
-    var f2_even = H(ninf)
-    var f2_odd = H(ninf)
+    var costs = _HalfCosts(a, b, ambi, q, e, q2, e2)
+    var state = _HalfState[KH](costs.ninf, base, w, q, e, q2, e2)
     var pending = Array[UInt8, K](fill=0)
-    var offsets = I(0)
+    var offsets = SIMD[DType.int32, KH](0)
     comptime for k in range(KH):
         offsets[k] = Int32(2 * k)
     for r in range(2, steps + 1):
-        var parity = (r + w) & 1
-        var one: UInt32 = 1
-        # The step's cells: diagonal `t`, row `i`, column `j`, and whether they are inside the band and the matrix.
-        var t = I(Int32(base + parity)) + offsets
-        var d = t - Int32(w)
-        var i = (I(Int32(r)) - d) >> 1
-        var j = I(Int32(r)) - i
-        var valid = t.lt(Int32(2 * w)) & i.ge(1) & i.le(Int32(n)) & j.ge(1) & j.le(Int32(m))
-        var tc = U(0)
-        var qc = U(0)
-        comptime for k in range(KH):
-            if valid[k]:
-                tc[k] = target[unsafe_offset=Int(i[k]) - 1]
-                qc[k] = query[unsafe_offset=Int(j[k]) - 1]
-        var sc = tc.eq(qc).select(H(match_score), H(mismatch))
-        sc = (tc.eq(4) | qc.eq(4)).select(H(wild), sc)
-        var up_h: H
-        var up_e1: H
-        var up_e2: H
-        var left_h: H
-        var left_f1: H
-        var left_f2: H
-        var diag: H
-        if parity == 0:
-            # Even diagonals: the cell above is the odd diagonal after, in this lane; the one to the left the odd
-            # diagonal before, the last of the lane below for the first.
-            var from_h = warp.shuffle_up(h_odd[KH - 1], one)
-            var from_f1 = warp.shuffle_up(f1_odd[KH - 1], one)
-            var from_f2 = warp.shuffle_up(f2_odd[KH - 1], one)
-            if lane == 0:
-                from_h = ninf
-                from_f1 = ninf
-                from_f2 = ninf
-            up_h = h_odd
-            up_e1 = e1_odd
-            up_e2 = e2_odd
-            left_h = h_odd.shift_right[1]()
-            left_f1 = f1_odd.shift_right[1]()
-            left_f2 = f2_odd.shift_right[1]()
-            left_h[0] = from_h
-            left_f1[0] = from_f1
-            left_f2[0] = from_f2
-            diag = h_even
-        else:
-            # Odd diagonals: the cell above is the even diagonal after, the first of the lane above for the last;
-            # the one to the left the even diagonal before, in this lane.
-            var from_h = warp.shuffle_down(h_even[0], one)
-            var from_e1 = warp.shuffle_down(e1_even[0], one)
-            var from_e2 = warp.shuffle_down(e2_even[0], one)
-            if lane == PAIR_LANES - 1:
-                from_h = ninf
-                from_e1 = ninf
-                from_e2 = ninf
-            up_h = h_even.shift_left[1]()
-            up_e1 = e1_even.shift_left[1]()
-            up_e2 = e2_even.shift_left[1]()
-            up_h[KH - 1] = from_h
-            up_e1[KH - 1] = from_e1
-            up_e2[KH - 1] = from_e2
-            left_h = h_even
-            left_f1 = f1_even
-            left_f2 = f2_even
-            diag = h_odd
-        var z = diag + sc
-        var de1 = max(up_h - qe, up_e1 - eh)
-        var de2 = max(up_h - qe2, up_e2 - e2h)
-        var df1 = max(left_h - qe, left_f1 - eh)
-        var df2 = max(left_h - qe2, left_f2 - e2h)
-        var c = de1.gt(z).select(U(1), U(0))
-        z = max(z, de1)
-        c = df1.gt(z).select(U(2), c)
-        z = max(z, df1)
-        c = de2.gt(z).select(U(3), c)
-        z = max(z, de2)
-        c = df2.gt(z).select(U(4), c)
-        z = max(z, df2)
-        c |= de1.gt(z - qh).select(U(0x08), U(0))
-        c |= df1.gt(z - qh).select(U(0x10), U(0))
-        c |= de2.gt(z - q2h).select(U(0x20), U(0))
-        c |= df2.gt(z - q2h).select(U(0x40), U(0))
-        comptime for k in range(KH):
-            if parity == 0:
-                pending[2 * k] = c[k]
-            else:
-                pending[2 * k + 1] = c[k]
-        if parity == 0:
-            h_even = valid.select(z, h_even)
-            e1_even = valid.select(de1, e1_even)
-            e2_even = valid.select(de2, e2_even)
-            f1_even = valid.select(df1, f1_even)
-            f2_even = valid.select(df2, f2_even)
-        else:
-            h_odd = valid.select(z, h_odd)
-            e1_odd = valid.select(de1, e1_odd)
-            e2_odd = valid.select(de2, e2_odd)
-            f1_odd = valid.select(df1, f1_odd)
-            f2_odd = valid.select(df2, f2_odd)
-        if (r & 1) == 1 and r <= n + m + 1 and base < 2 * w:
-            _store_codes[K](code.unsafe_offset((r >> 1) * stride + base), pending)
-        if r % _RECENTRE == 0:
-            # The warp's highest score of this step's cells to zero: every score less it, minus infinity kept.
-            # (Diagonals past the matrix keep stale scores, which may drift out of fp16's exact range; no cell
-            # reads them.)
-            var top = valid.select(z, H(ninf)).reduce_max()
-            var high = Int32(top) if top > Float16(-30000) else Int32(-30000)
-            comptime for delta_shift in range(5):
-                high = max(high, warp.shuffle_xor(high, UInt32(1 << delta_shift)))
-            if high != 0 and high != -30000:
-                var shift = H(Float16(high))
-                h_even -= shift
-                h_odd -= shift
-                e1_even -= shift
-                e1_odd -= shift
-                e2_even -= shift
-                e2_odd -= shift
-                f1_even -= shift
-                f1_odd -= shift
-                f2_even -= shift
-                f2_odd -= shift
+        _half_step[K, KH](r, lane, base, n, m, w, stride, offsets, target, query, code, costs, state, pending)
     if active and ((n + m) & 1) == 0 and n + m == steps and base < 2 * w:
         _store_codes[K](code.unsafe_offset(((n + m) >> 1) * stride + base), pending)
     syncwarp()

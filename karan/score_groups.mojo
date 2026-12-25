@@ -28,7 +28,7 @@ from std.math import ceildiv, clamp
 from std.memory import stack_allocation
 from std.memory.pointer import AddressSpace
 from max.gpu import WARP_SIZE, barrier, block_idx, thread_idx
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from max.gpu.primitives.warp import shuffle_up, shuffle_xor
 
 from .gotoh import AffineGapCosts, AlignmentMode
@@ -92,6 +92,129 @@ def group_score_kernel[
 
 
 @always_inline
+def _warp_max_steps(rows: Int, lanes: Int) -> Int32:
+    """The warp's longest pipeline sweep count, shared across every lane so shuffles stay aligned."""
+    var steps = Int32(rows + lanes)
+    var span = UInt32(1)
+    while span < UInt32(WARP_SIZE):
+        steps = max(steps, shuffle_xor(steps, span))
+        span *= 2
+    return steps
+
+
+@always_inline
+def _preload_columns[
+    columns_per_lane: Int
+](letters: Pointer[UInt8, MutAnyOrigin], second_start: Int, first_column: Int, columns: Int) -> Array[
+    Int32, columns_per_lane
+]:
+    """Loads this lane's column symbols, clamped inside the sequence; empty sequences skip tape reads."""
+    var symbols = Array[Int32, columns_per_lane](fill=0)
+    # A pair with no columns has no letters of its own to read: the last pair's would lie past the tape.
+    if columns > 0:
+        comptime for slot in range(columns_per_lane):
+            var column = clamp(first_column + slot, 0, columns - 1)
+            symbols[slot] = Int32(letters[unsafe_offset=second_start + column])
+    return symbols^
+
+
+@always_inline
+def _step_group_row[
+    mode: AlignmentMode, columns_per_lane: Int, shifted: Bool
+](
+    letters: Pointer[UInt8, MutAnyOrigin],
+    table: Pointer[Int32, MutAnyOrigin, address_space=AddressSpace.shared],
+    symbols: Array[Int32, columns_per_lane],
+    first_start: Int,
+    row: Int,
+    rows: Int,
+    width: Int,
+    first_column: Int,
+    owned: Int,
+    columns: Int,
+    open: Int32,
+    extend: Int32,
+    opening: Int32,
+    mut above_left: Int32,
+    left_score: Int32,
+    left_insertion: Int32,
+    mut scores: Array[Int32, columns_per_lane],
+    mut deletions: Array[Int32, columns_per_lane],
+    mut edge_score: Int32,
+    mut edge_insertion: Int32,
+    mut reported: Int32,
+    mut best: Int32,
+):
+    """Advances one lane through its `columns_per_lane` cells on `row`."""
+    var row_base = Int(letters[unsafe_offset=first_start + row - 1]) * width
+    var running_score = left_score
+    var running_insertion = left_insertion
+    comptime for slot in range(columns_per_lane):
+        var diagonal = above_left + table[unsafe_offset=row_base + Int(symbols[slot])]
+        var deletion: Int32
+        var insertion: Int32
+        comptime if shifted:
+            deletion = max(scores[slot] + opening, deletions[slot])
+            insertion = max(running_score + opening, running_insertion)
+        else:
+            deletion = max(scores[slot] + open, deletions[slot] + extend)
+            insertion = max(running_score + open, running_insertion + extend)
+        var score = max(max(diagonal, deletion), insertion)
+        comptime if mode == AlignmentMode.LOCAL:
+            score = max(score, 0)
+            if slot < owned:
+                best = max(best, score)
+        above_left = scores[slot]
+        scores[slot] = score
+        deletions[slot] = deletion
+        running_score = score
+        running_insertion = insertion
+    edge_score = running_score
+    edge_insertion = running_insertion
+    comptime if shifted:
+        if row == rows and owned > 0 and first_column + owned == columns:
+            reported = scores[owned - 1]
+
+
+@always_inline
+def _emit_group_result[
+    mode: AlignmentMode, lanes: Int, shifted: Bool
+](
+    live: Bool,
+    member: Int,
+    pair: Int,
+    rows: Int,
+    columns: Int,
+    owned: Int,
+    first_column: Int,
+    open: Int32,
+    extend: Int32,
+    reported: Int32,
+    mut best: Int32,
+    results: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+):
+    """Reduces a local pair across its lane group, or shifts and stores a global pair's corner."""
+    comptime if mode == AlignmentMode.LOCAL:
+        # The group's best, every lane of the warp taking part, the groups' halves never mixing.
+        var reach = UInt32(1)
+        while reach < UInt32(lanes):
+            best = max(best, shuffle_xor(best, reach))
+            reach *= 2
+        if live and member == 0:
+            results[unsafe_offset=pair] = best
+    else:
+        # The lane holding the last column holds the corner, shifted back; with no columns, or no rows,
+        # the corner is the border's, a gap over the other side or nothing.
+        var letters_total = Int32(rows + columns)
+        var corner = Int32(0) if letters_total == 0 else open + (letters_total - 1) * extend
+        if rows > 0 and columns > 0:
+            corner = reported + letters_total * extend
+        var holder = member == 0 if columns == 0 or rows == 0 else (owned > 0 and first_column + owned == columns)
+        if live and holder:
+            results[unsafe_offset=pair] = corner
+
+
+@always_inline
 def group_scores[
     mode: AlignmentMode, lanes: Int, columns_per_lane: Int, per_word: Int
 ](
@@ -144,21 +267,10 @@ def group_scores[
         columns = Int(shapes[unsafe_offset=3 * pair + 2])
         second_start = first_start + ceildiv(rows, per_word) * per_word
 
-    # The warp steps as far as its longest pair needs, every lane in every step.
-    var steps = Int32(rows + lanes)
-    var span = UInt32(1)
-    while span < UInt32(WARP_SIZE):
-        steps = max(steps, shuffle_xor(steps, span))
-        span *= 2
-
+    var steps = _warp_max_steps(rows, lanes)
     var first_column = member * columns_per_lane
     var owned = clamp(columns - first_column, 0, columns_per_lane)
-    var symbols = Array[Int32, columns_per_lane](fill=0)
-    # A pair with no columns has no letters of its own to read: the last pair's would lie past the tape.
-    if columns > 0:
-        comptime for slot in range(columns_per_lane):
-            var column = clamp(first_column + slot, 0, columns - 1)
-            symbols[slot] = Int32(letters[unsafe_offset=second_start + column])
+    var symbols = _preload_columns[columns_per_lane](letters, second_start, first_column, columns)
 
     # The border: a global alignment's, shifted, `open - extend` but at the origin, which is 0; a local
     # one's 0. A gap layer at the border is a gap's cost more than the cell, so a path never takes it.
@@ -175,8 +287,6 @@ def group_scores[
     var best = Int32(0)
     for step in range(1, Int(steps) + 1):
         var row = step - member
-        # The lane before hands over its last column of this row, which it computed a step ago; the
-        # group's first lane reads the matrix's left edge instead.
         var left_score = shuffle_up(edge_score, 1)
         var left_insertion = shuffle_up(edge_insertion, 1)
         if member == 0:
@@ -185,53 +295,34 @@ def group_scores[
         var above_left = above_left_carry
         above_left_carry = left_score
         if row >= 1 and row <= rows:
-            var row_base = Int(letters[unsafe_offset=first_start + row - 1]) * width
-            var running_score = left_score
-            var running_insertion = left_insertion
-            comptime for slot in range(columns_per_lane):
-                var diagonal = above_left + table[unsafe_offset=row_base + Int(symbols[slot])]
-                var deletion: Int32
-                var insertion: Int32
-                comptime if shifted:
-                    deletion = max(scores[slot] + opening, deletions[slot])
-                    insertion = max(running_score + opening, running_insertion)
-                else:
-                    deletion = max(scores[slot] + open, deletions[slot] + extend)
-                    insertion = max(running_score + open, running_insertion + extend)
-                var score = max(max(diagonal, deletion), insertion)
-                comptime if mode == AlignmentMode.LOCAL:
-                    score = max(score, 0)
-                    if slot < owned:
-                        best = max(best, score)
-                above_left = scores[slot]
-                scores[slot] = score
-                deletions[slot] = deletion
-                running_score = score
-                running_insertion = insertion
-            edge_score = running_score
-            edge_insertion = running_insertion
-            comptime if shifted:
-                if row == rows and owned > 0 and first_column + owned == columns:
-                    reported = scores[owned - 1]
+            _step_group_row[mode, columns_per_lane, shifted](
+                letters,
+                table,
+                symbols,
+                first_start,
+                row,
+                rows,
+                width,
+                first_column,
+                owned,
+                columns,
+                open,
+                extend,
+                opening,
+                above_left,
+                left_score,
+                left_insertion,
+                scores,
+                deletions,
+                edge_score,
+                edge_insertion,
+                reported,
+                best,
+            )
 
-    comptime if mode == AlignmentMode.LOCAL:
-        # The group's best, every lane of the warp taking part, the groups' halves never mixing.
-        var reach = UInt32(1)
-        while reach < UInt32(lanes):
-            best = max(best, shuffle_xor(best, reach))
-            reach *= 2
-        if live and member == 0:
-            results[unsafe_offset=pair] = best
-    else:
-        # The lane holding the last column holds the corner, shifted back; with no columns, or no rows,
-        # the corner is the border's, a gap over the other side or nothing.
-        var letters_total = Int32(rows + columns)
-        var corner = Int32(0) if letters_total == 0 else open + (letters_total - 1) * extend
-        if rows > 0 and columns > 0:
-            corner = reported + letters_total * extend
-        var holder = member == 0 if columns == 0 or rows == 0 else (owned > 0 and first_column + owned == columns)
-        if live and holder:
-            results[unsafe_offset=pair] = corner
+    _emit_group_result[mode, lanes, shifted](
+        live, member, pair, rows, columns, owned, first_column, open, extend, reported, best, results
+    )
 
 
 def shape_for(longest_rows: Int, longest_columns: Int) -> Int:
@@ -384,40 +475,19 @@ def grouped_scores[
     return results^
 
 
-def _grouped_scores_tier[
-    mode: AlignmentMode
-](
-    scope: DeviceScope,
+@always_inline
+def _measure_score_stretches(
     firsts: List[String],
     seconds: List[String],
     indices: List[Int],
-    alphabet: String,
-    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
-    scoring: AffineGapCosts,
-    threads: Int,
-    gpu_id: Int,
-    mut failed: List[Bool],
-) raises -> List[Int32]:
-    """The named pairs' scores, several pairs a warp (see the module's notes), or None when the widest
-    second sequence among them is wider than any shape spans. A letter outside the alphabet raises as
-    `translate` does, for the first pair in order holding one."""
-    var pairs = len(indices)
-    failed = List[Bool](length=pairs, fill=False)
-    if pairs == 0:
-        return List[Int32]()
-    var size = alphabet.byte_length()
-    var bits = 2 if size <= 4 else (4 if size <= 16 else 8)
-    var per_word = 32 // bits
-    var bases = alphabet == "ACGT"
-    var workers = max(threads, 1)
-
-    var chunks = Chunks(scope, pairs, workers)
-    ref chunk_starts = chunks.starts
-    ref bounds = chunks.bounds
+    bounds: List[Int],
+    per_word: Int,
+    workers: Int,
+    mut begins: List[Int],
+) -> Tuple[Int, Int]:
+    """Measures every stretch's packed word count and longest sides, fills `begins` prefix sums, and returns
+    the batch's longest row and column lengths."""
     var stretches = len(bounds) - 1
-
-    # Every stretch measured over the threads asked for: its words on the tape, its longest first and second
-    # sequences.
     var measures = List[Int](length=3 * stretches, fill=0)
     var measure_ptr = measures.unsafe_ptr()
     var bound_ptr = bounds.unsafe_ptr()
@@ -443,14 +513,179 @@ def _grouped_scores_tier[
     var longest_rows = 0
     var longest_columns = 0
     var words = 0
-    var begins = List[Int](capacity=stretches + 1)
+    begins = List[Int](capacity=stretches + 1)
     for stretch in range(stretches):
         begins.append(words)
         words += measures[3 * stretch]
         longest_rows = max(longest_rows, measures[3 * stretch + 1])
         longest_columns = max(longest_columns, measures[3 * stretch + 2])
     begins.append(words)
-    var chosen = shape_for(longest_rows, longest_columns)
+    return (longest_rows, longest_columns)
+
+
+@always_inline
+def _pack_score_chunk(
+    firsts: List[String],
+    seconds: List[String],
+    indices: List[Int],
+    codes_by_byte: Array[UInt8, 256],
+    bits: Int,
+    per_word: Int,
+    bases: Bool,
+    tape: MutPointer[UInt32, _],
+    places: MutPointer[UInt32, _],
+    flags: MutPointer[Bool, _],
+    begins: List[Int],
+    bounds: List[Int],
+    first_stretch: Int,
+    stop_stretch: Int,
+):
+    """Packs one chunk's stretches onto the pinned tape and shape buffers in parallel."""
+    var begin_ptr = begins.unsafe_ptr()
+    var bound_ptr = bounds.unsafe_ptr()
+
+    def pack(
+        part: Int,
+    ) {
+        imm firsts,
+        imm seconds,
+        imm indices,
+        imm codes_by_byte,
+        imm bits,
+        imm per_word,
+        imm bases,
+        imm tape,
+        imm places,
+        imm flags,
+        imm begin_ptr,
+        imm bound_ptr,
+        imm first_stretch,
+    }:
+        """Stretch `first_stretch + part`'s pairs onto the tape and their places, flagging a pair
+        holding a letter outside the alphabet."""
+        var stretch = first_stretch + part
+        var start = begin_ptr[unsafe_offset=stretch]
+        for slot in range(bound_ptr[unsafe_offset=stretch], bound_ptr[unsafe_offset=stretch + 1]):
+            var index = indices[slot]
+            var first = firsts[index].byte_length()
+            var second = seconds[index].byte_length()
+            places[unsafe_offset=3 * slot] = UInt32(start)
+            places[unsafe_offset=3 * slot + 1] = UInt32(first)
+            places[unsafe_offset=3 * slot + 2] = UInt32(second)
+            var known = packed_into(firsts[index], codes_by_byte, bits, per_word, bases, tape.unsafe_offset(start))
+            start += ceildiv(first, per_word)
+            known = (
+                packed_into(seconds[index], codes_by_byte, bits, per_word, bases, tape.unsafe_offset(start)) and known
+            )
+            start += ceildiv(second, per_word)
+            if not known:
+                flags[unsafe_offset=slot] = True
+
+    spread(pack, stop_stretch - first_stretch, stop_stretch - first_stretch)
+
+
+@always_inline
+def _enqueue_score_chunk[
+    mode: AlignmentMode
+](
+    scope: DeviceScope,
+    copier: DeviceContext[],
+    streams: Bool,
+    codes: HostBuffer[DType.uint32],
+    shapes: HostBuffer[DType.uint32],
+    codes_buffer: DeviceBuffer[DType.uint32],
+    letters_buffer: DeviceBuffer[DType.uint8],
+    shapes_buffer: DeviceBuffer[DType.uint32],
+    substitutions_buffer: DeviceBuffer[SubstitutionDType],
+    results_buffer: DeviceBuffer[ScoreDType],
+    first_pair: Int,
+    chunk_pairs: Int,
+    first_word: Int,
+    chunk_words: Int,
+    bits: Int,
+    per_word: Int,
+    chosen: Int,
+    size: Int,
+    scoring: AffineGapCosts,
+) raises:
+    """Enqueues one chunk's host-to-device copies, unpack kernel, and group scoring kernel."""
+    ref copies = copier if streams else scope.context
+    if chunk_words > 0:
+        copies.enqueue_copy(
+            codes_buffer.create_sub_buffer[DType.uint32](first_word, chunk_words),
+            codes.create_sub_buffer[DType.uint32](first_word, chunk_words),
+        )
+    copies.enqueue_copy(
+        shapes_buffer.create_sub_buffer[DType.uint32](3 * first_pair, 3 * chunk_pairs),
+        shapes.create_sub_buffer[DType.uint32](3 * first_pair, 3 * chunk_pairs),
+    )
+    if streams:
+        var landed = copier.create_event()
+        copier.stream().record_event(landed)
+        scope.context.stream().enqueue_wait_for(landed)
+    comptime for packing in range(3):
+        comptime letter_bits = [2, 4, 8][packing]
+        if bits == letter_bits:
+            if chunk_words > 0:
+                scope.context.enqueue_function[unpack_kernel[letter_bits]](
+                    codes_buffer.create_sub_buffer[DType.uint32](first_word, chunk_words).unsafe_ptr(),
+                    letters_buffer.create_sub_buffer[DType.uint8](
+                        first_word * per_word, chunk_words * per_word
+                    ).unsafe_ptr(),
+                    Int32(chunk_words),
+                    grid_dim=ceildiv(chunk_words, THREADS_PER_BLOCK),
+                    block_dim=THREADS_PER_BLOCK,
+                )
+            comptime for shape in range(SHAPES):
+                if shape == chosen:
+                    comptime lanes = SHAPE_LANES[shape]
+                    comptime kernel = group_score_kernel[mode, lanes, SHAPE_COLUMNS[shape], 32 // letter_bits]
+                    scope.context.enqueue_function[kernel](
+                        letters_buffer.unsafe_ptr(),
+                        shapes_buffer.create_sub_buffer[DType.uint32](3 * first_pair, 3 * chunk_pairs).unsafe_ptr(),
+                        substitutions_buffer.unsafe_ptr(),
+                        results_buffer.create_sub_buffer[ScoreDType](first_pair, chunk_pairs).unsafe_ptr(),
+                        Int32(chunk_pairs),
+                        Int32(size),
+                        scoring.open,
+                        scoring.extend,
+                        grid_dim=ceildiv(chunk_pairs, THREADS_PER_BLOCK // lanes),
+                        block_dim=THREADS_PER_BLOCK,
+                    )
+
+
+def _grouped_scores_tier[
+    mode: AlignmentMode
+](
+    scope: DeviceScope,
+    firsts: List[String],
+    seconds: List[String],
+    indices: List[Int],
+    alphabet: String,
+    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
+    scoring: AffineGapCosts,
+    threads: Int,
+    gpu_id: Int,
+    mut failed: List[Bool],
+) raises -> List[Int32]:
+    """Scores one lane-width tier of pairs, flagging any pair holding a letter outside the alphabet."""
+    var pairs = len(indices)
+    failed = List[Bool](length=pairs, fill=False)
+    if pairs == 0:
+        return List[Int32]()
+    var size = alphabet.byte_length()
+    var bits = 2 if size <= 4 else (4 if size <= 16 else 8)
+    var per_word = 32 // bits
+    var bases = alphabet == "ACGT"
+    var workers = max(threads, 1)
+
+    var chunks = Chunks(scope, pairs, workers)
+    ref chunk_starts = chunks.starts
+    ref bounds = chunks.bounds
+    var begins = List[Int]()
+    var longest = _measure_score_stretches(firsts, seconds, indices, bounds, per_word, workers, begins)
+    var words = begins[len(bounds) - 1]
+    var chosen = shape_for(longest[0], longest[1])
 
     var shapes = scope.context.enqueue_create_host_buffer[DType.uint32](3 * pairs)
     var codes = scope.context.enqueue_create_host_buffer[DType.uint32](max(words, 1))
@@ -465,103 +700,51 @@ def _grouped_scores_tier[
     var streams = Bool(copies)
     var copier = copies.take() if streams else DeviceContext(device_id=gpu_id)
     var codes_by_byte = code_table(alphabet)
-    var tape = codes.unsafe_ptr()
-    var places = shapes.unsafe_ptr()
-    var flags = failed.unsafe_ptr()
-    var begin_ptr = begins.unsafe_ptr()
 
     for chunk in range(len(chunk_starts) - 1):
         var first_stretch = chunk_starts[chunk]
         var stop_stretch = chunk_starts[chunk + 1]
-
-        def pack(
-            part: Int,
-        ) {
-            imm firsts,
-            imm seconds,
-            imm indices,
-            imm codes_by_byte,
-            imm bits,
-            imm per_word,
-            imm bases,
-            imm tape,
-            imm places,
-            imm flags,
-            imm begin_ptr,
-            imm bound_ptr,
-            imm first_stretch,
-        }:
-            """Stretch `first_stretch + part`'s pairs onto the tape and their places, flagging a pair
-            holding a letter outside the alphabet."""
-            var stretch = first_stretch + part
-            var start = begin_ptr[unsafe_offset=stretch]
-            for slot in range(bound_ptr[unsafe_offset=stretch], bound_ptr[unsafe_offset=stretch + 1]):
-                var index = indices[slot]
-                var first = firsts[index].byte_length()
-                var second = seconds[index].byte_length()
-                places[unsafe_offset=3 * slot] = UInt32(start)
-                places[unsafe_offset=3 * slot + 1] = UInt32(first)
-                places[unsafe_offset=3 * slot + 2] = UInt32(second)
-                var known = packed_into(firsts[index], codes_by_byte, bits, per_word, bases, tape.unsafe_offset(start))
-                start += ceildiv(first, per_word)
-                known = (
-                    packed_into(seconds[index], codes_by_byte, bits, per_word, bases, tape.unsafe_offset(start))
-                    and known
-                )
-                start += ceildiv(second, per_word)
-                if not known:
-                    flags[unsafe_offset=slot] = True
-
-        spread(pack, stop_stretch - first_stretch, stop_stretch - first_stretch)
-
-        # The chunk's tape and places over, unpacked, scored: all enqueued, the host on to the next.
+        _pack_score_chunk(
+            firsts,
+            seconds,
+            indices,
+            codes_by_byte,
+            bits,
+            per_word,
+            bases,
+            codes.unsafe_ptr(),
+            shapes.unsafe_ptr(),
+            failed.unsafe_ptr(),
+            begins,
+            bounds,
+            first_stretch,
+            stop_stretch,
+        )
         var first_pair = bounds[first_stretch]
         var chunk_pairs = bounds[stop_stretch] - first_pair
         var first_word = begins[first_stretch]
         var chunk_words = begins[stop_stretch] - first_word
-        ref copies = copier if streams else scope.context
-        if chunk_words > 0:
-            copies.enqueue_copy(
-                codes_buffer.create_sub_buffer[DType.uint32](first_word, chunk_words),
-                codes.create_sub_buffer[DType.uint32](first_word, chunk_words),
-            )
-        copies.enqueue_copy(
-            shapes_buffer.create_sub_buffer[DType.uint32](3 * first_pair, 3 * chunk_pairs),
-            shapes.create_sub_buffer[DType.uint32](3 * first_pair, 3 * chunk_pairs),
+        _enqueue_score_chunk[mode](
+            scope,
+            copier,
+            streams,
+            codes,
+            shapes,
+            codes_buffer,
+            letters_buffer,
+            shapes_buffer,
+            substitutions_buffer,
+            results_buffer,
+            first_pair,
+            chunk_pairs,
+            first_word,
+            chunk_words,
+            bits,
+            per_word,
+            chosen,
+            size,
+            scoring,
         )
-        if streams:
-            var landed = copier.create_event()
-            copier.stream().record_event(landed)
-            scope.context.stream().enqueue_wait_for(landed)
-        comptime for packing in range(3):
-            comptime letter_bits = [2, 4, 8][packing]
-            if bits == letter_bits:
-                if chunk_words > 0:
-                    scope.context.enqueue_function[unpack_kernel[letter_bits]](
-                        codes_buffer.create_sub_buffer[DType.uint32](first_word, chunk_words).unsafe_ptr(),
-                        letters_buffer.create_sub_buffer[DType.uint8](
-                            first_word * per_word, chunk_words * per_word
-                        ).unsafe_ptr(),
-                        Int32(chunk_words),
-                        grid_dim=ceildiv(chunk_words, THREADS_PER_BLOCK),
-                        block_dim=THREADS_PER_BLOCK,
-                    )
-                comptime for shape in range(SHAPES):
-                    if shape == chosen:
-                        comptime lanes = SHAPE_LANES[shape]
-                        comptime kernel = group_score_kernel[mode, lanes, SHAPE_COLUMNS[shape], 32 // letter_bits]
-                        scope.context.enqueue_function[kernel](
-                            letters_buffer.unsafe_ptr(),
-                            shapes_buffer.create_sub_buffer[DType.uint32](3 * first_pair, 3 * chunk_pairs).unsafe_ptr(),
-                            substitutions_buffer.unsafe_ptr(),
-                            results_buffer.create_sub_buffer[ScoreDType](first_pair, chunk_pairs).unsafe_ptr(),
-                            Int32(chunk_pairs),
-                            Int32(size),
-                            scoring.open,
-                            scoring.extend,
-                            grid_dim=ceildiv(chunk_pairs, THREADS_PER_BLOCK // lanes),
-                            block_dim=THREADS_PER_BLOCK,
-                        )
 
     scope.context.synchronize()
     copier.synchronize()

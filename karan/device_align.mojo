@@ -277,141 +277,111 @@ def global_border(length: Int, gaps: AffineGapCosts, entering: GapRun = GapRun.O
 # region Batches
 
 
-def batch_kernel[
+@always_inline
+def _batch_strip[
     mode: AlignmentMode, record: Bool
 ](
+    table: Pointer[Scalar[SubstitutionDType], MutAnyOrigin, address_space=AddressSpace.shared],
+    carry_scores: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
+    carry_insertions: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
+    corner: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
     sequences: Pointer[Scalar[SymbolDType], MutAnyOrigin],
-    offsets: Pointer[Scalar[OffsetDType], MutAnyOrigin],
-    substitutions: Pointer[Scalar[SubstitutionDType], MutAnyOrigin],
+    changes: Pointer[Scalar[ChangeDType], MutAnyOrigin],
+    strip: Int,
+    lane: Int,
+    warp: Int,
+    size: Int,
+    rows: Int,
+    columns: Int,
+    first_start: Int,
+    second_start: Int,
+    stride: Int64,
+    strip_words: Int,
+    decisions_at: Int,
+    gaps: AffineGapCosts,
+    mut best: Int32,
+    mut best_place: Int64,
+):
+    """One warp's sweep over a `STRIP_WIDTH`-column strip of a batch pair, reading its left column from shared
+    carry and writing its right column back; the caller issues `syncwarp()` between strips."""
+    var first_column = strip * STRIP_WIDTH + lane * STRIP_COLUMNS
+    var owned = clamp(columns - first_column, 0, STRIP_COLUMNS)
+    var symbols = Array[Int32, STRIP_COLUMNS](fill=0)
+    var scores = Array[Int32, STRIP_COLUMNS](fill=0)
+    var deletions = Array[Int32, STRIP_COLUMNS](fill=0)
+    comptime for slot in range(STRIP_COLUMNS):
+        # A lane past the last column reads the last one's letter, its cells never counted.
+        symbols[slot] = Int32(sequences[unsafe_offset=second_start + max(min(first_column + slot, columns - 1), 0)])
+        comptime if mode == AlignmentMode.GLOBAL:
+            scores[slot] = gaps.run(first_column + slot + 1)
+        deletions[slot] = scores[slot] + gaps.open + gaps.extend
+    var edge_score = gaps.run(first_column + STRIP_COLUMNS) if mode == AlignmentMode.GLOBAL else Int32(0)
+    var edge_insertion = edge_score + gaps.open + gaps.extend
+    var above_left = gaps.run(first_column) if mode == AlignmentMode.GLOBAL else Int32(0)
+
+    for step in range(1, rows + STRIP_LANES + 1):
+        var row = step - lane
+        var left_score = shuffle_up(edge_score, 1)
+        var left_insertion = shuffle_up(edge_insertion, 1)
+        if lane == 0:
+            left_score = carry_scores[unsafe_offset=clamp(row, 0, rows)]
+            left_insertion = carry_insertions[unsafe_offset=clamp(row, 0, rows)]
+        var diagonal = above_left
+        above_left = left_score
+        if row < 1 or row > rows:
+            continue
+        var done = strip_row[mode, record](
+            table,
+            Int(sequences[unsafe_offset=first_start + row - 1]) * size,
+            symbols,
+            scores,
+            deletions,
+            diagonal,
+            left_score,
+            left_insertion,
+            gaps,
+            owned,
+            Int64(row) * stride + Int64(first_column + 1),
+            best,
+            best_place,
+        )
+        comptime if record:
+            changes[unsafe_offset=decisions_at + strip * strip_words + step * STRIP_LANES + lane] = done.packed
+        edge_score = done.score
+        edge_insertion = done.insertion
+        if lane == STRIP_LANES - 1 and owned > 0:
+            carry_scores[unsafe_offset=row] = scores[STRIP_COLUMNS - 1]
+            carry_insertions[unsafe_offset=row] = done.insertion
+        comptime if mode == AlignmentMode.GLOBAL:
+            if row == rows and owned > 0 and first_column + owned == columns:
+                corner[unsafe_offset=warp] = scores[owned - 1]
+
+
+@always_inline
+def _batch_traceback[
+    mode: AlignmentMode
+](
+    sequences: Pointer[Scalar[SymbolDType], MutAnyOrigin],
     letters: Pointer[Scalar[SymbolDType], MutAnyOrigin],
     changes: Pointer[Scalar[ChangeDType], MutAnyOrigin],
-    change_offsets: Pointer[Scalar[DType.int64], MutAnyOrigin],
-    results: Pointer[Scalar[ScoreDType], MutAnyOrigin],
     first_gapped: Pointer[Scalar[SymbolDType], MutAnyOrigin],
     second_gapped: Pointer[Scalar[SymbolDType], MutAnyOrigin],
     gapped_lengths: Pointer[Scalar[ScoreDType], MutAnyOrigin],
-    gapped_stride: Int32,
-    carry_stride: Int32,
-    alphabet_size: Int32,
-    open: Int32,
-    extend: Int32,
-    pairs: Int32,
+    pair: Int,
+    gapped_stride: Int,
+    first_start: Int,
+    second_start: Int,
+    start_row: Int,
+    start_column: Int,
+    strip_words: Int,
+    decisions_at: Int,
 ):
-    """Up to `MAX_BATCH_WARPS` pairs per block, one warp per pair, sharing one staged substitution table:
-    each warp writes its score to `results`, and with `record`, packs its decisions into `changes` and walks
-    them back by its lane 0 into its gapped rows, reversed. Only the initial table staging uses a block
-    barrier; per-warp strips synchronize with `syncwarp` so warps run independently without blocking each other."""
-    var size = Int(alphabet_size)
-    var table = staged_table(substitutions, size)
-    # Every thread in the block participates in staging the table before idle tail warps exit.
-    barrier()
-
-    var warps = Int(block_dim.x) // STRIP_LANES
-    var warp = Int(thread_idx.x) // STRIP_LANES
-    var lane = Int(lane_id())
-    var pair = Int(block_idx.x) * warps + warp
-    if pair >= Int(pairs):
-        return
-
-    var first_start = Int(offsets[unsafe_offset=2 * pair])
-    var second_start = Int(offsets[unsafe_offset=2 * pair + 1])
-    var rows = second_start - first_start
-    var columns = Int(offsets[unsafe_offset=2 * pair + 2]) - second_start
-    var gaps = AffineGapCosts(open, extend)
-    var stride = Int64(columns + 1)
-    var strip_words = (rows + STRIP_LANES) * STRIP_LANES
-    var decisions_at = 0
-    comptime if record:
-        decisions_at = Int(change_offsets[unsafe_offset=pair])
-
-    # One corner slot per warp in shared memory, and this warp's own disjoint carry slice.
-    var corner = stack_allocation[MAX_BATCH_WARPS, Scalar[ScoreDType], address_space=AddressSpace.shared]()
-    if lane == 0:
-        corner[unsafe_offset=warp] = gaps.run(rows + columns) if mode == AlignmentMode.GLOBAL else 0
-    var carry = external_memory[Scalar[ScoreDType], address_space=AddressSpace.shared, alignment=16, name="carry"]()
-    var carry_scores = carry.unsafe_offset(warp * CARRY_LAYERS * Int(carry_stride))
-    var carry_insertions = carry_scores.unsafe_offset(Int(carry_stride))
-    for row in range(lane, rows + 1, STRIP_LANES):
-        var border = global_border(row, gaps) if mode == AlignmentMode.GLOBAL else Int32(0)
-        carry_scores[unsafe_offset=row] = border
-        carry_insertions[unsafe_offset=row] = border + gaps.open + gaps.extend
-    syncwarp()
-
-    var best = Int32(0)
-    var best_place = Int64(0)
-    for strip in range(ceildiv(columns, STRIP_WIDTH)):
-        var first_column = strip * STRIP_WIDTH + lane * STRIP_COLUMNS
-        var owned = clamp(columns - first_column, 0, STRIP_COLUMNS)
-        var symbols = Array[Int32, STRIP_COLUMNS](fill=0)
-        var scores = Array[Int32, STRIP_COLUMNS](fill=0)
-        var deletions = Array[Int32, STRIP_COLUMNS](fill=0)
-        comptime for slot in range(STRIP_COLUMNS):
-            # A lane past the last column reads the last one's letter, its cells never counted.
-            symbols[slot] = Int32(sequences[unsafe_offset=second_start + max(min(first_column + slot, columns - 1), 0)])
-            comptime if mode == AlignmentMode.GLOBAL:
-                scores[slot] = gaps.run(first_column + slot + 1)
-            deletions[slot] = scores[slot] + gaps.open + gaps.extend
-        var edge_score = gaps.run(first_column + STRIP_COLUMNS) if mode == AlignmentMode.GLOBAL else Int32(0)
-        var edge_insertion = edge_score + gaps.open + gaps.extend
-        var above_left = gaps.run(first_column) if mode == AlignmentMode.GLOBAL else Int32(0)
-
-        for step in range(1, rows + STRIP_LANES + 1):
-            var row = step - lane
-            var left_score = shuffle_up(edge_score, 1)
-            var left_insertion = shuffle_up(edge_insertion, 1)
-            if lane == 0:
-                left_score = carry_scores[unsafe_offset=clamp(row, 0, rows)]
-                left_insertion = carry_insertions[unsafe_offset=clamp(row, 0, rows)]
-            var diagonal = above_left
-            above_left = left_score
-            if row < 1 or row > rows:
-                continue
-            var done = strip_row[mode, record](
-                table,
-                Int(sequences[unsafe_offset=first_start + row - 1]) * size,
-                symbols,
-                scores,
-                deletions,
-                diagonal,
-                left_score,
-                left_insertion,
-                gaps,
-                owned,
-                Int64(row) * stride + Int64(first_column + 1),
-                best,
-                best_place,
-            )
-            comptime if record:
-                changes[unsafe_offset=decisions_at + strip * strip_words + step * STRIP_LANES + lane] = done.packed
-            edge_score = done.score
-            edge_insertion = done.insertion
-            if lane == STRIP_LANES - 1 and owned > 0:
-                carry_scores[unsafe_offset=row] = scores[STRIP_COLUMNS - 1]
-                carry_insertions[unsafe_offset=row] = done.insertion
-            comptime if mode == AlignmentMode.GLOBAL:
-                if row == rows and owned > 0 and first_column + owned == columns:
-                    corner[unsafe_offset=warp] = scores[owned - 1]
-        syncwarp()
-
-    comptime if mode == AlignmentMode.LOCAL:
-        warp_best[False](best, best_place)
-    if lane != 0:
-        return
-
-    var score = corner[unsafe_offset=warp]
-    var row = rows
-    var column = columns
-    comptime if mode == AlignmentMode.LOCAL:
-        score = best
-        row = Int(best_place // stride) if best != 0 else 0
-        column = Int(best_place % stride) if best != 0 else 0
-    results[unsafe_offset=pair] = score
-    comptime if not record:
-        return
-
+    """Lane 0's walk back through a batch pair's packed decisions into its reversed gapped output rows."""
+    var row = start_row
+    var column = start_column
     var gap = Scalar[SymbolDType](GAP_BYTE)
     var written = 0
-    var at = pair * Int(gapped_stride)
+    var at = pair * gapped_stride
 
     var first_out = first_gapped.unsafe_origin_cast[MutUntrackedOrigin]()
     var second_out = second_gapped.unsafe_origin_cast[MutUntrackedOrigin]()
@@ -454,6 +424,133 @@ def batch_kernel[
         for rest in range(column, 0, -1):
             emit(gap, letter(second_start, rest - 1))
     gapped_lengths[unsafe_offset=pair] = Int32(written)
+
+
+@always_inline
+def _init_batch_carry[
+    mode: AlignmentMode
+](
+    carry_scores: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
+    carry_insertions: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
+    corner: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
+    warp: Int,
+    lane: Int,
+    rows: Int,
+    columns: Int,
+    gaps: AffineGapCosts,
+):
+    """Initializes a warp's corner slot and left-edge carry column before the first strip; caller calls `syncwarp()`."""
+    if lane == 0:
+        corner[unsafe_offset=warp] = gaps.run(rows + columns) if mode == AlignmentMode.GLOBAL else 0
+    for row in range(lane, rows + 1, STRIP_LANES):
+        var border = global_border(row, gaps) if mode == AlignmentMode.GLOBAL else Int32(0)
+        carry_scores[unsafe_offset=row] = border
+        carry_insertions[unsafe_offset=row] = border + gaps.open + gaps.extend
+
+
+def batch_kernel[
+    mode: AlignmentMode, record: Bool
+](
+    sequences: Pointer[Scalar[SymbolDType], MutAnyOrigin],
+    offsets: Pointer[Scalar[OffsetDType], MutAnyOrigin],
+    substitutions: Pointer[Scalar[SubstitutionDType], MutAnyOrigin],
+    letters: Pointer[Scalar[SymbolDType], MutAnyOrigin],
+    changes: Pointer[Scalar[ChangeDType], MutAnyOrigin],
+    change_offsets: Pointer[Scalar[DType.int64], MutAnyOrigin],
+    results: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    first_gapped: Pointer[Scalar[SymbolDType], MutAnyOrigin],
+    second_gapped: Pointer[Scalar[SymbolDType], MutAnyOrigin],
+    gapped_lengths: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    gapped_stride: Int32,
+    carry_stride: Int32,
+    alphabet_size: Int32,
+    open: Int32,
+    extend: Int32,
+    pairs: Int32,
+):
+    """Up to `MAX_BATCH_WARPS` pairs per block, one warp per pair, sharing one staged substitution table:
+    each warp writes its score to `results`, and with `record`, packs its decisions into `changes` and walks
+    them back by its lane 0 into its gapped rows, reversed. Only the initial table staging uses a block
+    barrier; per-warp strips synchronize with `syncwarp` so warps run independently without blocking each other."""
+    var size = Int(alphabet_size)
+    var table = staged_table(substitutions, size)
+    # Every thread in the block participates in staging the table before idle tail warps exit.
+    barrier()
+
+    var warp = Int(thread_idx.x) // STRIP_LANES
+    var lane = Int(lane_id())
+    var pair = Int(block_idx.x) * (Int(block_dim.x) // STRIP_LANES) + warp
+    if pair >= Int(pairs):
+        return
+    var first_start = Int(offsets[unsafe_offset=2 * pair])
+    var second_start = Int(offsets[unsafe_offset=2 * pair + 1])
+    var rows = second_start - first_start
+    var columns = Int(offsets[unsafe_offset=2 * pair + 2]) - second_start
+    var gaps = AffineGapCosts(open, extend)
+    var stride = Int64(columns + 1)
+    var strip_words = (rows + STRIP_LANES) * STRIP_LANES
+    var decisions_at = Int(change_offsets[unsafe_offset=pair]) if record else 0
+
+    # One corner slot per warp in shared memory, and this warp's own disjoint carry slice.
+    var corner = stack_allocation[MAX_BATCH_WARPS, Scalar[ScoreDType], address_space=AddressSpace.shared]()
+    var carry = external_memory[Scalar[ScoreDType], address_space=AddressSpace.shared, alignment=16, name="carry"]()
+    var carry_scores = carry.unsafe_offset(warp * CARRY_LAYERS * Int(carry_stride))
+    var carry_insertions = carry_scores.unsafe_offset(Int(carry_stride))
+    _init_batch_carry[mode](carry_scores, carry_insertions, corner, warp, lane, rows, columns, gaps)
+    syncwarp()
+
+    var best = Int32(0)
+    var best_place = Int64(0)
+    for strip in range(ceildiv(columns, STRIP_WIDTH)):
+        _batch_strip[mode, record](
+            table,
+            carry_scores,
+            carry_insertions,
+            corner,
+            sequences,
+            changes,
+            strip,
+            lane,
+            warp,
+            size,
+            rows,
+            columns,
+            first_start,
+            second_start,
+            stride,
+            strip_words,
+            decisions_at,
+            gaps,
+            best,
+            best_place,
+        )
+        syncwarp()
+
+    comptime if mode == AlignmentMode.LOCAL:
+        warp_best[False](best, best_place)
+    if lane != 0:
+        return
+    var score = best if mode == AlignmentMode.LOCAL else corner[unsafe_offset=warp]
+    var row = (Int(best_place // stride) if best != 0 else 0) if mode == AlignmentMode.LOCAL else rows
+    var column = (Int(best_place % stride) if best != 0 else 0) if mode == AlignmentMode.LOCAL else columns
+    results[unsafe_offset=pair] = score
+    comptime if record:
+        _batch_traceback[mode](
+            sequences,
+            letters,
+            changes,
+            first_gapped,
+            second_gapped,
+            gapped_lengths,
+            pair,
+            Int(gapped_stride),
+            first_start,
+            second_start,
+            row,
+            column,
+            strip_words,
+            decisions_at,
+        )
 
 
 struct BatchLaunch(Movable):
@@ -728,6 +825,203 @@ def plan_level(mut sweeps: List[SweepPlan], specs: GpuSpecs) -> Tuple[Int, Int, 
     return (widest, deepest, corners, lefts, tops)
 
 
+@fieldwise_init
+struct _TileGeometry(ImplicitlyCopyable, TrivialRegisterPassable):
+    """Per-tile geometry and lane mapping shared across tile initialization and sweep helpers."""
+
+    var row_begin: Int
+    var column_begin: Int
+    var height: Int
+    var span: Int
+    var tile_row: Int
+    var diagonal: Int
+    var lane: Int
+    var first_column: Int
+    var owned: Int
+    var size: Int
+    var gaps: AffineGapCosts
+
+
+@always_inline
+def _tile_left_border[mode: AlignmentMode](row: Int, gaps: AffineGapCosts, entering: GapRun) -> Int32:
+    """The left border's score at `row`: zero for a local sweep."""
+    comptime if mode == AlignmentMode.LOCAL:
+        return 0
+    return global_border(row, gaps, entering)
+
+
+@always_inline
+def _tile_top_border[mode: AlignmentMode](column: Int, gaps: AffineGapCosts) -> Int32:
+    """The top border's score at `column`: zero for a local sweep."""
+    comptime if mode == AlignmentMode.LOCAL:
+        return 0
+    return gaps.run(column)
+
+
+@always_inline
+def _stage_tile_left[
+    mode: AlignmentMode
+](
+    edge_scores: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
+    edge_inserts: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
+    left_scores: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    left_inserts: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    geom: _TileGeometry,
+    left_base: Int,
+    entering: GapRun,
+):
+    """Stages a tile's left column into shared memory; the caller issues `barrier()` before reading."""
+    for index in range(Int(thread_idx.x), geom.height, Int(block_dim.x)):
+        var row = geom.row_begin + index + 1
+        if geom.column_begin == 0:
+            var score = _tile_left_border[mode](row, geom.gaps, entering)
+            edge_scores[unsafe_offset=index] = score
+            edge_inserts[unsafe_offset=index] = score + geom.gaps.open + geom.gaps.extend
+        else:
+            edge_scores[unsafe_offset=index] = left_scores[unsafe_offset=left_base + row]
+            edge_inserts[unsafe_offset=index] = left_inserts[unsafe_offset=left_base + row]
+
+
+@always_inline
+def _init_tile_top[
+    mode: AlignmentMode
+](
+    plan: SweepPlan,
+    geom: _TileGeometry,
+    sequences: Pointer[Scalar[SymbolDType], MutAnyOrigin],
+    top_scores: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    top_deletes: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    corner_scores: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    mut symbols: Array[Int32, STRIP_COLUMNS],
+    mut scores: Array[Int32, STRIP_COLUMNS],
+    mut deletions: Array[Int32, STRIP_COLUMNS],
+) -> Tuple[Int32, Int32, Int32]:
+    """Loads a lane's top row and returns `(edge_score, edge_insertion, above_left)` for the tile sweep."""
+    var backward = plan.half == SweepHalf.REVERSE
+    var columns = Int(plan.columns)
+    var column_from = Int(plan.column_from)
+    var top_base = Int(plan.top_base)
+    var corner_row = Int(plan.tile_rows) + 1
+    comptime for slot in range(STRIP_COLUMNS):
+        # A lane past the tile's last column repeats it, its cells never counted.
+        var column = geom.column_begin + min(geom.first_column + slot, geom.span - 1) + 1
+        symbols[slot] = Int32(sequences[unsafe_offset=column_from + (columns - column if backward else column - 1)])
+        if geom.row_begin == 0:
+            scores[slot] = _tile_top_border[mode](column, geom.gaps)
+            deletions[slot] = scores[slot] + geom.gaps.open + geom.gaps.extend
+        else:
+            scores[slot] = top_scores[unsafe_offset=top_base + column]
+            deletions[slot] = top_deletes[unsafe_offset=top_base + column]
+    var edge_score = scores[STRIP_COLUMNS - 1]
+    var edge_insertion = edge_score + geom.gaps.open + geom.gaps.extend
+    # The cell above and left of this lane's first: lane zero's is the tile's corner, every other lane's a
+    # cell of the row above.
+    var above_left: Int32
+    if geom.lane != 0:
+        var column = geom.column_begin + min(geom.first_column, geom.span - 1)
+        above_left = (
+            _tile_top_border[mode](column, geom.gaps) if geom.row_begin
+            == 0 else top_scores[unsafe_offset=top_base + column]
+        )
+    elif geom.row_begin == 0:
+        above_left = _tile_top_border[mode](geom.column_begin, geom.gaps)
+    elif geom.column_begin == 0:
+        above_left = _tile_left_border[mode](geom.row_begin, geom.gaps, plan.entering)
+    else:
+        above_left = corner_scores[
+            unsafe_offset=Int(plan.corner_base) + (geom.diagonal % 3) * corner_row + geom.tile_row
+        ]
+    return (edge_score, edge_insertion, above_left)
+
+
+@always_inline
+def _sweep_tile[
+    mode: AlignmentMode
+](
+    plan: SweepPlan,
+    geom: _TileGeometry,
+    table: Pointer[Scalar[SubstitutionDType], MutAnyOrigin, address_space=AddressSpace.shared],
+    edge_scores: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
+    edge_inserts: MutPointer[Scalar[ScoreDType], _, address_space=AddressSpace.shared],
+    sequences: Pointer[Scalar[SymbolDType], MutAnyOrigin],
+    top_scores: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    top_deletes: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    left_scores: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    left_inserts: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    corner_scores: Pointer[Scalar[ScoreDType], MutAnyOrigin],
+    symbols: Array[Int32, STRIP_COLUMNS],
+    mut scores: Array[Int32, STRIP_COLUMNS],
+    mut deletions: Array[Int32, STRIP_COLUMNS],
+    edge_init: Tuple[Int32, Int32, Int32],
+) -> Tuple[Int32, Int64]:
+    """Sweeps one tile's rows, writing its right column, frontier row, and bottom-right corner; returns the
+    lane's local best `(score, place)`."""
+    comptime local = mode == AlignmentMode.LOCAL
+    var backward = plan.half == SweepHalf.REVERSE
+    var rows = Int(plan.rows)
+    var columns = Int(plan.columns)
+    var row_from = Int(plan.row_from)
+    var left_base = Int(plan.left_base)
+    var top_base = Int(plan.top_base)
+    var corner_row = Int(plan.tile_rows) + 1
+    var edge_score, edge_insertion, above_left = edge_init
+    var best = Int32(0)
+    var best_place = Int64(0)
+    for step in range(1, geom.height + STRIP_LANES + 1):
+        var local_row = step - geom.lane
+        var left_score = shuffle_up(edge_score, 1)
+        var left_insertion = shuffle_up(edge_insertion, 1)
+        if geom.lane == 0:
+            left_score = edge_scores[unsafe_offset=clamp(local_row, 1, geom.height) - 1]
+            left_insertion = edge_inserts[unsafe_offset=clamp(local_row, 1, geom.height) - 1]
+        var diagonal_score = above_left
+        above_left = left_score
+        if local_row < 1 or local_row > geom.height:
+            continue
+        var row = geom.row_begin + local_row
+        var letter = Int(sequences[unsafe_offset=row_from + (rows - row if backward else row - 1)])
+        var done = strip_row[mode, False](
+            table,
+            letter * geom.size,
+            symbols,
+            scores,
+            deletions,
+            diagonal_score,
+            left_score,
+            left_insertion,
+            geom.gaps,
+            geom.owned,
+            Int64(row) * Int64(columns + 1) + Int64(geom.column_begin + geom.first_column + 1),
+            best,
+            best_place,
+        )
+        edge_score = done.score
+        edge_insertion = done.insertion
+        # A tile short of the full side lies against the matrix's right edge: no tile reads its right column.
+        var full = geom.span == TILE_SIDE
+        if geom.lane == STRIP_LANES - 1 and full:
+            left_scores[unsafe_offset=left_base + row] = done.score
+            left_inserts[unsafe_offset=left_base + row] = done.insertion
+        if local_row != geom.height:
+            continue
+        # The tile's last row onto the frontier; column zero, the border, which the cut reads too, from the
+        # tile on the left edge alone.
+        if geom.lane == 0 and geom.column_begin == 0:
+            var border_score = _tile_left_border[mode](row, geom.gaps, plan.entering)
+            top_scores[unsafe_offset=top_base] = border_score
+            top_deletes[unsafe_offset=top_base] = border_score if not local else geom.gaps.open + geom.gaps.extend
+        comptime for slot in range(STRIP_COLUMNS):
+            if slot < geom.owned:
+                var column = geom.column_begin + geom.first_column + slot + 1
+                top_scores[unsafe_offset=top_base + column] = scores[slot]
+                top_deletes[unsafe_offset=top_base + column] = deletions[slot]
+        if geom.lane == STRIP_LANES - 1 and full:
+            corner_scores[
+                unsafe_offset=Int(plan.corner_base) + ((geom.diagonal + 2) % 3) * corner_row + geom.tile_row + 1
+            ] = scores[STRIP_COLUMNS - 1]
+    return (best, best_place)
+
+
 def tile_kernel[
     mode: AlignmentMode
 ](
@@ -760,153 +1054,76 @@ def tile_kernel[
     var widest_tiles = Int(widest)
     var block = Int(block_idx.x)
     var plan = plans.unsafe_bitcast[SweepPlan]()[unsafe_offset=block // widest_tiles]
-    var rows = Int(plan.rows)
-    var columns = Int(plan.columns)
-    var tile_rows = Int(plan.tile_rows)
-    var tile_columns = Int(plan.tile_columns)
     var diagonal = Int(tile_diagonal)
-    var tile_row = diagonal - min(diagonal, tile_columns - 1) + block % widest_tiles
-    if tile_row > min(diagonal, tile_rows - 1):
+    var tile_row = diagonal - min(diagonal, Int(plan.tile_columns) - 1) + block % widest_tiles
+    if tile_row > min(diagonal, Int(plan.tile_rows) - 1):
         return
-    var tile_height = Int(plan.tile_height)
-    var row_begin = tile_row * tile_height
+    var row_begin = tile_row * Int(plan.tile_height)
     var column_begin = (diagonal - tile_row) * TILE_SIDE
-    var height = min(tile_height, rows - row_begin)
-    var span = min(TILE_SIDE, columns - column_begin)
+    var height = min(Int(plan.tile_height), Int(plan.rows) - row_begin)
+    var span = min(TILE_SIDE, Int(plan.columns) - column_begin)
     if height <= 0 or span <= 0:
         return
-
-    comptime local = mode == AlignmentMode.LOCAL
-    var gaps = AffineGapCosts(open, extend)
-    var backward = plan.half == SweepHalf.REVERSE
-    var entering = plan.entering
-    var row_from = Int(plan.row_from)
-    var column_from = Int(plan.column_from)
-    var left_base = Int(plan.left_base)
-    var top_base = Int(plan.top_base)
-    var corners = Int(plan.corner_base)
-    var corner_row = tile_rows + 1
-    var top_scores = reverse_scores if backward else forward_scores
-    var top_deletes = reverse_deletes if backward else forward_deletes
     var lane = Int(lane_id())
     var first_column = lane * STRIP_COLUMNS
-    var owned = clamp(span - first_column, 0, STRIP_COLUMNS)
-    var size = Int(alphabet_size)
-
-    @always_inline
-    def border(row: Int) {imm gaps, imm entering} -> Int32:
-        """The left border's score at `row`: zero for a local sweep."""
-        comptime if local:
-            return 0
-        return global_border(row, gaps, entering)
-
-    @always_inline
-    def top_border(column: Int) {imm gaps} -> Int32:
-        """The top border's score at `column`: zero for a local sweep."""
-        comptime if local:
-            return 0
-        return gaps.run(column)
-
-    var table = staged_table(substitutions, size)
+    var geom = _TileGeometry(
+        row_begin,
+        column_begin,
+        height,
+        span,
+        tile_row,
+        diagonal,
+        lane,
+        first_column,
+        clamp(span - first_column, 0, STRIP_COLUMNS),
+        Int(alphabet_size),
+        AffineGapCosts(open, extend),
+    )
+    var backward = plan.half == SweepHalf.REVERSE
+    var top_scores = reverse_scores if backward else forward_scores
+    var top_deletes = reverse_deletes if backward else forward_deletes
+    var table = staged_table(substitutions, geom.size)
     # The left column, staged by the whole warp: lane zero reads one entry a step, on the path every shuffle
     # waits for, and this tile's own right column, written as it sweeps, shares its slots with it.
     var edge_scores = stack_allocation[TILE_SIDE, Scalar[ScoreDType], address_space=AddressSpace.shared]()
     var edge_inserts = stack_allocation[TILE_SIDE, Scalar[ScoreDType], address_space=AddressSpace.shared]()
-    for index in range(Int(thread_idx.x), height, Int(block_dim.x)):
-        var row = row_begin + index + 1
-        if column_begin == 0:
-            edge_scores[unsafe_offset=index] = border(row)
-            edge_inserts[unsafe_offset=index] = border(row) + gaps.open + gaps.extend
-        else:
-            edge_scores[unsafe_offset=index] = left_scores[unsafe_offset=left_base + row]
-            edge_inserts[unsafe_offset=index] = left_inserts[unsafe_offset=left_base + row]
+    _stage_tile_left[mode](
+        edge_scores, edge_inserts, left_scores, left_inserts, geom, Int(plan.left_base), plan.entering
+    )
     barrier()
 
-    # The row above, for this lane's columns: the border on the first tile row, else the frontier.
     var symbols = Array[Int32, STRIP_COLUMNS](fill=0)
     var scores = Array[Int32, STRIP_COLUMNS](fill=0)
     var deletions = Array[Int32, STRIP_COLUMNS](fill=0)
-    comptime for slot in range(STRIP_COLUMNS):
-        # A lane past the tile's last column repeats it, its cells never counted.
-        var column = column_begin + min(first_column + slot, span - 1) + 1
-        symbols[slot] = Int32(sequences[unsafe_offset=column_from + (columns - column if backward else column - 1)])
-        if row_begin == 0:
-            scores[slot] = top_border(column)
-            deletions[slot] = scores[slot] + gaps.open + gaps.extend
-        else:
-            scores[slot] = top_scores[unsafe_offset=top_base + column]
-            deletions[slot] = top_deletes[unsafe_offset=top_base + column]
-    var edge_score = scores[STRIP_COLUMNS - 1]
-    var edge_insertion = edge_score + gaps.open + gaps.extend
-
-    # The cell above and left of this lane's first: lane zero's is the tile's corner, every other lane's a
-    # cell of the row above.
-    var above_left: Int32
-    if lane != 0:
-        var column = column_begin + min(first_column, span - 1)
-        above_left = top_border(column) if row_begin == 0 else top_scores[unsafe_offset=top_base + column]
-    elif row_begin == 0:
-        above_left = top_border(column_begin)
-    elif column_begin == 0:
-        above_left = border(row_begin)
-    else:
-        above_left = corner_scores[unsafe_offset=corners + (diagonal % 3) * corner_row + tile_row]
-
-    var best = Int32(0)
-    var best_place = Int64(0)
-    for step in range(1, height + STRIP_LANES + 1):
-        var local_row = step - lane
-        var left_score = shuffle_up(edge_score, 1)
-        var left_insertion = shuffle_up(edge_insertion, 1)
-        if lane == 0:
-            left_score = edge_scores[unsafe_offset=clamp(local_row, 1, height) - 1]
-            left_insertion = edge_inserts[unsafe_offset=clamp(local_row, 1, height) - 1]
-        var diagonal_score = above_left
-        above_left = left_score
-        if local_row < 1 or local_row > height:
-            continue
-        var row = row_begin + local_row
-        var letter = Int(sequences[unsafe_offset=row_from + (rows - row if backward else row - 1)])
-        var done = strip_row[mode, False](
-            table,
-            letter * size,
-            symbols,
-            scores,
-            deletions,
-            diagonal_score,
-            left_score,
-            left_insertion,
-            gaps,
-            owned,
-            Int64(row) * Int64(columns + 1) + Int64(column_begin + first_column + 1),
-            best,
-            best_place,
-        )
-        edge_score = done.score
-        edge_insertion = done.insertion
-        # A tile short of the full side lies against the matrix's right edge: no tile reads its right column.
-        var full = span == TILE_SIDE
-        if lane == STRIP_LANES - 1 and full:
-            left_scores[unsafe_offset=left_base + row] = done.score
-            left_inserts[unsafe_offset=left_base + row] = done.insertion
-        if local_row != height:
-            continue
-        # The tile's last row onto the frontier; column zero, the border, which the cut reads too, from the
-        # tile on the left edge alone.
-        if lane == 0 and column_begin == 0:
-            top_scores[unsafe_offset=top_base] = border(row)
-            top_deletes[unsafe_offset=top_base] = border(row) if not local else gaps.open + gaps.extend
-        comptime for slot in range(STRIP_COLUMNS):
-            if slot < owned:
-                var column = column_begin + first_column + slot + 1
-                top_scores[unsafe_offset=top_base + column] = scores[slot]
-                top_deletes[unsafe_offset=top_base + column] = deletions[slot]
-        if lane == STRIP_LANES - 1 and full:
-            corner_scores[unsafe_offset=corners + ((diagonal + 2) % 3) * corner_row + tile_row + 1] = scores[
-                STRIP_COLUMNS - 1
-            ]
-
-    comptime if local:
+    var edge_init = _init_tile_top[mode](
+        plan,
+        geom,
+        sequences,
+        top_scores,
+        top_deletes,
+        corner_scores,
+        symbols,
+        scores,
+        deletions,
+    )
+    var best, best_place = _sweep_tile[mode](
+        plan,
+        geom,
+        table,
+        edge_scores,
+        edge_inserts,
+        sequences,
+        top_scores,
+        top_deletes,
+        left_scores,
+        left_inserts,
+        corner_scores,
+        symbols,
+        scores,
+        deletions,
+        edge_init,
+    )
+    comptime if mode == AlignmentMode.LOCAL:
         warp_best[False](best, best_place)
         if thread_idx.x == 0 and beats(
             best, best_place, block_scores[unsafe_offset=block], block_places[unsafe_offset=block]

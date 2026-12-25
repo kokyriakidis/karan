@@ -106,30 +106,16 @@ def trace_chains(stage: StaticString, a: List[Packed], u: List[UInt64]):
             k += count
 
 
-def chain_seeds(
-    reference_length: Int,
+@always_inline
+def _pack_and_collect_minimizers(
     qlen: Int,
     seeds: Span[Seed, _],
-    preset: LongPreset,
-    name_hash: UInt32,
-    mut regs: List[Region],
-    mut a: List[Packed],
-    mut chains_u: List[UInt64],
     mut input_order: List[Tuple[Int, Int, Int]],
     mut packed: List[Packed],
     mut mini: List[UInt64],
     mut mini_pos: List[UInt64],
-    mut chain_space: ChainSpace,
 ):
-    """Minimap2's `mm_map_frag` up to its alignment: the seeds chained, re-chained across long gaps, the chains
-    ranked, primaries chosen, and secondaries on the other strand filtered by divergence."""
-    regs.clear()
-    a.clear()
-    chains_u.clear()
-    input_order.clear()
-    packed.clear()
-    mini.clear()
-    mini_pos.clear()
+    """Pack seeds in minimap2's `collect_seed_hits` order, radix-sort by `x`, and deduplicate `mini_pos`."""
     var n_seeds = len(seeds)
     # collect_seed_hits' input: the query's minimizers by position, each one's hits in the index's order, by
     # reference position; then minimap2's radix sort by x, which orders equal ones its own way.
@@ -171,6 +157,71 @@ def chain_seeds(
         if len(mini_pos) == 0 or (mini_pos[len(mini_pos) - 1] & 0xFFFFFFFF) != (value & 0xFFFFFFFF):
             mini_pos.append(value)
 
+
+def _maybe_long_join(
+    qlen: Int,
+    preset: LongPreset,
+    pen_gap: Float32,
+    pen_skip: Float32,
+    mut a: List[Packed],
+    mut packed: List[Packed],
+    mut chains_u: List[UInt64],
+    mut chain_space: ChainSpace,
+):
+    """Re-chain across gaps up to `bw_long` when minimap2's long-join condition triggers."""
+    if preset.bw_long <= preset.bw or not preset.long_join or len(chains_u) <= 1:
+        return
+    var st = Int(a[0].query_end())
+    var en = Int(a[Int(chains_u[0] & 0xFFFFFFFF) - 1].query_end())
+    if qlen - (en - st) <= preset.rmq_rescue_size and Float32(en - st) <= Float32(qlen) * preset.rmq_rescue_ratio:
+        return
+    radix_sort_128x(a)
+    # Reuse `packed` as the destination so input `a` and output never alias.
+    chain_rmq_into(
+        Int32(preset.max_gap),
+        Int32(preset.rmq_inner_dist),
+        Int32(preset.bw_long),
+        preset.max_chain_skip,
+        preset.rmq_size_cap,
+        preset.min_cnt,
+        Int32(preset.min_chain_score),
+        pen_gap,
+        pen_skip,
+        a,
+        chain_space,
+        packed,
+        chains_u,
+    )
+    swap(a, packed)
+    trace_chains("long_join", a, chains_u)
+
+
+def chain_seeds(
+    reference_length: Int,
+    qlen: Int,
+    seeds: Span[Seed, _],
+    preset: LongPreset,
+    name_hash: UInt32,
+    mut regs: List[Region],
+    mut a: List[Packed],
+    mut chains_u: List[UInt64],
+    mut input_order: List[Tuple[Int, Int, Int]],
+    mut packed: List[Packed],
+    mut mini: List[UInt64],
+    mut mini_pos: List[UInt64],
+    mut chain_space: ChainSpace,
+):
+    """Minimap2's `mm_map_frag` up to its alignment: the seeds chained, re-chained across long gaps, the chains
+    ranked, primaries chosen, and secondaries on the other strand filtered by divergence."""
+    regs.clear()
+    a.clear()
+    chains_u.clear()
+    input_order.clear()
+    packed.clear()
+    mini.clear()
+    mini_pos.clear()
+    _pack_and_collect_minimizers(qlen, seeds, input_order, packed, mini, mini_pos)
+
     var pen_gap = Float32(Float64(preset.chain_gap_scale) * 0.01 * Float64(preset.k))
     var pen_skip = Float32(Float64(preset.chain_skip_scale) * 0.01 * Float64(preset.k))
     var max_chain_gap_ref = preset.max_gap_ref if preset.max_gap_ref > 0 else preset.max_gap
@@ -208,29 +259,7 @@ def chain_seeds(
             chains_u,
         )
         trace_chains("mg_lchain_dp", a, chains_u)
-    if preset.bw_long > preset.bw and preset.long_join and len(chains_u) > 1:
-        var st = Int(a[0].query_end())
-        var en = Int(a[Int(chains_u[0] & 0xFFFFFFFF) - 1].query_end())
-        if qlen - (en - st) > preset.rmq_rescue_size or Float32(en - st) > Float32(qlen) * preset.rmq_rescue_ratio:
-            radix_sort_128x(a)
-            # Reuse `packed` as the destination so input `a` and output never alias.
-            chain_rmq_into(
-                Int32(preset.max_gap),
-                Int32(preset.rmq_inner_dist),
-                Int32(preset.bw_long),
-                preset.max_chain_skip,
-                preset.rmq_size_cap,
-                preset.min_cnt,
-                Int32(preset.min_chain_score),
-                pen_gap,
-                pen_skip,
-                a,
-                chain_space,
-                packed,
-                chains_u,
-            )
-            swap(a, packed)
-            trace_chains("long_join", a, chains_u)
+    _maybe_long_join(qlen, preset, pen_gap, pen_skip, a, packed, chains_u, chain_space)
     var hash = wang32(name_hash ^ (wang32(UInt32(qlen)) + wang32(11)))
     var tmp_a = List[Packed]()
     var tmp_u = List[UInt64]()
@@ -348,51 +377,10 @@ struct LongAligner(Movable):
             out.append(LongChain(r.qs, r.qe, r.rs, r.re, r.rev, r.score, r.cnt, r.id == r.parent))
         return out^
 
-    def align(
-        mut self,
-        reference: ImmSpan[UInt8, _],
-        query: ImmSpan[UInt8, _],
-        seeds: ImmSpan[Seed, _],
-        preset: LongPreset,
-        name_hash: UInt32 = 0,
-        repeat_length: Int = 0,
-    ) raises AlignmentError -> List[LongAlignment]:
-        """The query's alignments to the reference as minimap2 makes them from these seeds, best first: primaries,
-        then secondaries within `pri_ratio` of theirs. The sequences are minimap2's codes (`encode_nt4`); seeds
-        hold forward-strand query positions. `name_hash` (`name_hash(query_name)`) breaks ties among equal chains
-        as minimap2 breaks them for that name; `repeat_length`, the query letters under seeds left out as too
-        frequent (minimap2's `rep_len`), lowers mapping qualities as minimap2's does.
-
-        Raises an `AlignmentError` on a preset minimap2 refuses (`LongPreset.check`), a sequence longer than
-        2^31 - 1 letters, a seed outside 1 to 255 letters inside both sequences, or a byte other than the codes 0 to 4
-        in the query or in the stretch of the reference an alignment reads."""
-        self._clear_scratch()
-        preset.check()
-        check_inputs(len(reference), query, seeds)
+    @always_inline
+    def _build_qseq0(mut self, query: ImmSpan[UInt8, _]):
+        """Populate `self.qseq0` with the forward query followed by its reverse complement."""
         var qlen = len(query)
-        var out = List[LongAlignment]()
-        comptime if LONG_TRACE:
-            trace(String(t"query\tqlen={qlen}\treference={len(reference)}\tseeds={len(seeds)}\tname_hash={name_hash}"))
-        if qlen == 0 or len(reference) == 0 or len(seeds) == 0:
-            return out^
-        chain_seeds(
-            len(reference),
-            qlen,
-            seeds,
-            preset,
-            name_hash,
-            self.regs,
-            self.a,
-            self.chains_u,
-            self.input_order,
-            self.packed,
-            self.mini,
-            self.mini_pos,
-            self.chain_space,
-        )
-        if len(self.regs) == 0:
-            return out^
-        # The query's two strands, the reverse complement after the forward.
         self.qseq0.resize(unsafe_uninit_length=2 * qlen)
         var qseq0_ptr = self.qseq0.unsafe_ptr()
         for index in range(qlen):
@@ -400,15 +388,15 @@ struct LongAligner(Movable):
         for index in range(qlen):
             var c = query[qlen - 1 - index]
             qseq0_ptr[unsafe_offset=qlen + index] = 3 - c if c < 4 else 4
-        gen_mat_into(preset.match_score, preset.mismatch, preset.ambiguous, self.mat)
 
-        # mm_squeeze_a: the regions' anchors laid one after another in the order of their starts.
+    @always_inline
+    def _squeeze_anchors(mut self):
+        """`mm_squeeze_a`: lay the regions' anchors one after another in the order of their starts."""
         var n_regs = len(self.regs)
         self.by_start.resize(unsafe_uninit_length=n_regs)
         var by_start_ptr = self.by_start.unsafe_ptr()
         for index in range(n_regs):
             by_start_ptr[unsafe_offset=index] = (self.regs[index].as_, index)
-
         sort(Span(self.by_start))
         self.squeezed.clear()
         self.squeezed.reserve(len(self.a))
@@ -419,6 +407,14 @@ struct LongAligner(Movable):
             self.regs[entry[1]].as_ = start
         swap(self.a, self.squeezed)
 
+    @always_inline
+    def _align_regions(
+        mut self,
+        reference: ImmSpan[UInt8, _],
+        qlen: Int,
+        preset: LongPreset,
+    ) raises AlignmentError:
+        """Align each chain region with `align1` and split inversions with `align1_inv`."""
         var i = 0
         while i < len(self.regs):
             var r2 = align1(
@@ -454,18 +450,11 @@ struct LongAligner(Movable):
                     self.regs.insert(i + 1, inv.take())
                     i += 1
             i += 1
-        trace_regions("mm_align1", self.regs)
-        filter_regs(self.regs, preset, qlen)
-        if qlen >= preset.rank_min_len:
-            update_dp_max(qlen, self.regs, preset.rank_frac, preset.match_score, preset.mismatch)
-            trace_regions("mm_update_dp_max", self.regs)
-            filter_regs(self.regs, preset, qlen)
-        hit_sort(self.regs)
-        set_parent(self.regs, preset.mask_level, preset.mask_len, preset.match_score * 2 + preset.mismatch)
-        select_sub(self.regs, preset.pri_ratio, preset.k * 2, preset.best_n, False, Int(Float64(preset.max_gap) * 0.8))
-        _ = set_sam_pri(self.regs)
-        set_mapq(self.regs, preset.min_chain_score, preset.match_score, repeat_length)
-        trace_regions("mm_set_mapq", self.regs)
+
+    @always_inline
+    def _collect_alignments(self) -> List[LongAlignment]:
+        """Materialize public `LongAlignment` records for all regions with aligned output."""
+        var out = List[LongAlignment]()
         for r in self.regs:
             if not r.has_p:
                 continue
@@ -490,6 +479,67 @@ struct LongAligner(Movable):
                 )
             )
         return out^
+
+    def align(
+        mut self,
+        reference: ImmSpan[UInt8, _],
+        query: ImmSpan[UInt8, _],
+        seeds: ImmSpan[Seed, _],
+        preset: LongPreset,
+        name_hash: UInt32 = 0,
+        repeat_length: Int = 0,
+    ) raises AlignmentError -> List[LongAlignment]:
+        """The query's alignments to the reference as minimap2 makes them from these seeds, best first: primaries,
+        then secondaries within `pri_ratio` of theirs. The sequences are minimap2's codes (`encode_nt4`); seeds
+        hold forward-strand query positions. `name_hash` (`name_hash(query_name)`) breaks ties among equal chains
+        as minimap2 breaks them for that name; `repeat_length`, the query letters under seeds left out as too
+        frequent (minimap2's `rep_len`), lowers mapping qualities as minimap2's does.
+
+        Raises an `AlignmentError` on a preset minimap2 refuses (`LongPreset.check`), a sequence longer than
+        2^31 - 1 letters, a seed outside 1 to 255 letters inside both sequences, or a byte other than the codes 0 to 4
+        in the query or in the stretch of the reference an alignment reads."""
+        self._clear_scratch()
+        preset.check()
+        check_inputs(len(reference), query, seeds)
+        var qlen = len(query)
+        comptime if LONG_TRACE:
+            trace(String(t"query\tqlen={qlen}\treference={len(reference)}\tseeds={len(seeds)}\tname_hash={name_hash}"))
+        if qlen == 0 or len(reference) == 0 or len(seeds) == 0:
+            return List[LongAlignment]()
+        chain_seeds(
+            len(reference),
+            qlen,
+            seeds,
+            preset,
+            name_hash,
+            self.regs,
+            self.a,
+            self.chains_u,
+            self.input_order,
+            self.packed,
+            self.mini,
+            self.mini_pos,
+            self.chain_space,
+        )
+        if len(self.regs) == 0:
+            return List[LongAlignment]()
+        self._build_qseq0(query)
+        gen_mat_into(preset.match_score, preset.mismatch, preset.ambiguous, self.mat)
+        self._squeeze_anchors()
+        self._align_regions(reference, qlen, preset)
+        trace_regions("mm_align1", self.regs)
+        filter_regs(self.regs, preset, qlen)
+        if qlen >= preset.rank_min_len:
+            update_dp_max(qlen, self.regs, preset.rank_frac, preset.match_score, preset.mismatch)
+            trace_regions("mm_update_dp_max", self.regs)
+            filter_regs(self.regs, preset, qlen)
+        hit_sort(self.regs)
+        set_parent(self.regs, preset.mask_level, preset.mask_len, preset.match_score * 2 + preset.mismatch)
+        select_sub(self.regs, preset.pri_ratio, preset.k * 2, preset.best_n, False, Int(Float64(preset.max_gap) * 0.8))
+        _ = set_sam_pri(self.regs)
+        set_mapq(self.regs, preset.min_chain_score, preset.match_score, repeat_length)
+        trace_regions("mm_set_mapq", self.regs)
+        return self._collect_alignments()
 
     @staticmethod
     def align_batch(

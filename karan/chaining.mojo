@@ -711,31 +711,10 @@ def _first_after(leaf_y: List[Int32], y: Int32) -> Int:
     return lo
 
 
-def chain_rmq_into(
-    max_dist_in: Int32,
-    max_dist_inner_in: Int32,
-    bw: Int32,
-    max_chn_skip: Int,
-    cap_rmq_size: Int,
-    min_cnt: Int,
-    min_sc: Int32,
-    pen_gap: Float32,
-    pen_skip: Float32,
-    a: List[Packed],
-    mut space: ChainSpace,
-    mut out_a: List[Packed],
-    mut out_u: List[UInt64],
-):
-    """`mg_lchain_rmq` reusing `space` and writing results into `out_a` and `out_u`. `out_a` must not alias `a`.
-    `a` must be sorted by `x`."""
-    out_a.clear()
-    out_u.clear()
+@always_inline
+def _rmq_prepare_leaves(a: List[Packed], max_dist_inner: Int32, mut space: ChainSpace):
+    """Initialize DP arrays, query-order leaf layout, and RMQ trees for `chain_rmq_into`."""
     var n = len(a)
-    if n == 0:
-        return
-    var max_dist = max(max_dist_in, bw)
-    var max_dist_inner = min(max(max_dist_inner_in, 0), max_dist)
-    var max_drop = bw
     space.f.resize(unsafe_uninit_length=n)
     space.p.resize(unsafe_uninit_length=n)
     space.t.resize(unsafe_uninit_length=n)
@@ -776,15 +755,162 @@ def chain_rmq_into(
     unsafe_memset(space.leaf_f.unsafe_ptr(), UInt8(0), n)
     unsafe_memset(space.leaf_p.unsafe_ptr(), UInt8(0xFF), n)
     unsafe_memset(space.leaf_t.unsafe_ptr(), UInt8(0), n)
-    var f_ptr = space.f.unsafe_ptr()
-    var p_ptr = space.p.unsafe_ptr()
-    var leaf_f_ptr = space.leaf_f.unsafe_ptr()
-    var leaf_p_ptr = space.leaf_p.unsafe_ptr()
-    var leaf_t_ptr = space.leaf_t.unsafe_ptr()
-
     space.root.reset(n)
     space.in_root.reset(n)
     space.inner.reset(n if max_dist_inner > 0 else 0)
+
+
+@always_inline
+def _rmq_advance_window(
+    a: List[Packed],
+    i: Int,
+    ai: Packed,
+    max_dist: Int32,
+    max_dist_inner: Int32,
+    cap_rmq_size: Int,
+    half_gap: Float64,
+    f: List[Int32],
+    leaf_of: List[Int],
+    mut root: RangeMin,
+    mut in_root: Presence,
+    mut inner: Presence,
+    mut i0: Int,
+    mut st: Int,
+    mut st_inner: Int,
+):
+    """Insert newly eligible anchors and evict expired anchors from the RMQ and inner trees."""
+    var a_ptr = a.unsafe_ptr()
+    var f_ptr = f.unsafe_ptr()
+    var leaf_of_ptr = leaf_of.unsafe_ptr()
+    if i0 < i and a_ptr[unsafe_offset=i0].x != ai.x:
+        for j in range(i0, i):
+            var aj = a_ptr[unsafe_offset=j]
+            var priority = -(
+                Float64(f_ptr[unsafe_offset=j]) + half_gap * Float64(Int(aj.reference_end()) + Int(aj.query_end()))
+            )
+            var lj = leaf_of_ptr[unsafe_offset=j]
+            if not in_root.contains(lj):
+                root.insert(lj, priority)
+                in_root.insert(lj)
+            if max_dist_inner > 0 and not inner.contains(lj):
+                inner.insert(lj)
+        i0 = i
+    while st < i and (
+        ai.x >> 32 != a_ptr[unsafe_offset=st].x >> 32
+        or ai.x > a_ptr[unsafe_offset=st].x + UInt64(Int(max_dist))
+        or in_root.count > cap_rmq_size
+    ):
+        var lst = leaf_of_ptr[unsafe_offset=st]
+        if in_root.contains(lst):
+            root.erase(lst)
+            in_root.erase(lst)
+        st += 1
+    if max_dist_inner > 0:
+        while st_inner < i and (
+            ai.x >> 32 != a_ptr[unsafe_offset=st_inner].x >> 32
+            or ai.x > a_ptr[unsafe_offset=st_inner].x + UInt64(Int(max_dist_inner))
+            or inner.count > cap_rmq_size
+        ):
+            var lin = leaf_of_ptr[unsafe_offset=st_inner]
+            if inner.contains(lin):
+                inner.erase(lin)
+            st_inner += 1
+
+
+@always_inline
+def _rmq_scan_inner(
+    i: Int,
+    ai: Packed,
+    yi: Int32,
+    max_dist_inner: Int32,
+    bw: Int32,
+    max_chn_skip: Int,
+    pen_gap: Float32,
+    pen_skip: Float32,
+    inner: Presence,
+    leaf_y: List[Int32],
+    leaf_x: List[Int32],
+    leaf_span: List[Int32],
+    leaf_i: List[Int],
+    leaf_f: List[Int32],
+    leaf_p: List[Int],
+    mut leaf_t: List[Int32],
+    mut max_f: Int32,
+    mut max_j: Int,
+):
+    """Scan active inner anchors nearest first in leaf order, refining `max_f` and `max_j`."""
+    var leaf_y_ptr = leaf_y.unsafe_ptr()
+    var leaf_x_ptr = leaf_x.unsafe_ptr()
+    var leaf_span_ptr = leaf_span.unsafe_ptr()
+    var leaf_i_ptr = leaf_i.unsafe_ptr()
+    var leaf_f_ptr = leaf_f.unsafe_ptr()
+    var leaf_p_ptr = leaf_p.unsafe_ptr()
+    var leaf_t_ptr = leaf_t.unsafe_ptr()
+    var n_skip = 0
+    var xi = ai.reference_end()
+    var leaf = inner.last_at_most(_first_after(leaf_y, yi - 1) - 1)
+    while leaf >= 0:
+        var yj = leaf_y_ptr[unsafe_offset=leaf]
+        if yj < yi - max_dist_inner:
+            break
+        var dq = yi - yj
+        var dr = xi - leaf_x_ptr[unsafe_offset=leaf]
+        var dd = abs(dr - dq)
+        if dd <= bw:
+            var dg = min(dr, dq)
+            var q_span = leaf_span_ptr[unsafe_offset=leaf]
+            var sc = leaf_f_ptr[unsafe_offset=leaf] + min(q_span, dg)
+            if sc > max_f and (dd != 0 or dq > q_span):
+                sc -= gap_penalty(dd, dg, pen_gap, pen_skip)
+            if sc > max_f:
+                max_f = sc
+                max_j = leaf_i_ptr[unsafe_offset=leaf]
+                if n_skip > 0:
+                    n_skip -= 1
+            elif leaf_t_ptr[unsafe_offset=leaf] == Int32(i):
+                n_skip += 1
+                if n_skip > max_chn_skip:
+                    break
+            if leaf_p_ptr[unsafe_offset=leaf] >= 0:
+                leaf_t_ptr[unsafe_offset=leaf_p_ptr[unsafe_offset=leaf]] = Int32(i)
+        leaf = inner.last_at_most(leaf - 1)
+
+
+def chain_rmq_into(
+    max_dist_in: Int32,
+    max_dist_inner_in: Int32,
+    bw: Int32,
+    max_chn_skip: Int,
+    cap_rmq_size: Int,
+    min_cnt: Int,
+    min_sc: Int32,
+    pen_gap: Float32,
+    pen_skip: Float32,
+    a: List[Packed],
+    mut space: ChainSpace,
+    mut out_a: List[Packed],
+    mut out_u: List[UInt64],
+):
+    """`mg_lchain_rmq` reusing `space` and writing results into `out_a` and `out_u`. `out_a` must not alias `a`.
+    `a` must be sorted by `x`."""
+    out_a.clear()
+    out_u.clear()
+    var n = len(a)
+    if n == 0:
+        return
+    var max_dist = max(max_dist_in, bw)
+    var max_dist_inner = min(max(max_dist_inner_in, 0), max_dist)
+    var max_drop = bw
+    _rmq_prepare_leaves(a, max_dist_inner, space)
+    var a_ptr = a.unsafe_ptr()
+    var f_ptr = space.f.unsafe_ptr()
+    var p_ptr = space.p.unsafe_ptr()
+    var leaf_of_ptr = space.leaf_of.unsafe_ptr()
+    var leaf_y_ptr = space.leaf_y.unsafe_ptr()
+    var leaf_i_ptr = space.leaf_i.unsafe_ptr()
+    var leaf_f_ptr = space.leaf_f.unsafe_ptr()
+    var leaf_p_ptr = space.leaf_p.unsafe_ptr()
+
     var st = 0
     var st_inner = 0
     var i0 = 0
@@ -794,39 +920,23 @@ def chain_rmq_into(
         var max_j = -1
         var max_f = ai.span()
         var yi = ai.query_end()
-        if i0 < i and a_ptr[unsafe_offset=i0].x != ai.x:
-            for j in range(i0, i):
-                var aj = a_ptr[unsafe_offset=j]
-                var priority = -(
-                    Float64(f_ptr[unsafe_offset=j]) + half_gap * Float64(Int(aj.reference_end()) + Int(aj.query_end()))
-                )
-                var lj = leaf_of_ptr[unsafe_offset=j]
-                if not space.in_root.contains(lj):
-                    space.root.insert(lj, priority)
-                    space.in_root.insert(lj)
-                if max_dist_inner > 0 and not space.inner.contains(lj):
-                    space.inner.insert(lj)
-            i0 = i
-        while st < i and (
-            ai.x >> 32 != a_ptr[unsafe_offset=st].x >> 32
-            or ai.x > a_ptr[unsafe_offset=st].x + UInt64(Int(max_dist))
-            or space.in_root.count > cap_rmq_size
-        ):
-            var lst = leaf_of_ptr[unsafe_offset=st]
-            if space.in_root.contains(lst):
-                space.root.erase(lst)
-                space.in_root.erase(lst)
-            st += 1
-        if max_dist_inner > 0:
-            while st_inner < i and (
-                ai.x >> 32 != a_ptr[unsafe_offset=st_inner].x >> 32
-                or ai.x > a_ptr[unsafe_offset=st_inner].x + UInt64(Int(max_dist_inner))
-                or space.inner.count > cap_rmq_size
-            ):
-                var lin = leaf_of_ptr[unsafe_offset=st_inner]
-                if space.inner.contains(lin):
-                    space.inner.erase(lin)
-                st_inner += 1
+        _rmq_advance_window(
+            a,
+            i,
+            ai,
+            max_dist,
+            max_dist_inner,
+            cap_rmq_size,
+            half_gap,
+            space.f,
+            space.leaf_of,
+            space.root,
+            space.in_root,
+            space.inner,
+            i0,
+            st,
+            st_inner,
+        )
         # The closed range (y - max_dist, INT32_MAX) .. (y, 0) of krmq's order.
         var first = _first_after(space.leaf_y, yi - max_dist)
         var last = _first_after(space.leaf_y, yi - 1) - 1
@@ -841,36 +951,26 @@ def chain_rmq_into(
                 max_f = sc
                 max_j = j
             if not simple[1] and space.inner.count > 0 and yi > 0:
-                # The inner anchors nearest first, read in leaf order: what comput_sc_simple would give, its
-                # penalty worked out only where the score before it could beat the best.
-                var n_skip = 0
-                var xi = ai.reference_end()
-                var leaf = space.inner.last_at_most(_first_after(space.leaf_y, yi - 1) - 1)
-                while leaf >= 0:
-                    var yj = leaf_y_ptr[unsafe_offset=leaf]
-                    if yj < yi - max_dist_inner:
-                        break
-                    var dq = yi - yj
-                    var dr = xi - leaf_x_ptr[unsafe_offset=leaf]
-                    var dd = abs(dr - dq)
-                    if dd <= bw:
-                        var dg = min(dr, dq)
-                        var q_span = leaf_span_ptr[unsafe_offset=leaf]
-                        sc = leaf_f_ptr[unsafe_offset=leaf] + min(q_span, dg)
-                        if sc > max_f and (dd != 0 or dq > q_span):
-                            sc -= gap_penalty(dd, dg, pen_gap, pen_skip)
-                        if sc > max_f:
-                            max_f = sc
-                            max_j = leaf_i_ptr[unsafe_offset=leaf]
-                            if n_skip > 0:
-                                n_skip -= 1
-                        elif leaf_t_ptr[unsafe_offset=leaf] == Int32(i):
-                            n_skip += 1
-                            if n_skip > max_chn_skip:
-                                break
-                        if leaf_p_ptr[unsafe_offset=leaf] >= 0:
-                            leaf_t_ptr[unsafe_offset=leaf_p_ptr[unsafe_offset=leaf]] = Int32(i)
-                    leaf = space.inner.last_at_most(leaf - 1)
+                _rmq_scan_inner(
+                    i,
+                    ai,
+                    yi,
+                    max_dist_inner,
+                    bw,
+                    max_chn_skip,
+                    pen_gap,
+                    pen_skip,
+                    space.inner,
+                    space.leaf_y,
+                    space.leaf_x,
+                    space.leaf_span,
+                    space.leaf_i,
+                    space.leaf_f,
+                    space.leaf_p,
+                    space.leaf_t,
+                    max_f,
+                    max_j,
+                )
         f_ptr[unsafe_offset=i] = max_f
         p_ptr[unsafe_offset=i] = max_j
         var li = leaf_of_ptr[unsafe_offset=i]
