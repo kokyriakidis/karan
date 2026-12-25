@@ -173,3 +173,92 @@ All 7 Round 2 tasks passed `board.py verify`, code review (pointer/lifetime/boun
    - `edit_reuse_10k_50x`: 32.970 → 32.880 ms (flat) — dominated by sweep compute rather than `Frontier` allocation; next win requires SIMD/algorithmic work rather than buffer reuse.
    - `search_local_4k_18t` (7.100 → 7.302 ms) and `batch_local_20k_18t` (4.581 → 4.772 ms) — essentially flat; investigate `local_stage` cell packing / `LOCAL_CELLS_PER_WORKER` tuning.
    - Peak RSS baseline grew 36.00 → 58.03 MB when expanded Round 2 benchmarks were added to `benchmarks/wave_bench.mojo` (then improved to 51.59 MB in `r2_final`); verify working-set peak for `scoring_linear_8k` / `batch_unit_dist_200k` / `long_align_batch`.
+
+---
+
+## Round 3 (Waves 10–13)
+
+### Accepted Tasks (`r3-1` .. `r3-7`)
+
+All 7 Round 3 tasks passed `board.py verify`, code review (pointer/lifetime/bounds, workspace-reuse clearing, exactness/tie-breaking, sentinel separation, Mojo 1.3.0 syntax), and were accepted on the swarm board (**23/23 total accepted across Rounds 1–3**):
+
+- **r3-1** (`karan/ksw2.mojo`, `karan/ksw2_lanes.mojo`, `karan/long_fill.mojo`): Target-aware `KSW_W = max(KSW_L, simd_width_of[DType.int8]())` (16 on M5 Pro NEON; `W % L == 0`), compile-time specialized `_ksw_core_loop[L, W, with_cigar, right]` (exact tie-breaking for `right` and `not right`), in-place `fix_cigar` (0 temp `List` allocations; safe `shrink`), and decomposition (max LOC: `ksw2` 101, `ksw2_lanes` 82, `long_fill` 99). Minor non-blocking style note: two literal tab characters inside `LONG_TRACE` strings at `karan/long_fill.mojo:758` and `:835` (identical runtime output to `\t`).
+- **r3-2** (`karan/lanes.mojo`): Flat packed reversed `PackedTexts`/`ByteTexts` in `framed_spans` and `lane_free_alignments` with single-barrier SIMD `reversed_into`; empty-length safe (`capacity=max(total, 1)`, guarded `first_len/second_len > 0`); lifetimes explicitly pinned with `_ = packed^` after both consumers; exact prefix sums in `_record_frame_ends`; bounded `_lane_share` chunking; `lane_alignments` remains bytes-only (no int16 stage); max LOC 92.
+- **r3-3** (`karan/anti_diagonals.mojo`, `karan/scored.mojo`, `karan/vector_score.mojo`): `AntiDiagonals.reset_strip` reuses capacities via `write_row_letters` + `fill_buffer`, fully overwriting/zeroing `[0 .. rows + width]` across taller→shorter strips while keeping `others` untouched; `reached_from` hoists per-diagonal `diag_max` reduction and rescans `cells.current` before `cells.advance()` for exact earliest-row tie-breaking; decomposed `swept_cells` keeping hot loop state local; max LOC 60 / 113 / 106.
+- **r3-4** (`karan/band.mojo`, `karan/seeds.mojo`, `karan/edit_distance.mojo`): Reused `EditSpace.frontier` and `EditSpace.bounds` via `swap` + `Band.restore` (verified `restore` executes on every exit path of `pruned_distance` and `retrace`, the only two `Band(` sites); `fill_tile_bounds` capacity reuse; stack `Array`s in `seeds.mojo` with `MAX_FRONTS = 8 * LOOKAHEAD_SEEDS + 3` covering `self.cost <= 2`; `banded_alignment` preserves `trusted = True`; max LOC 80 / 114 / 107.
+- **r3-5** (`karan/common.mojo`, `karan/gap_affine.mojo`, `karan/traceback.mojo`): Stack `Array`s in `start_threads` for `workers <= 64` with `List` fallback and `_ = ...^` lifetime pins; decomposed `gap_affine` and `traceback` with disjoint sentinel codes (`GROWING = SWEEP_INSTEAD = -2`, `_RETRY_SPLIT = -3`, `_CONTINUE_SPLIT = -4`); max LOC 26 / 108 / 93.
+- **r3-6** (`karan/ksw_ties.mojo`, `karan/lane_local.mojo`, `karan/batches.mojo`): `TieBuffers.back` cleared at the start of both `_walk_rows` and `_walk_diagonals`; `resize(unsafe_uninit_length=...)` buffers unconditionally overwritten/filled (including `rpad`/`qpad` sentinels and `hd`/`gl` `INF` fills); decomposed hot functions; max LOC 98 / 95 / 108.
+- **r3-7** (`tests/test_ksw2.mojo`, `tests/test_determinism.mojo`, `tests/test_redteam.mojo`): Added 4 tests (`test_ksw_extd2_width_parity_all_flags`, `test_infix_and_ends_free_ties_batch_determinism`, `test_multistrip_local_and_reach_back_torture`, `test_band_doubling_reuse_torture`).
+
+### M5 Pro Benchmark Comparison (ms, lower is better)
+
+Computed directly from `build/eval/{baseline,r2_final,r3_baseline,r3_wave10,r3_wave11}.json`. `*` denotes metrics added after `baseline.json` (cumulative column shows `r2_final / r3_wave11`). `baseline`/`r2_final` = 3 rounds; `r3_baseline`/`r3_wave10`/`r3_wave11` = 5 rounds.
+
+| Metric | `baseline` | `r2_final` | `r3_baseline` | `r3_wave10` | `r3_wave11` | R3 (`r3_base→w11`) | Cum. (`base→w11`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `unit_global_10k_1t` | 0.169 | 0.148 | 0.154 | 0.151 | 0.150 | 1.03x | 1.13x |
+| `unit_infix_30k_4k_1t` | 0.659 | 0.618 | 0.632 | 0.624 | 0.606 | 1.04x | 1.09x |
+| `batch_unit_dist_20k_1t` | 3.079 | 2.591 | 2.659 | 2.569 | 2.538 | 1.05x | 1.21x |
+| `batch_unit_dist_20k_18t` | 2.420 | 0.945 | 0.945 | 0.938 | 0.945 | 1.00x | 2.56x |
+| `batch_affine_aln_20k_1t` | 48.161 | 47.518 | 46.836 | 46.762 | 46.098 | 1.02x | 1.04x |
+| `batch_affine_aln_20k_18t` | 8.290 | 5.604 | 5.645 | 5.616 | 5.642 | 1.00x | 1.47x |
+| `batch_infix_aln_4k_1t` | 33.655 | 33.865 | 33.026 | 32.886 | 32.491 | 1.02x | 1.04x |
+| `batch_infix_aln_4k_18t` | 12.633 | 8.658 | 8.338 | 7.370 | 7.323 | 1.14x | 1.73x |
+| `scoring_global_3k_1t` | 0.690 | 0.805 | 0.773 | 0.770 | 0.736 | 1.05x | 0.94x |
+| `scoring_local_3k_1t` | 2.862 | 2.884 | 2.848 | 2.803 | 2.812 | 1.01x | 1.02x |
+| `scoring_linear_3k_1t` | 2.866 | 2.040 | 2.051 | 2.064 | 2.062 | 0.99x | 1.39x |
+| `scoring_linear_3k_18t` | 2.968 | 1.254 | 1.251 | 1.254 | 1.254 | 1.00x | 2.37x |
+| `search_local_4k_1t` | 60.325 | 60.391 | 59.803 | 60.379 | 60.126 | 0.99x | 1.00x |
+| `search_local_4k_18t` | 7.264 | 7.302 | 6.744 | 6.713 | 7.431 | 0.91x | 0.98x |
+| `seeded_global_1mb_1t` | 1.412 | 0.903 | 0.868 | 0.901 | 0.870 | 1.00x | 1.62x |
+| `seeded_reuse_1mb_10x` | — | 8.808 | 8.720 | 8.812 | 8.750 | 1.00x | 1.01x* |
+| `edit_reuse_10k_50x` | — | 32.880 | 32.291 | 32.778 | 32.582 | 0.99x | 1.01x* |
+| `scoring_linear_8k_1t` | — | 12.824 | 12.283 | 12.558 | 12.491 | 0.98x | 1.03x* |
+| `scoring_linear_8k_18t` | — | 5.636 | 5.351 | 5.330 | 5.293 | 1.01x | 1.06x* |
+| `batch_local_20k_1t` | — | 48.166 | 47.571 | 47.952 | 47.750 | 1.00x | 1.01x* |
+| `batch_local_20k_18t` | — | 4.772 | 4.636 | 5.592 | 4.626 | 1.00x | 1.03x* |
+| `long_align_batch_1t` | — | 37.935 | 36.921 | 21.187 | 21.044 | 1.75x | 1.80x* |
+| `long_align_batch_18t` | — | 3.992 | 4.199 | 2.430 | 2.624 | 1.60x | 1.52x* |
+| `batch_unit_dist_200k_1t` | — | 25.673 | 25.268 | 25.366 | 24.838 | 1.02x | 1.03x* |
+| `batch_unit_dist_200k_18t` | — | 6.801 | 7.475 | 7.137 | 6.823 | 1.10x | 1.00x* |
+| `ksw_extd2_gaps_2000x` | — | — | 13.895 | 8.782 | 8.710 | 1.60x | — |
+| `batch_infix_aln_4k_right_18t` | — | — | 9.469 | 7.322 | 7.099 | 1.33x | — |
+| `scoring_local_score_3k_1t` | — | — | 1.332 | 1.353 | 1.345 | 0.99x | — |
+| **`peak_rss_mb`** | 36.00 | 51.59 | 53.59 | 53.30 | 53.45 | -0.14 MB | +17.45 MB |
+
+**Biggest Round 3 wins (`r3_baseline` → `r3_wave11`):**
+- `long_align_batch_1t`: 36.921 → 21.044 ms (**1.75x**, `r2_final` 37.935 ms → **1.80x**)
+- `long_align_batch_18t`: 4.199 → 2.624 ms (**1.60x**, `r3_wave10` 2.430 ms = **1.73x**)
+- `ksw_extd2_gaps_2000x`: 13.895 → 8.710 ms (**1.60x**)
+- `batch_infix_aln_4k_right_18t`: 9.469 → 7.099 ms (**1.33x**)
+- `batch_infix_aln_4k_18t`: 8.338 → 7.323 ms (**1.14x**, cumulative **1.73x** vs `baseline` 12.633 ms)
+- `batch_unit_dist_200k_18t`: 7.475 → 6.823 ms (**1.10x**)
+- `scoring_global_3k_1t`: 0.773 → 0.736 ms (**1.05x**, recovered part of Round 2's 0.805 ms)
+- Watch item: `search_local_4k_18t` read 6.744 (`r3_baseline`) → 6.713 (`r3_wave10`) → 7.431 ms (`r3_wave11`, flat vs `baseline` 7.264 ms / `r2_final` 7.302 ms); `batch_local_20k_18t` dipped transiently in `r3_wave10` (5.592 ms) and returned to 4.626 ms in `r3_wave11`.
+
+### Verification & Multi-line LOC Reduction
+
+- **Module DAG**: 46 modules in `karan/*.mojo`, **0 import cycles**.
+- **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added lines (`631a760..HEAD`).
+- **Tests**: 7/7 suites, **173/173 passed** with 0 warnings under both `tests/run.sh` and `-D ASSERT=all -Werror` (per `r3-7` verification & `board.py verify` gates).
+- **True multi-line LOC scan (`>115 LOC`, paren-aware `def` header to last indented non-blank body line)**:
+  - Reduced from **41 → 18 functions >115 LOC** across `karan/*.mojo` (`631a760..HEAD`).
+  - **Every Round 3 file (16/16) has max function LOC ≤ 114** (`anti_diagonals` 60, `common` 26, `band` 80, `ksw2_lanes` 82, `lanes` 92, `traceback` 93, `lane_local` 95, `ksw_ties` 98, `long_fill` 99, `ksw2` 101, `vector_score` 106, `edit_distance` 107, `gap_affine` 108, `batches` 108, `scored` 113, `seeds` 114).
+
+### Remaining Candidates for Round 4 (18 Functions >115 LOC)
+
+- **GPU kernels & device dispatch (9)**:
+  - `karan/band_groups.mojo:81` (`band_score_kernel`, 246 LOC) and `:389` (`banded_scores`, 234 LOC)
+  - `karan/ksw2_gpu.mojo:361` (`_half_kernel`, 224 LOC) and `:67` (`_gpu_kernel`, 170 LOC)
+  - `karan/score_groups.mojo:387` (`_grouped_scores_tier`, 186 LOC) and `:95` (`group_scores`, 140 LOC)
+  - `karan/device_align.mojo:731` (`tile_kernel`, 185 LOC) and `:280` (`batch_kernel`, 177 LOC)
+  - `karan/device_edit.mojo:78` (`device_edit_distances`, 139 LOC)
+- **Non-Round-3 CPU functions (9)**:
+  - `karan/seeded.mojo:674` (`seeded_align_impl`, 186 LOC)
+  - `karan/gotoh.mojo:1318` (`linear_path`, 185 LOC) and `:1122` (`_split_level_parallel`, 143 LOC)
+  - `karan/chaining.mojo:714` (`chain_rmq_into`, 169 LOC)
+  - `karan/long_align.mojo:351` (`align`, 142 LOC) and `:109` (`chain_seeds`, 140 LOC)
+  - `karan/engines.mojo:495` (`least_costly`, 127 LOC)
+  - `karan/api.mojo:922` (`_score_references`, 126 LOC)
+  - `karan/edit_search.mojo:159` (`banded_last_row`, 117 LOC)
+- **Minor cleanup**: Escape the two literal tab bytes in `LONG_TRACE` strings at `karan/long_fill.mojo:758` and `:835` (`\t`).

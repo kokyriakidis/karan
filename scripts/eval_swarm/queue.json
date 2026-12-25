@@ -662,10 +662,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_long test_ksw2 test_ksw_ties"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w10-ksw2-fill",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:16:04+00:00",
+      "updated_at": "2026-12-25T22:37:41+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:15:58+00:00",
@@ -680,7 +680,14 @@
         ]
       },
       "summary": "Target-aware KSW_W=max(KSW_L,simd_width_of[DType.int8]()) (resolves to 16 on M5 Pro ARM64 NEON); comptime-specialized _ksw_core_loop[L,W,with_cigar,right] dispatched once per call; in-place fix_cigar (0 temp List allocs); decomposed ksw_extd2 (436->67 LOC, file max 101), ksw_lanes (250->72 LOC, file max 82), align1 (229->73 LOC, file max 99). ksw_extd2_gaps_2000x 13.895->8.857ms (1.57x), long_align_batch_1t 36.921->21.464ms (1.72x), long_align_batch_18t 4.199->2.469ms (1.70x). 0 warnings, all tests+fuzz pass.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Target-aware KSW_W, comptime-specialized _ksw_core_loop (with_cigar/right tie-breaking exact), in-place fix_cigar safe; max LOC 101/82/99. Minor non-blocking style note: literal tab chars in two LONG_TRACE strings at karan/long_fill.mojo:758,835.",
+          "at": "2026-12-25T22:37:41+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:16:04+00:00"
     },
     {
@@ -694,10 +701,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_determinism test_redteam"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w10-lanes-flat",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:16:59+00:00",
+      "updated_at": "2026-12-25T22:37:41+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:16:54+00:00",
@@ -712,7 +719,14 @@
         ]
       },
       "summary": "Replaced per-pair heap String reversals in framed_spans and lane_free_alignments with flat PackedTexts/ByteTexts using parallel single-barrier SIMD reversed_into; switched lane_alignment_stage passes from next_share to _lane_share (note: lane_alignments is bytes-only with no int16 stage; lane_distances/lane_ends already skip int16 when settled); decomposed all 7 oversized functions (max LOC 92, 0 > 115). Tests: test_alignment 106/106, test_determinism 12/12, test_redteam 9/9 (0 warnings), test-wfa 10x 305/305. Bench vs r3_baseline: batch_infix_aln_4k_right_18t 9.469->7.375ms (1.28x), batch_infix_aln_4k_18t 8.338->7.423ms (1.12x), batch_affine_aln_20k_18t 5.645->5.402ms (1.04x), batch_unit_dist_200k_18t 7.475->7.058ms (1.06x), peak_rss 53.59->53.55MB.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "PackedTexts lifetime guarded with _ = packed^ in both framed_spans and lane_free_alignments; empty-length guarded (capacity=max(total,1), first_len/second_len>0); _lane_share bounded; _record_frame_ends prefix sums exact; max LOC 92.",
+          "at": "2026-12-25T22:37:41+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:16:59+00:00"
     },
     {
@@ -728,10 +742,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_determinism test_redteam"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w10-strip-reuse",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:20:24+00:00",
+      "updated_at": "2026-12-25T22:37:41+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:20:17+00:00",
@@ -746,7 +760,14 @@
         ]
       },
       "summary": "Added AntiDiagonals.reset_strip (write_row_letters + fill_buffer reusing capacities, zero stale bytes across taller->shorter strips, keeping others untouched), hoisted AntiDiagonals outside strip loops in scored.mojo and vector_score.mojo, hoisted per-diagonal max reduction out of reached_from inner SIMD loop with exact earliest-row rescan in cells.current, and decomposed swept_cells (297->52 LOC) into sweep_anywhere_strips (113 LOC) / sweep_edge_strips (81 LOC) + cold helpers keeping hot state local (avoided +0.28ms regression from extracting place_diagonal_hit). Max LOC: anti_diagonals=60, scored=113, vector_score=106. All 3 tests pass with strict warnings (test_alignment 106/106, test_determinism 12/12, test_redteam 9/9). Bench vs r3_baseline.json: scoring_local_score_3k_1t 1.349 vs 1.332 ms (0.99x), scoring_local_3k_1t 2.835 vs 2.848 ms (1.00x), scoring_global_3k_1t 0.791 vs 0.773 ms (0.98x), search_local_4k_1t 60.443 vs 59.803 ms (0.99x), search_local_4k_18t 6.553 vs 6.744 ms (1.03x), peak_rss_mb 53.56 vs 53.59.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "AntiDiagonals.reset_strip fully overwrites/zeros [0..rows+width] across taller->shorter strips (keeps others untouched); reached_from checks diag_max per diagonal and scans cells.current before advance() for exact earliest row; max LOC 60/113/106.",
+          "at": "2026-12-25T22:37:41+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:20:24+00:00"
     },
     {
@@ -762,10 +783,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_redteam test_determinism"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w11-band-seeds",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:27:49+00:00",
+      "updated_at": "2026-12-25T22:37:41+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:27:42+00:00",
@@ -780,7 +801,14 @@
         ]
       },
       "summary": "Reused EditSpace.frontier and new EditSpace.bounds across band_doubling/pruned_distance/retrace via swap+restore and fill_tile_bounds (resetting frontier every round). Replaced fixed-size heap Lists in seeds.mojo with stack Array[T, N] (passed_rows/codes/slots in exact_matches, batch in inexact_scan, fronts in build/worth_keeping). Decomposed band_doubling (132->80 LOC via initial_bound/retry_bound) and settle (126->107 LOC by sharing banded_alignment). Max LOC: band.mojo=80, edit_distance.mojo=107, seeds.mojo=114. 0 compiler warnings. Tests: test_alignment 106/106, test_redteam 9/9, test_determinism 12/12, test-wfa 10x305/305. Bench vs r3_wave10: unit_global_10k_1t 0.151->0.151ms (1.00x), unit_infix_30k_4k_1t 0.624->0.659ms (0.95x), edit_reuse_10k_50x 32.778->32.974ms (0.99x), batch_unit_dist_200k_18t 7.137->6.331ms (1.13x), peak_rss_mb 53.30->53.38.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Band.restore runs on every exit path of pruned_distance and retrace (only two Band() sites); MAX_FRONTS=8*LOOKAHEAD_SEEDS+3 safely covers self.cost<=2; banded_alignment matches settle (trusted=True); max LOC 80/107/114.",
+          "at": "2026-12-25T22:37:41+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:27:49+00:00"
     },
     {
@@ -796,10 +824,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_determinism test_redteam"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w11-common-affine",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:27:53+00:00",
+      "updated_at": "2026-12-25T22:37:41+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:27:45+00:00",
@@ -814,7 +842,14 @@
         ]
       },
       "summary": "Replaced heap Lists in start_threads with stack Arrays (attributes: Array[UInt64,16], handles: Array[UInt64,64], started: Array[Bool,64] for workers<=64 with List fallback, shared run_threads helper, THREAD_STACK=8<<20 kept). Decomposed forward_segment (230->77 LOC) and window_segment (184->62 LOC) in traceback.mojo (max 93 LOC). Decomposed bidirectional (120->85 LOC), solve (188->87 LOC), free_ends_alignment (121->54 LOC), and extend (157->108 LOC) in gap_affine.mojo (max 108 LOC). common.mojo max 26 LOC. Zero compiler warnings (-Werror). test_alignment 106/106, test_determinism 12/12, test_redteam 9/9, test-wfa 10x305/305. Bench vs r3_wave10.json: batch_affine_aln_20k_1t 46.762->47.205ms (0.99x), 18t 5.616->5.698ms (0.99x); batch_infix_aln_4k_1t 32.886->33.031ms (1.00x), 18t 7.370->7.588ms (0.97x); batch_unit_dist_20k_18t 0.938->0.938ms (1.00x); batch_unit_dist_200k_18t 7.137->6.247ms (1.14x); batch_local_20k_18t 5.592->4.599ms (1.22x); peak_rss 53.30->53.41MB.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "start_threads uses stack Arrays for workers<=64 with List fallback and keeps lifetimes via _ = ...^; sentinel codes disjoint (GROWING/SWEEP_INSTEAD=-2, _RETRY_SPLIT=-3, _CONTINUE_SPLIT=-4); max LOC 26/108/93.",
+          "at": "2026-12-25T22:37:41+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:27:53+00:00"
     },
     {
@@ -830,10 +865,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_ksw_ties test_alignment test_determinism"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w11-ties-batches",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:27:46+00:00",
+      "updated_at": "2026-12-25T22:37:41+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:27:35+00:00",
@@ -848,7 +883,14 @@
         ]
       },
       "summary": "Decomposed ksw_ties (_fill_and_walk_shaped 309->73 LOC, _fill_and_walk_rows 160->38 LOC; max _sweep_diagonal_cells 98 LOC), lane_local (local_stage 163->94 LOC; max local_band_scores 95 LOC), batches (capped_alignments 145->108 LOC; max 108 LOC). TieBuffers audit: added reusable back: List[UInt64] eliminating per-call traceback heap allocations in both row and diagonal walks, and switched hd/gl/ilo/ihi/vstart/coff/offset/h/e1/e2 to resize(unsafe_uninit_length=...) before unconditional full writes/fills. All 4 suites pass with -Werror (test_ksw_ties 8/8, test_alignment 106/106, test_determinism 12/12, test_redteam 9/9). bench_suite 3r vs r3_wave10: batch_local_20k_18t 4.660 vs 5.592 ms (1.20x, bounced back to baseline), batch_local_20k_1t 48.357 vs 47.952 ms (0.99x), search_local_4k_1t 60.996 vs 60.379 ms (0.99x), search_local_4k_18t 6.801 vs 6.713 ms (0.99x), batch_affine_aln_20k_18t 5.731 vs 5.616 ms (0.98x), ksw_extd2_gaps_2000x 8.839 vs 8.782 ms (0.99x), RSS 53.47 vs 53.30 MB.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "TieBuffers.back cleared at start of both _walk_rows and _walk_diagonals; unsafe_uninit_length buffers unconditionally overwritten/filled (rpad/qpad sentinels rewritten); max LOC 98/95/108.",
+          "at": "2026-12-25T22:37:41+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:27:46+00:00"
     },
     {
@@ -864,10 +906,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w12-validation",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:34:18+00:00",
+      "updated_at": "2026-12-25T22:37:41+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:34:13+00:00",
@@ -882,7 +924,14 @@
         ]
       },
       "summary": "Added 4 Round 3 validation tests across tests/test_ksw2.mojo (+1: test_ksw_extd2_width_parity_all_flags, >4000 checks comparing [16,16] vs [16,32] vs [16,64] across all flags/bands/zdrops/bonuses/empty/1bp/wildcards/swapped gaps), tests/test_determinism.mojo (+1: test_infix_and_ends_free_ties_batch_determinism, 300-pair batch for INFIX and ends_free with Ties.LEFT/RIGHT across 1/4/18T exercising PackedTexts reversal), and tests/test_redteam.mojo (+2: test_multistrip_local_and_reach_back_torture covering narrow Int16 + wide Int32 >32767 multi-strip 4kbp local + planted ties + oracle short cases + asym/empty, and test_band_doubling_reuse_torture on single Aligner(warm=True) vs fresh). All 7 suites pass 173/173 with 0 warnings under both tests/run.sh (15s) and -D ASSERT=all -Werror (51s); /tmp/k_* cleaned.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Added 4 Round 3 parity/determinism/torture tests across test_ksw2, test_determinism, test_redteam; 173/173 pass with 0 warnings including -D ASSERT=all -Werror.",
+          "at": "2026-12-25T22:37:41+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:34:18+00:00"
     }
   ]
