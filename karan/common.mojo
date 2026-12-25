@@ -183,6 +183,31 @@ comptime THREAD_STACK = 8 << 20
 other threads, 512 KiB on macOS, is far less."""
 
 
+@always_inline
+def run_threads(
+    entry: def(Raw) abi("C") thin -> Raw,
+    argument: Raw,
+    workers: Int,
+    attribute: MutOpaquePointer[_],
+    handles: MutPointer[UInt64, _],
+    started: MutPointer[Bool, _],
+):
+    """Spawns `workers - 1` pthreads with `THREAD_STACK`, runs `entry(argument)` on the caller, and joins."""
+    if Int(external_call["pthread_attr_init", c_int](attribute)) == 0:
+        _ = external_call["pthread_attr_setstacksize", c_int](attribute, c_size_t(THREAD_STACK))
+        for index in range(workers - 1):
+            # The attributes as an address, as the others pass none: `Int(0)`.
+            var created = external_call["pthread_create", Int32](
+                handles.unsafe_offset(index), Int(attribute), entry, argument
+            )
+            started[unsafe_offset=index] = created == 0
+        _ = external_call["pthread_attr_destroy", c_int](attribute)
+    _ = entry(argument)
+    for index in range(workers - 1):
+        if started[unsafe_offset=index]:
+            _ = external_call["pthread_join", Int32](handles[unsafe_offset=index], Int(0))
+
+
 def start_threads(entry: def(Raw) abi("C") thin -> Raw, argument: Raw, workers: Int):
     """`entry(argument)` on `workers` threads: the caller's own and as many more as the library can start,
     each taking the next chunk until none is left, so a thread that fails to start leaves its share to
@@ -191,23 +216,20 @@ def start_threads(entry: def(Raw) abi("C") thin -> Raw, argument: Raw, workers: 
         _ = entry(argument)
         return
     # Room for any platform's `pthread_attr_t`.
-    var attributes = List[UInt64](length=16, fill=0)
+    var attributes = Array[UInt64, 16](fill=0)
     var attribute = attributes.unsafe_ptr().unsafe_bitcast[NoneType]()
-    var handles = List[UInt64](length=workers, fill=0)
-    var started = List[Bool](length=workers, fill=False)
-    if Int(external_call["pthread_attr_init", c_int](attribute)) == 0:
-        _ = external_call["pthread_attr_setstacksize", c_int](attribute, c_size_t(THREAD_STACK))
-        for index in range(workers - 1):
-            # The attributes as an address, as the others pass none: `Int(0)`.
-            var created = external_call["pthread_create", Int32](
-                Pointer(to=handles[index]), Int(attribute), entry, argument
-            )
-            started[index] = created == 0
-        _ = external_call["pthread_attr_destroy", c_int](attribute)
-    _ = entry(argument)
-    for index in range(workers - 1):
-        if started[index]:
-            _ = external_call["pthread_join", Int32](handles[index], Int(0))
+    if workers <= 64:
+        var handles = Array[UInt64, 64](fill=0)
+        var started = Array[Bool, 64](fill=False)
+        run_threads(entry, argument, workers, attribute, handles.unsafe_ptr(), started.unsafe_ptr())
+        _ = handles^
+        _ = started^
+    else:
+        var handles = List[UInt64](length=workers, fill=0)
+        var started = List[Bool](length=workers, fill=False)
+        run_threads(entry, argument, workers, attribute, handles.unsafe_ptr(), started.unsafe_ptr())
+        _ = handles^
+        _ = started^
     _ = attributes^
 
 

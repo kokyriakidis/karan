@@ -262,6 +262,106 @@ def capped_distances(
     return found^
 
 
+@always_inline
+def _align_pair(
+    index: Int,
+    mut space: SearchSpace,
+    references: List[String],
+    queries: List[String],
+    results_ptr: MutPointer[Optional[Alignment], _],
+    flags: MutPointer[Bool, _],
+    costs: Costs,
+    mode: Mode,
+    band: Band,
+    max_cost: Int,
+    ties: Ties,
+    eqx: Bool,
+    limit: Int,
+    settled_ptr: MutPointer[Bool, _],
+    laned_ptr: MutPointer[Optional[Int], _],
+    path_ptr: MutPointer[List[UInt8], _],
+    span_ptr: MutPointer[Int, _],
+    penalties: Optional[Penalties],
+):
+    """Pair `index`'s capped alignment, or a flag that it raised; a pair the lanes settled has its CIGAR
+    spelled from their path, unless the searches might split it (see `alignment_from_lanes`)."""
+    if settled_ptr[unsafe_offset=index]:
+        if not laned_ptr[unsafe_offset=index]:
+            return
+        var moves = List[UInt8]()
+        swap(moves, path_ptr[unsafe_offset=index])
+        var spelled = spelled_from_lanes(
+            references[index].as_bytes(),
+            queries[index].as_bytes(),
+            laned_ptr[unsafe_offset=index].value(),
+            moves^,
+            span_ptr.unsafe_offset(4 * index),
+            penalties.value(),
+            costs,
+            mode,
+            band,
+            ties,
+            eqx,
+            limit,
+            space,
+        )
+        if spelled:
+            results_ptr[unsafe_offset=index] = spelled^
+            return
+    try:
+        results_ptr[unsafe_offset=index] = optional(
+            aligned_within(
+                references[index].as_bytes(),
+                queries[index].as_bytes(),
+                costs,
+                mode,
+                band,
+                max_cost,
+                ties,
+                eqx,
+                limit,
+                space,
+            )
+        )
+    except:
+        flags[unsafe_offset=index] = True
+
+
+def _finalize_alignments(
+    pairs: Int,
+    references: List[String],
+    queries: List[String],
+    mut results: List[Optional[Alignment]],
+    failed: List[Bool],
+    costs: Costs,
+    mode: Mode,
+    band: Band,
+    max_cost: Int,
+    ties: Ties,
+    eqx: Bool,
+    limit: Int,
+    raise_outside: Bool,
+) raises AlignmentError:
+    """Retry any failed pairs in batch order and raise if `raise_outside` rejects a missing alignment."""
+    for index in range(pairs):
+        if failed[index]:
+            results[index] = optional(
+                aligned_within(
+                    references[index].as_bytes(),
+                    queries[index].as_bytes(),
+                    costs,
+                    mode,
+                    band,
+                    max_cost,
+                    ties,
+                    eqx,
+                    limit,
+                )
+            )
+        if not results[index] and raise_outside:
+            raise outside(band)
+
+
 def capped_alignments(
     references: List[String],
     queries: List[String],
@@ -344,66 +444,29 @@ def capped_alignments(
         imm span_ptr,
         imm penalties,
     }:
-        """Pair `index`'s capped alignment, or a flag that it raised; a pair the lanes settled has its CIGAR
-        spelled from their path, unless the searches might split it (see `alignment_from_lanes`)."""
-        if settled_ptr[unsafe_offset=index]:
-            if not laned_ptr[unsafe_offset=index]:
-                return
-            var moves = List[UInt8]()
-            swap(moves, path_ptr[unsafe_offset=index])
-            var spelled = spelled_from_lanes(
-                references[index].as_bytes(),
-                queries[index].as_bytes(),
-                laned_ptr[unsafe_offset=index].value(),
-                moves^,
-                span_ptr.unsafe_offset(4 * index),
-                penalties.value(),
-                costs,
-                mode,
-                band,
-                ties,
-                eqx,
-                limit,
-                space,
-            )
-            if spelled:
-                out[unsafe_offset=index] = spelled^
-                return
-        try:
-            out[unsafe_offset=index] = optional(
-                aligned_within(
-                    references[index].as_bytes(),
-                    queries[index].as_bytes(),
-                    costs,
-                    mode,
-                    band,
-                    max_cost,
-                    ties,
-                    eqx,
-                    limit,
-                    space,
-                )
-            )
-        except:
-            flags[unsafe_offset=index] = True
+        _align_pair(
+            index,
+            space,
+            references,
+            queries,
+            out,
+            flags,
+            costs,
+            mode,
+            band,
+            max_cost,
+            ties,
+            eqx,
+            limit,
+            settled_ptr,
+            laned_ptr,
+            path_ptr,
+            span_ptr,
+            penalties,
+        )
 
     each_pair(alignment_one, longest_first(pairs, reference_texts, query_texts, workers), workers)
-
-    for index in range(pairs):
-        if failed[index]:
-            results[index] = optional(
-                aligned_within(
-                    references[index].as_bytes(),
-                    queries[index].as_bytes(),
-                    costs,
-                    mode,
-                    band,
-                    max_cost,
-                    ties,
-                    eqx,
-                    limit,
-                )
-            )
-        if not results[index] and raise_outside:
-            raise outside(band)
+    _finalize_alignments(
+        pairs, references, queries, results, failed, costs, mode, band, max_cost, ties, eqx, limit, raise_outside
+    )
     return results^

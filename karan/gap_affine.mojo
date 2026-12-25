@@ -292,6 +292,94 @@ def overlap[
         diagonal += 1
 
 
+@always_inline
+def bidirectional_done[
+    cost_only: Bool
+](
+    forward_cost: Int,
+    backward_cost: Int,
+    o: Int,
+    window: Int,
+    ceiling: Int,
+    best_cost: Int,
+    forward_whole: Int,
+    backward_whole: Int,
+) -> Int:
+    """Returns `MET`, `OVER`, or -1 when the bidirectional search must keep growing."""
+    var reached = 2 * min(forward_cost, backward_cost)
+    # The cap first: an optimum just past it proves itself at the same reach.
+    # Subtracted, not added: a ceiling near `Int.max` would wrap past it.
+    if best_cost > ceiling and reached - o - window >= ceiling:
+        return OVER
+    if best_cost != Int.max and reached >= best_cost - 1 + o + window:
+        return MET
+    comptime if cost_only:
+        var whole = max(forward_whole, backward_whole)
+        if best_cost <= whole + 1 or (ceiling < Int.max and ceiling <= whole):
+            return OVER if best_cost > ceiling else MET
+    return -1
+
+
+@always_inline
+def step_bidirectional_forward[
+    pieces: Int, record: Bool
+](
+    mut forward: Wavefront[pieces],
+    mut backward: Wavefront[pieces],
+    mut best: Meeting,
+    window: Int,
+    mut forward_whole: Int,
+):
+    """Advances the forward search by one cost and checks intersections with the backward ring."""
+    var before = forward.cost
+    forward.advance[record]()
+    var ahead = forward.cost
+    var lowest = max(0, ahead - window, backward.cost - window)
+    # A front that reached no cell meets nothing. Under gap costs far dearer than a mismatch most
+    # costs are reachable by no path, and checking each against every cost of the other side's
+    # window took a pair of 16 letters a second and a half at an opening of 100,000.
+    if forward.reached_at(ahead):
+        for behind in range(lowest, backward.cost + 1):
+            meet(forward, ahead, backward, behind, best)
+    if lowest == 0 and forward_whole == before:
+        forward_whole = ahead
+
+
+@always_inline
+def step_bidirectional_backward[
+    pieces: Int, record: Bool
+](
+    mut forward: Wavefront[pieces],
+    mut backward: Wavefront[pieces],
+    mut best: Meeting,
+    window: Int,
+    mut backward_whole: Int,
+):
+    """Advances the backward search by one cost and checks intersections with the forward ring."""
+    var before = backward.cost
+    backward.advance[record]()
+    var behind = backward.cost
+    var lowest = max(0, behind - window, forward.cost - window)
+    if backward.reached_at(behind):
+        for ahead in range(lowest, forward.cost + 1):
+            meet(forward, ahead, backward, behind, best)
+    if lowest == 0 and backward_whole == before:
+        backward_whole = behind
+
+
+@always_inline
+def exceeds_sweep_budget[
+    pieces: Int
+](forward: Wavefront[pieces], backward: Wavefront[pieces], spent: Int, letters: Int, budget: Int) -> Bool:
+    """Whether the projected quadratic wavefront work exceeds the remaining full-sweep budget."""
+    var work = forward.work + backward.work
+    if work * GIVE_UP_SHARE < budget:
+        return False
+    var projected = spent * letters // max(forward.furthest + backward.furthest, 1)
+    var ratio = Float64(projected) / Float64(spent)
+    return Float64(work) * (ratio * ratio - 1.0) > Float64(budget - work)
+
+
 def bidirectional[
     pieces: Int, record: Bool, cost_only: Bool = False
 ](
@@ -352,40 +440,15 @@ def bidirectional[
         # Rings past their cap prove nothing more: the caller refuses the pair (see `WavefrontSpace.cap_rings`).
         if forward.fronts.full or backward.fronts.full:
             return OVER
-        var reached = 2 * min(forward.cost, backward.cost)
-        # The cap first: an optimum just past it proves itself at the same reach.
-        # Subtracted, not added: a ceiling near `Int.max` would wrap past it.
-        if best.cost > ceiling and reached - o - window >= ceiling:
-            return OVER
-        if best.cost != Int.max and reached >= best.cost - 1 + o + window:
-            return MET
-        comptime if cost_only:
-            var whole = max(forward_whole, backward_whole)
-            if best.cost <= whole + 1 or (ceiling < Int.max and ceiling <= whole):
-                return OVER if best.cost > ceiling else MET
+        var done = bidirectional_done[cost_only](
+            forward.cost, backward.cost, o, window, ceiling, best.cost, forward_whole, backward_whole
+        )
+        if done >= 0:
+            return done
         if forward.cost <= backward.cost:
-            var before = forward.cost
-            forward.advance[record]()
-            var ahead = forward.cost
-            var lowest = max(0, ahead - window, backward.cost - window)
-            # A front that reached no cell meets nothing. Under gap costs far dearer than a mismatch most
-            # costs are reachable by no path, and checking each against every cost of the other side's
-            # window took a pair of 16 letters a second and a half at an opening of 100,000.
-            if forward.reached_at(ahead):
-                for behind in range(lowest, backward.cost + 1):
-                    meet(forward, ahead, backward, behind, best)
-            if lowest == 0 and forward_whole == before:
-                forward_whole = ahead
+            step_bidirectional_forward[pieces, record](forward, backward, best, window, forward_whole)
         else:
-            var before = backward.cost
-            backward.advance[record]()
-            var behind = backward.cost
-            var lowest = max(0, behind - window, forward.cost - window)
-            if backward.reached_at(behind):
-                for ahead in range(lowest, forward.cost + 1):
-                    meet(forward, ahead, backward, behind, best)
-            if lowest == 0 and backward_whole == before:
-                backward_whole = behind
+            step_bidirectional_backward[pieces, record](forward, backward, best, window, backward_whole)
         # A band can starve a search: once its last `window` costs reached nothing, no later one will,
         # and the costs the other side may still meet it at have passed.
         if best.cost == Int.max and (
@@ -398,19 +461,9 @@ def bidirectional[
         var spent = forward.cost + backward.cost
         if give_up and spent >= next_check:
             next_check = spent + CHECK_STRIDE
-            # The fronts widen with the cost, so the work grows with its square; projected from how
-            # far across the two furthest anti-diagonals have come together. Real reads gather their
-            # errors at the ends, where the searches start, so an early projection runs high: on ONT
-            # reads of 10 kbp, 2.8 times the cost and 8 times the work, and handed pairs to a sweep
-            # that took up to eight times their wavefront. As diagonal transition gives up on its own
-            # projection (see `diagonal.GIVE_UP_SHARE`), the search gives up only once its work has
-            # reached a share of the sweep's, which bounds what a doomed search wastes to that share.
-            var work = forward.work + backward.work
-            if work * GIVE_UP_SHARE < budget:
-                continue
-            var projected = spent * letters // max(forward.furthest + backward.furthest, 1)
-            var ratio = Float64(projected) / Float64(spent)
-            if Float64(work) * (ratio * ratio - 1.0) > Float64(budget - work):
+            # Real reads gather their errors at the ends, so an early projection runs high; only once
+            # wavefront work reaches a share of the sweep's does a doomed search yield (see `GIVE_UP_SHARE`).
+            if exceeds_sweep_budget[pieces](forward, backward, spent, letters, budget):
                 return SWEEP
 
 
@@ -1078,6 +1131,122 @@ def canonical[
     return True
 
 
+@always_inline
+def begin_solve_searches[
+    pieces: Int
+](
+    mut forward_search: Optional[Wavefront[pieces]],
+    mut backward_search: Optional[Wavefront[pieces]],
+    first: Span[UInt8, _],
+    second: Span[UInt8, _],
+    penalties: Penalties,
+    start: Int,
+    finish: Int,
+    keep: Bool,
+    whole: Bool,
+    mirrored: Bool,
+    ksw2: Bool,
+    ceiling: Int,
+    limit: Int,
+    band: Band,
+    mut moves: List[UInt8],
+) -> Int:
+    """Initializes the solver wavefronts and attempts a single-sided trace for whole kept pairs.
+    Returns `GROWING` when bidirectional search is needed, otherwise the final cost."""
+    var mirrored_band = band.mirrored(len(first) - len(second))
+    if whole and mirrored:
+        begun(backward_search, first, second, penalties, finish, keep, True, 0, 0, mirrored_band)
+        comptime if not FORCE_BIDIRECTIONAL:
+            var cost = traced_alone(backward_search.value(), ceiling, True, limit, moves)
+            if cost != GROWING:
+                return cost
+    elif whole:
+        begun(forward_search, first, second, penalties, start, keep, False, 0, 0, band, ksw2)
+        comptime if not FORCE_BIDIRECTIONAL:
+            var cost = traced_alone(forward_search.value(), ceiling, False, limit, moves, ksw2)
+            if cost != GROWING:
+                return cost
+    if not whole or mirrored:
+        begun(forward_search, first, second, penalties, start, keep, False, 0, 0, band)
+    if not whole or not mirrored:
+        begun(backward_search, first, second, penalties, finish, keep, True, 0, 0, mirrored_band)
+    return GROWING
+
+
+@always_inline
+def solve_two_sided[
+    pieces: Int
+](
+    mut forward_search: Optional[Wavefront[pieces]],
+    mut backward_search: Optional[Wavefront[pieces]],
+    first: Span[UInt8, _],
+    second: Span[UInt8, _],
+    penalties: Penalties,
+    start: Int,
+    finish: Int,
+    limit: Int,
+    keep: Bool,
+    ceiling: Int,
+    band: Band,
+    rule: Ties,
+    ksw2: Bool,
+    give_up: Bool,
+    mut moves: List[UInt8],
+) -> Int:
+    """Runs kept bidirectional search, retrying unkept or splitting if fronts exceed `limit`."""
+    var best = Meeting.none()
+    if keep:
+        var outcome = solve_kept[pieces](
+            forward_search.value(),
+            backward_search.value(),
+            len(first),
+            len(second),
+            penalties,
+            start,
+            finish,
+            limit,
+            ceiling,
+            give_up,
+            ksw2,
+            rule,
+            best,
+            moves,
+        )
+        if outcome == _RETRY_SPLIT:
+            return solve[pieces](
+                forward_search,
+                backward_search,
+                first,
+                second,
+                penalties,
+                start,
+                finish,
+                limit,
+                moves,
+                False,
+                ceiling,
+                band,
+                rule,
+            )
+        if outcome != _CONTINUE_SPLIT:
+            return outcome
+    return solve_split[pieces](
+        forward_search,
+        backward_search,
+        first,
+        second,
+        penalties,
+        start,
+        finish,
+        limit,
+        ceiling,
+        band,
+        rule,
+        best,
+        moves,
+    )
+
+
 def solve[
     pieces: Int
 ](
@@ -1100,6 +1269,172 @@ def solve[
     return solve[pieces](
         forward, backward, first, second, penalties, start, finish, limit, moves, keep, ceiling, band, ties, give_up
     )
+
+
+comptime _RETRY_SPLIT = -3
+comptime _CONTINUE_SPLIT = -4
+
+
+@always_inline
+def solve_empty_sequence[
+    pieces: Int
+](columns: Int, rows: Int, penalties: Penalties, start: Int, ceiling: Int, band: Band, mut moves: List[UInt8],) -> Int:
+    """Solves the base case where either sequence is empty."""
+    # An origin inside a gap along the letters left continues it without a second opening.
+    var continued = -1
+    if start != FREE_START and start < OPENING and along_first(start) == (rows == 0):
+        continued = start
+    var letters = unpaid_letters(columns, rows, EndsFree(), band)
+    var cost = gapped_cost[pieces](penalties, letters, rows == 0, continued)
+    if letters < 0 or cost > ceiling:
+        return -1
+    append_moves(moves, UInt8(FIRST_GAP), columns)
+    append_moves(moves, UInt8(SECOND_GAP), rows)
+    return cost
+
+
+@always_inline
+def solve_kept[
+    pieces: Int
+](
+    mut forward: Wavefront[pieces],
+    mut backward: Wavefront[pieces],
+    columns: Int,
+    rows: Int,
+    penalties: Penalties,
+    start: Int,
+    finish: Int,
+    limit: Int,
+    ceiling: Int,
+    give_up: Bool,
+    ksw2: Bool,
+    rule: Ties,
+    mut best: Meeting,
+    mut moves: List[UInt8],
+) -> Int:
+    """Attempts to solve while recording fronts. Returns a final cost (>= -2), `_RETRY_SPLIT`, or
+    `_CONTINUE_SPLIT` after resetting histories."""
+    var status = bidirectional[pieces, True](forward, backward, best, give_up, limit, ceiling)
+    if status == OVER:
+        return -1
+    if status == SWEEP:
+        return SWEEP_INSTEAD
+    if status == MET and start == FREE_START and finish == FREE_START:
+        var traced: Bool
+        if ksw2:
+            traced = canonical_ksw2[pieces](forward, backward, best.cost, limit, moves)
+        elif rule == Ties.RIGHT:
+            traced = canonical[pieces](forward, backward, best.cost, False, limit, moves)
+        else:
+            traced = canonical[pieces](backward, forward, best.cost, True, limit, moves)
+        if traced:
+            return best.cost
+        # Growing the far end on would keep more than `limit`: split from scratch, as a pair too large is.
+        return _RETRY_SPLIT
+    if status == MET:
+        # The backward walk runs from the meeting to the corner, left to right as the forward path goes.
+        trace_into(
+            backward.history,
+            penalties,
+            best.layer,
+            best.backward_cost,
+            columns - rows - best.diagonal,
+            columns - best.column,
+            True,
+            moves,
+        )
+        trace(forward.history, penalties, best.layer, best.forward_cost, best.diagonal, best.column, moves)
+        return best.cost
+    # Too large to keep: the searches go on from where they stopped keeping only their rings.
+    forward.probe.add(SEARCH_SPLITS, 1)
+    forward.history.reset(0)
+    backward.history.reset(0)
+    return _CONTINUE_SPLIT
+
+
+def solve_split[
+    pieces: Int
+](
+    mut forward_search: Optional[Wavefront[pieces]],
+    mut backward_search: Optional[Wavefront[pieces]],
+    first: Span[UInt8, _],
+    second: Span[UInt8, _],
+    penalties: Penalties,
+    start: Int,
+    finish: Int,
+    limit: Int,
+    ceiling: Int,
+    band: Band,
+    rule: Ties,
+    mut best: Meeting,
+    mut moves: List[UInt8],
+) -> Int:
+    """Finds a split point with ring-only bidirectional search and solves both halves recursively."""
+    var columns = len(first)
+    var rows = len(second)
+    var keep_after: Bool
+    var keep_before: Bool
+    if (
+        bidirectional[pieces, False](forward_search.value(), backward_search.value(), best, False, Int.max, ceiling)
+        == OVER
+    ):
+        return -1
+    var column = best.column
+    var row = column - best.diagonal
+    # A crossing at either end splits nothing: such a pair costs too little for its fronts not to fit.
+    if (column == 0 and row == 0) or (column == columns and row == rows):
+        return solve[pieces](
+            forward_search,
+            backward_search,
+            first,
+            second,
+            penalties,
+            start,
+            finish,
+            Int.max,
+            moves,
+            True,
+            Int.max,
+            band,
+            rule,
+        )
+    # A crossing inside a gap: the piece after begins in it, and the piece before must end opening it.
+    var after_start = best.layer
+    var before_finish = FREE_START if best.layer == ALIGNED else OPENING + best.layer
+    # The pieces take the same searches over, so what they need of these is read first.
+    keep_after = backward_search.value().work // 2 <= limit
+    keep_before = forward_search.value().work // 2 <= limit
+    _ = solve[pieces](
+        forward_search,
+        backward_search,
+        first[column:],
+        second[row:],
+        penalties,
+        after_start,
+        finish,
+        limit,
+        moves,
+        keep_after,
+        Int.max,
+        band.shifted(column - row),
+        rule,
+    )
+    _ = solve[pieces](
+        forward_search,
+        backward_search,
+        first[:column],
+        second[:row],
+        penalties,
+        start,
+        before_finish,
+        limit,
+        moves,
+        keep_before,
+        Int.max,
+        band,
+        rule,
+    )
+    return best.cost
 
 
 def solve[
@@ -1143,17 +1478,7 @@ def solve[
     var columns = len(first)
     var rows = len(second)
     if columns == 0 or rows == 0:
-        # An origin inside a gap along the letters left continues it without a second opening.
-        var continued = -1
-        if start != FREE_START and start < OPENING and along_first(start) == (rows == 0):
-            continued = start
-        var letters = unpaid_letters(columns, rows, EndsFree(), band)
-        var cost = gapped_cost[pieces](penalties, letters, rows == 0, continued)
-        if letters < 0 or cost > ceiling:
-            return -1
-        append_moves(moves, UInt8(FIRST_GAP), columns)
-        append_moves(moves, UInt8(SECOND_GAP), rows)
-        return cost
+        return solve_empty_sequence[pieces](columns, rows, penalties, start, ceiling, band, moves)
     # A whole alignment kept for its traceback begins with the one search `canonical` would trace, the
     # backward one for `Ties.LEFT`, grown by itself while it may (see `traced_alone`); the other begins
     # only for a pair that has not ended by then.
@@ -1163,133 +1488,42 @@ def solve[
     var ksw2 = whole and ties == Ties.KSW2
     var rule = Ties.RIGHT if ties == Ties.KSW2 else ties
     var mirrored = rule == Ties.LEFT
-    if whole and mirrored:
-        begun(backward_search, first, second, penalties, finish, keep, True, 0, 0, band.mirrored(columns - rows))
-        comptime if not FORCE_BIDIRECTIONAL:
-            var cost = traced_alone(backward_search.value(), ceiling, True, limit, moves)
-            if cost != GROWING:
-                return cost
-    elif whole:
-        begun(forward_search, first, second, penalties, start, keep, False, 0, 0, band, ksw2)
-        comptime if not FORCE_BIDIRECTIONAL:
-            var cost = traced_alone(forward_search.value(), ceiling, False, limit, moves, ksw2)
-            if cost != GROWING:
-                return cost
-    if not whole or mirrored:
-        begun(forward_search, first, second, penalties, start, keep, False, 0, 0, band)
-    if not whole or not mirrored:
-        begun(backward_search, first, second, penalties, finish, keep, True, 0, 0, band.mirrored(columns - rows))
-    ref forward = forward_search.value()
-    ref backward = backward_search.value()
-    var best = Meeting.none()
-    if keep:
-        var status = bidirectional[pieces, True](forward, backward, best, give_up, limit, ceiling)
-        if status == OVER:
-            return -1
-        if status == SWEEP:
-            return SWEEP_INSTEAD
-        if status == MET and start == FREE_START and finish == FREE_START:
-            var traced: Bool
-            if ksw2:
-                traced = canonical_ksw2[pieces](forward, backward, best.cost, limit, moves)
-            elif rule == Ties.RIGHT:
-                traced = canonical[pieces](forward, backward, best.cost, False, limit, moves)
-            else:
-                traced = canonical[pieces](backward, forward, best.cost, True, limit, moves)
-            if traced:
-                return best.cost
-            # Growing the far end on would keep more than `limit`: split from scratch, as a pair too large is.
-            return solve[pieces](
-                forward_search,
-                backward_search,
-                first,
-                second,
-                penalties,
-                start,
-                finish,
-                limit,
-                moves,
-                False,
-                ceiling,
-                band,
-                rule,
-            )
-        if status == MET:
-            # The backward walk runs from the meeting to the corner, left to right as the forward path goes.
-            trace_into(
-                backward.history,
-                penalties,
-                best.layer,
-                best.backward_cost,
-                columns - rows - best.diagonal,
-                columns - best.column,
-                True,
-                moves,
-            )
-            trace(forward.history, penalties, best.layer, best.forward_cost, best.diagonal, best.column, moves)
-            return best.cost
-        # Too large to keep: the searches go on from where they stopped keeping only their rings.
-        forward.probe.add(SEARCH_SPLITS, 1)
-        forward.history.reset(0)
-        backward.history.reset(0)
-    if bidirectional[pieces, False](forward, backward, best, False, Int.max, ceiling) == OVER:
-        return -1
-    var column = best.column
-    var row = column - best.diagonal
-    # A crossing at either end splits nothing: such a pair costs too little for its fronts not to fit.
-    if (column == 0 and row == 0) or (column == columns and row == rows):
-        return solve[pieces](
-            forward_search,
-            backward_search,
-            first,
-            second,
-            penalties,
-            start,
-            finish,
-            Int.max,
-            moves,
-            True,
-            Int.max,
-            band,
-            rule,
-        )
-    # A crossing inside a gap: the piece after begins in it, and the piece before must end opening it.
-    var after_start = best.layer
-    var before_finish = FREE_START if best.layer == ALIGNED else OPENING + best.layer
-    # The pieces take the same searches over, so what they need of these is read first.
-    var keep_after = backward.work // 2 <= limit
-    var keep_before = forward.work // 2 <= limit
-    _ = solve[pieces](
+    var alone = begin_solve_searches[pieces](
         forward_search,
         backward_search,
-        first[column:],
-        second[row:],
-        penalties,
-        after_start,
-        finish,
-        limit,
-        moves,
-        keep_after,
-        Int.max,
-        band.shifted(column - row),
-        rule,
-    )
-    _ = solve[pieces](
-        forward_search,
-        backward_search,
-        first[:column],
-        second[:row],
+        first,
+        second,
         penalties,
         start,
-        before_finish,
+        finish,
+        keep,
+        whole,
+        mirrored,
+        ksw2,
+        ceiling,
         limit,
+        band,
         moves,
-        keep_before,
-        Int.max,
+    )
+    if alone != GROWING:
+        return alone
+    return solve_two_sided[pieces](
+        forward_search,
+        backward_search,
+        first,
+        second,
+        penalties,
+        start,
+        finish,
+        limit,
+        keep,
+        ceiling,
         band,
         rule,
+        ksw2,
+        give_up,
+        moves,
     )
-    return best.cost
 
 
 def wavefront_align(
@@ -1720,6 +1954,91 @@ def free_ends_alignment[
     )
 
 
+def empty_free_ends_span[
+    pieces: Int
+](columns: Int, rows: Int, penalties: Penalties, ceiling: Int, frame_ends: EndsFree, frame_band: Band) -> Optional[
+    Tuple[Int, Int, Int, Int]
+]:
+    """Computes `(start_column, start_row, end_column, end_row)` when either sequence is empty."""
+    var found = edge_span(columns + rows, rows == 0, frame_ends, frame_band)
+    if not found:
+        return None
+    var letters = found.value()[1] - found.value()[0]
+    if gapped_cost[pieces](penalties, letters, rows == 0) > ceiling:
+        return None
+    var start_column = found.value()[0] if rows == 0 else 0
+    var end_column = found.value()[1] if rows == 0 else 0
+    var start_row = found.value()[0] if columns == 0 else 0
+    var end_row = found.value()[1] if columns == 0 else 0
+    return (start_column, start_row, end_column, end_row)
+
+
+def find_free_ends_span[
+    pieces: Int
+](
+    mut forward: Optional[Wavefront[pieces]],
+    mut backward: Optional[Wavefront[pieces]],
+    a: ImmSpan[UInt8, _],
+    b: ImmSpan[UInt8, _],
+    penalties: Penalties,
+    left: Bool,
+    frame_ends: EndsFree,
+    frame_band: Band,
+    ceiling: Int,
+) -> Optional[Tuple[Int, Int, Int, Int]]:
+    """Finds the optimal free-ends `(start_column, start_row, end_column, end_row)` in the rule's frame."""
+    var columns = len(a)
+    var rows = len(b)
+    # In the rule's frame, both sequences reversed for `Ties.RIGHT`: first the end, a corner when no
+    # letter at the far end is free, else the stop on the highest diagonal of a search from the
+    # starts, narrow when they are one origin; then the start, the origin when no letter there is
+    # free, else the stop on the highest diagonal of a search back from that end alone.
+    var cost = -1
+    var end_column: Int
+    var end_row: Int
+    if frame_ends.first_end == 0 and frame_ends.second_end == 0:
+        end_column = columns
+        end_row = rows
+    else:
+        var reached = first_reached[pieces](forward, a, b, penalties, left, frame_ends, frame_band, ceiling, True)
+        if not reached:
+            return None
+        cost = reached.value()[0]
+        end_column = reached.value()[1]
+        end_row = reached.value()[2]
+    var start_column: Int
+    var start_row: Int
+    if frame_ends.first_begin == 0 and frame_ends.second_begin == 0:
+        start_column = 0
+        start_row = 0
+    elif end_column == 0 or end_row == 0:
+        # The end on an edge: the path ran along it, from the edge cell the fewest paid letters allow.
+        var along = edge_span(
+            end_column + end_row,
+            end_row == 0,
+            EndsFree(frame_ends.first_begin, 0, frame_ends.second_begin, 0),
+            frame_band,
+        )
+        if not along:
+            return None
+        start_column = along.value()[0] if end_row == 0 else 0
+        start_row = along.value()[0] if end_column == 0 else 0
+    else:
+        var head = a[columns - end_column :] if left else a[:end_column]
+        var lead = b[rows - end_row :] if left else b[:end_row]
+        var back_starts = EndsFree(0, frame_ends.first_begin, 0, frame_ends.second_begin)
+        var back_band = frame_band.mirrored(end_column - end_row)
+        var back_ceiling = cost if cost >= 0 else ceiling
+        var back = first_reached[pieces](
+            backward, head, lead, penalties, not left, back_starts, back_band, back_ceiling, False
+        )
+        if not back or (cost >= 0 and back.value()[0] != cost):
+            return None
+        start_column = end_column - back.value()[1]
+        start_row = end_row - back.value()[2]
+    return (start_column, start_row, end_column, end_row)
+
+
 def free_ends_alignment[
     pieces: Int
 ](
@@ -1748,66 +2067,15 @@ def free_ends_alignment[
         ends_free.first_end, ends_free.first_begin, ends_free.second_end, ends_free.second_begin
     ) if left else ends_free
     var frame_band = band.mirrored(columns - rows) if left else band
-    var start_column: Int
-    var start_row: Int
-    var end_column: Int
-    var end_row: Int
-    if columns == 0 or rows == 0:
-        var found = edge_span(columns + rows, rows == 0, frame_ends, frame_band)
-        if not found:
-            return None
-        var letters = found.value()[1] - found.value()[0]
-        if gapped_cost[pieces](penalties, letters, rows == 0) > ceiling:
-            return None
-        start_column = found.value()[0] if rows == 0 else 0
-        end_column = found.value()[1] if rows == 0 else 0
-        start_row = found.value()[0] if columns == 0 else 0
-        end_row = found.value()[1] if columns == 0 else 0
-    else:
-        # In the rule's frame, both sequences reversed for `Ties.RIGHT`: first the end, a corner when no
-        # letter at the far end is free, else the stop on the highest diagonal of a search from the
-        # starts, narrow when they are one origin; then the start, the origin when no letter there is
-        # free, else the stop on the highest diagonal of a search back from that end alone.
-        var start_fixed = frame_ends.first_begin == 0 and frame_ends.second_begin == 0
-        var cost = -1
-        if frame_ends.first_end == 0 and frame_ends.second_end == 0:
-            end_column = columns
-            end_row = rows
-        else:
-            var reached = first_reached[pieces](forward, a, b, penalties, left, frame_ends, frame_band, ceiling, True)
-            if not reached:
-                return None
-            cost = reached.value()[0]
-            end_column = reached.value()[1]
-            end_row = reached.value()[2]
-        if start_fixed:
-            start_column = 0
-            start_row = 0
-        elif end_column == 0 or end_row == 0:
-            # The end on an edge: the path ran along it, from the edge cell the fewest paid letters allow.
-            var along = edge_span(
-                end_column + end_row,
-                end_row == 0,
-                EndsFree(frame_ends.first_begin, 0, frame_ends.second_begin, 0),
-                frame_band,
-            )
-            if not along:
-                return None
-            start_column = along.value()[0] if end_row == 0 else 0
-            start_row = along.value()[0] if end_column == 0 else 0
-        else:
-            var head = a[columns - end_column :] if left else a[:end_column]
-            var lead = b[rows - end_row :] if left else b[:end_row]
-            var back_starts = EndsFree(0, frame_ends.first_begin, 0, frame_ends.second_begin)
-            var back_band = frame_band.mirrored(end_column - end_row)
-            var back_ceiling = cost if cost >= 0 else ceiling
-            var back = first_reached[pieces](
-                backward, head, lead, penalties, not left, back_starts, back_band, back_ceiling, False
-            )
-            if not back or (cost >= 0 and back.value()[0] != cost):
-                return None
-            start_column = end_column - back.value()[1]
-            start_row = end_row - back.value()[2]
+    var found = empty_free_ends_span[pieces](columns, rows, penalties, ceiling, frame_ends, frame_band) if (
+        columns == 0 or rows == 0
+    ) else find_free_ends_span[pieces](forward, backward, a, b, penalties, left, frame_ends, frame_band, ceiling)
+    if not found:
+        return None
+    var start_column = found.value()[0]
+    var start_row = found.value()[1]
+    var end_column = found.value()[2]
+    var end_row = found.value()[3]
     if left:
         # Found over both sequences reversed: the span turned back.
         var mirrored_start = (columns - end_column, rows - end_row)
@@ -1900,6 +2168,109 @@ def front_best[pieces: Int](mut search: Wavefront[pieces], reward: Int, scale: I
     return (top, top_diagonal, top_column)
 
 
+@always_inline
+def extend_column_zero[
+    pieces: Int
+](rows: Int, penalties: Penalties, band: Band, zdrop: Int, drop_extension: Int) -> Tuple[Int, Int, Int, Bool, Int, Int]:
+    """Handles extension when the first sequence is empty, checking column-0 Z-drop."""
+    if zdrop >= 0:
+        # Column 0 alone: a gap of `j` query letters drops by `costs.gap(j, False) - drop_extension * j`,
+        # non-decreasing in `j` since `drop_extension` is the cheapest extension, so its peak lies at the end.
+        var reach_j = min(rows, -band.low)
+        if reach_j > 0:
+            var gap_wfa = gapped_cost[pieces](penalties, reach_j, False)
+            var drop2 = Int128(penalties.scale) * Int128(gap_wfa) - Int128(penalties.reward) * Int128(reach_j)
+            if drop2 > Int128(2) * (Int128(zdrop) + Int128(drop_extension) * Int128(reach_j)):
+                return (0, 0, 0, True, -1, -1)
+    return (0, 0, 0, False, -1, -1)
+
+
+@always_inline
+def extend_beyond(
+    reward: Int, scale: Int, columns: Int, rows: Int, shortest: Int, cheapest: Int, threshold: Int, next: Int
+) -> Bool:
+    """Whether no point a cost of `next` or more reaches scores past `threshold`, twice over: none
+    covers more than every letter, and `i + j` is at most twice the shorter sequence plus `|i - j|`,
+    which a path pays at least the cheapest extension a letter to reach. The products in 128 bits: an
+    end bonus far past any score puts `threshold` far below them."""
+    var limit = Int128(threshold)
+    return Int128(reward) * Int128(columns + rows) - Int128(scale) * Int128(next) <= limit or (
+        Int128(2) * Int128(reward) * Int128(shortest) - limit
+    ) * Int128(cheapest) <= Int128(next) * (Int128(scale) * Int128(cheapest) - Int128(reward))
+
+
+@always_inline
+def update_zdrop_best[
+    pieces: Int
+](
+    mut search: Wavefront[pieces],
+    reward: Int,
+    scale: Int,
+    zdrop: Int,
+    drop_extension: Int,
+    ring: Int,
+    mut recent: List[Int],
+    mut recent_diagonal: List[Int],
+    mut best: Int,
+    mut best_cost: Int,
+    mut best_column: Int,
+    mut best_row: Int,
+) -> Bool:
+    """Updates the rolling Z-drop ring and best stop; returns True when Z-drop terminates the search."""
+    var cost = search.cost
+    var reach = search.fronts.reach[search.fronts.current]
+    var any_layer = front_top(search, reward, scale)
+    recent[cost % ring] = any_layer[0]
+    recent_diagonal[cost % ring] = any_layer[1]
+    if reach > Int.min // 4:
+        var found = front_best(search, reward, scale)
+        if found[0] > best:
+            best = found[0]
+            best_cost = cost
+            best_column = found[2]
+            best_row = best_column - found[1]
+    # How far below the best so far every alignment still growing lies.
+    var top = Int.min
+    var top_diagonal = 0
+    for k in range(ring):
+        if recent[k] > top:
+            top = recent[k]
+            top_diagonal = recent_diagonal[k]
+    return top > Int.min and best - top > 2 * (zdrop + drop_extension * abs(top_diagonal - (best_column - best_row)))
+
+
+@always_inline
+def update_second_end[
+    pieces: Int
+](
+    mut search: Wavefront[pieces],
+    rows: Int,
+    reward: Int,
+    scale: Int,
+    latest_end: Bool,
+    mut best_end: Int,
+    mut best_end_cost: Int,
+    mut best_end_column: Int,
+):
+    """Updates the best alignment running through the second sequence's last row from the current front."""
+    var slot = search.fronts.current
+    var cost = search.cost
+    var front = search.fronts.row(slot, ALIGNED)
+    for diagonal in range(max(search.fronts.lows[slot], -rows), search.fronts.highs[slot] + 1):
+        var column = Int(front[unsafe_offset=diagonal])
+        if column < 0 or column - diagonal != rows:
+            continue
+        var value = reward * (2 * column - diagonal) - scale * cost
+        if (
+            value > best_end
+            or value == best_end
+            and (column > best_end_column if latest_end else column < best_end_column)
+        ):
+            best_end = value
+            best_end_cost = cost
+            best_end_column = column
+
+
 def extend[
     pieces: Int
 ](
@@ -1945,16 +2316,7 @@ def extend[
     if rows == 0:
         return (0, 0, 0, False, -1, -1)
     if columns == 0:
-        if zdrop >= 0:
-            # Column 0 alone: a gap of `j` query letters drops by `costs.gap(j, False) - drop_extension * j`,
-            # non-decreasing in `j` since `drop_extension` is the cheapest extension, so its peak lies at the end.
-            var reach_j = min(rows, -band.low)
-            if reach_j > 0:
-                var gap_wfa = gapped_cost[pieces](penalties, reach_j, False)
-                var drop2 = Int128(penalties.scale) * Int128(gap_wfa) - Int128(penalties.reward) * Int128(reach_j)
-                if drop2 > Int128(2) * (Int128(zdrop) + Int128(drop_extension) * Int128(reach_j)):
-                    return (0, 0, 0, True, -1, -1)
-        return (0, 0, 0, False, -1, -1)
+        return extend_column_zero[pieces](rows, penalties, band, zdrop, drop_extension)
     if penalties.reward == 0 and not (end_bonus > 0 and zdrop >= 0):
         return (0, 0, 0, False, -1, -1)
     var search = Wavefront[pieces](first, second, penalties, FREE_START, False, reverse, 0, 0, band)
@@ -1974,49 +2336,27 @@ def extend[
     var best_end = Int.min
     var best_end_cost = -1
     var best_end_column = -1
-
-    @always_inline
-    def beyond(
-        threshold: Int, next: Int
-    ) {imm reward, imm scale, imm columns, imm rows, imm shortest, imm cheapest} -> Bool:
-        """Whether no point a cost of `next` or more reaches scores past `threshold`, twice over: none
-        covers more than every letter, and `i + j` is at most twice the shorter sequence plus `|i - j|`,
-        which a path pays at least the cheapest extension a letter to reach. The products in 128 bits: an
-        end bonus far past any score puts `threshold` far below them."""
-        var limit = Int128(threshold)
-        return Int128(reward) * Int128(columns + rows) - Int128(scale) * Int128(next) <= limit or (
-            Int128(2) * Int128(reward) * Int128(shortest) - limit
-        ) * Int128(cheapest) <= Int128(next) * (Int128(scale) * Int128(cheapest) - Int128(reward))
-
     # The last `window` + 1 costs' best scores over every layer, and their diagonals, for the Z-drop.
     var ring = window + 1
     var recent = List[Int](length=ring, fill=Int.min)
     var recent_diagonal = List[Int](length=ring, fill=0)
-
     while True:
-        var slot = search.fronts.current
         var cost = search.cost
-        var reach = search.fronts.reach[slot]
+        var reach = search.fronts.reach[search.fronts.current]
         if zdrop >= 0:
-            var any_layer = front_top(search, reward, scale)
-            recent[cost % ring] = any_layer[0]
-            recent_diagonal[cost % ring] = any_layer[1]
-            if reach > Int.min // 4:
-                var found = front_best(search, reward, scale)
-                if found[0] > best:
-                    best = found[0]
-                    best_cost = cost
-                    best_column = found[2]
-                    best_row = best_column - found[1]
-            # How far below the best so far every alignment still growing lies.
-            var top = Int.min
-            var top_diagonal = 0
-            for k in range(ring):
-                if recent[k] > top:
-                    top = recent[k]
-                    top_diagonal = recent_diagonal[k]
-            if top > Int.min and best - top > 2 * (
-                zdrop + drop_extension * abs(top_diagonal - (best_column - best_row))
+            if update_zdrop_best[pieces](
+                search,
+                reward,
+                scale,
+                zdrop,
+                drop_extension,
+                ring,
+                recent,
+                recent_diagonal,
+                best,
+                best_cost,
+                best_column,
+                best_row,
             ):
                 dropped = True
                 break
@@ -2027,33 +2367,15 @@ def extend[
                 best_cost = cost
                 best_column = found[2]
                 best_row = found[2] - found[1]
-        # The front's points on the second sequence's last row, the alignments that run through it.
         if tracking and reach >= rows and reward * reach - scale * cost >= best_end:
-            var front = search.fronts.row(slot, ALIGNED)
-            for diagonal in range(max(search.fronts.lows[slot], -rows), search.fronts.highs[slot] + 1):
-                var column = Int(front[unsafe_offset=diagonal])
-                if column < 0 or column - diagonal != rows:
-                    continue
-                var value = reward * (2 * column - diagonal) - scale * cost
-                if (
-                    value > best_end
-                    or value == best_end
-                    and (column > best_end_column if latest_end else column < best_end_column)
-                ):
-                    best_end = value
-                    best_end_cost = cost
-                    best_end_column = column
+            update_second_end[pieces](search, rows, reward, scale, latest_end, best_end, best_end_cost, best_end_column)
         var next = cost + 1
-        if known >= 0 and best >= 2 * known:
+        if (known >= 0 and best >= 2 * known) or cost - search.last_reached > window:
             break
-        if cost - search.last_reached > window:
-            break
-        # Done once no later point beats the best stop, nor, with a bonus, an alignment through the
-        # second sequence could both come within the bonus of that stop and match the best through it
-        # so far: an equal one may be the end the rule for ties names, found at a higher cost, as one
-        # covering more letters for the same score is.
         var through = best - 2 * end_bonus if best_end == Int.min else max(best_end - 1, best - 2 * end_bonus)
-        if beyond(best, next) and (not tracking or beyond(through, next)):
+        if extend_beyond(reward, scale, columns, rows, shortest, cheapest, best, next) and (
+            not tracking or extend_beyond(reward, scale, columns, rows, shortest, cheapest, through, next)
+        ):
             break
         search.advance[False]()
     return (best_cost, best_column, best_row, dropped, best_end_cost, best_end_column)

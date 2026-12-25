@@ -143,44 +143,11 @@ def local_width[value: DType]() -> Int:
     return max(lanes_of[value](), 32 if value == DType.int16 else 16)
 
 
-def local_stage[
-    R: Texts, Q: Texts, value: DType
-](
-    pairs: Int,
-    references: R,
-    queries: Q,
-    costs: LocalCosts,
-    pads: Tuple[UInt8, UInt8],
-    workers: Int,
-    scores_out: MutPointer[Int32, _],
-    settled: MutPointer[Bool, _],
-    letters: Int,
-    table: SIMD[DType.uint8, TABLE_ENTRIES],
-) -> Int:
-    """`lane_local_scores` in lanes of `value`, for every pair `settled` does not mark whose scores they
-    hold: a match's reward over the shorter sequence and the dearest move each well inside them."""
-    comptime WIDTH = local_width[value]()
-    comptime LIMIT = 16000 if value == DType.int16 else (1 << 29)
-    if costs.dearest() >= LIMIT // 4:
-        return 0
-    # The pairs a lane holds, by their references' lengths, so a group's lanes pad few rows.
-    # Collect unsettled pairs whose maximum possible score fits in `value`, ordered longest reference
-    # first so similar row lengths pack into the same SIMD groups AND the heaviest groups run first.
-    var eligible = List[Int](capacity=pairs)
-    var hit_pos = max(costs.hit, 0)
-    var total_cells: Int64 = 0
-    for index in range(pairs):
-        if not settled[unsafe_offset=index]:
-            var rlen = references.length(index)
-            var qlen = queries.length(index)
-            if hit_pos * min(rlen, qlen) < LIMIT:
-                eligible.append(index)
-                total_cells += Int64(rlen) * Int64(qlen)
-    var held_pairs = len(eligible)
-    if held_pairs == 0:
-        return 0
+def _order_local_pairs[R: Texts](references: R, eligible: List[Int], workers: Int) -> List[Int]:
+    """Order `eligible` longest reference first so similar row lengths pack into the same SIMD groups
+    and the heaviest groups run first."""
     comptime LOCAL_ORDER_PAIRS_PER_WORKER = 32_768
-    comptime LOCAL_CELLS_PER_WORKER: Int64 = 16_000_000
+    var held_pairs = len(eligible)
     var order = List[Int](capacity=held_pairs)
     if held_pairs > 2048 and workers > 1:
         comptime CLASSES = 8 * 62
@@ -227,15 +194,97 @@ def local_stage[
             place_rows(0)
         else:
             spread(place_rows, stretches, stretches)
+        return order^
+    comptime MAX_R = (1 << 30) - 1
+    var keys = List[Int](capacity=held_pairs)
+    for index in eligible:
+        keys.append(((MAX_R - min(references.length(index), MAX_R)) << 32) | index)
+    if held_pairs > 1:
+        sort(keys)
+    for key in keys:
+        order.append(key & ((1 << 32) - 1))
+    return order^
+
+
+@always_inline
+def _score_local_group[
+    R: Texts, Q: Texts, value: DType
+](
+    group: Int,
+    held_pairs: Int,
+    order_ptr: MutPointer[Int, _],
+    references: R,
+    queries: Q,
+    mut space: LocalSpace[value],
+    costs: LocalCosts,
+    pads: Tuple[UInt8, UInt8],
+    letters: Int,
+    table: SIMD[DType.uint8, TABLE_ENTRIES],
+    scores_out: MutPointer[Int32, _],
+    settled: MutPointer[Bool, _],
+) -> Int:
+    """Score one SIMD group of pairs and return the count skipped due to sentinels."""
+    comptime WIDTH = local_width[value]()
+    space.members.clear()
+    for slot in range(group * WIDTH, min(held_pairs, (group + 1) * WIDTH)):
+        space.members.append(order_ptr[unsafe_offset=slot])
+    var best: SIMD[value, WIDTH]
+    if letters > 0:
+        if costs.pieces == 2:
+            best = local_band_scores[R, Q, value, 2, True](references, queries, space, costs, pads, letters, table)
+        else:
+            best = local_band_scores[R, Q, value, 1, True](references, queries, space, costs, pads, letters, table)
+    elif costs.pieces == 2:
+        best = local_band_scores[R, Q, value, 2](references, queries, space, costs, pads)
     else:
-        comptime MAX_R = (1 << 30) - 1
-        var keys = List[Int](capacity=held_pairs)
-        for index in eligible:
-            keys.append(((MAX_R - min(references.length(index), MAX_R)) << 32) | index)
-        if held_pairs > 1:
-            sort(keys)
-        for key in keys:
-            order.append(key & ((1 << 32) - 1))
+        best = local_band_scores[R, Q, value, 1](references, queries, space, costs, pads)
+    var skipped = 0
+    var check_sentinels = space.group_has_sentinel
+    for lane in range(len(space.members)):
+        var member = space.members[lane]
+        if check_sentinels and pair_has_sentinel(references, queries, member):
+            skipped += 1
+            continue
+        scores_out[unsafe_offset=member] = Int32(best[lane])
+        settled[unsafe_offset=member] = True
+    return skipped
+
+
+def local_stage[
+    R: Texts, Q: Texts, value: DType
+](
+    pairs: Int,
+    references: R,
+    queries: Q,
+    costs: LocalCosts,
+    pads: Tuple[UInt8, UInt8],
+    workers: Int,
+    scores_out: MutPointer[Int32, _],
+    settled: MutPointer[Bool, _],
+    letters: Int,
+    table: SIMD[DType.uint8, TABLE_ENTRIES],
+) -> Int:
+    """`lane_local_scores` in lanes of `value`, for every pair `settled` does not mark whose scores they
+    hold: a match's reward over the shorter sequence and the dearest move each well inside them."""
+    comptime WIDTH = local_width[value]()
+    comptime LIMIT = 16000 if value == DType.int16 else (1 << 29)
+    if costs.dearest() >= LIMIT // 4:
+        return 0
+    var eligible = List[Int](capacity=pairs)
+    var hit_pos = max(costs.hit, 0)
+    var total_cells: Int64 = 0
+    for index in range(pairs):
+        if not settled[unsafe_offset=index]:
+            var rlen = references.length(index)
+            var qlen = queries.length(index)
+            if hit_pos * min(rlen, qlen) < LIMIT:
+                eligible.append(index)
+                total_cells += Int64(rlen) * Int64(qlen)
+    var held_pairs = len(eligible)
+    if held_pairs == 0:
+        return 0
+    comptime LOCAL_CELLS_PER_WORKER: Int64 = 16_000_000
+    var order = _order_local_pairs(references, eligible, workers)
     var order_ptr = order.unsafe_ptr()
     var groups = ceildiv(held_pairs, WIDTH)
     var taken = Atomic[Int64](0)
@@ -272,31 +321,20 @@ def local_stage[
                 skipped_ptr[unsafe_offset=worker] = worker_skipped
                 return
             for group in range(share[0], share[1]):
-                space.members.clear()
-                for slot in range(group * WIDTH, min(held_pairs, (group + 1) * WIDTH)):
-                    space.members.append(order_ptr[unsafe_offset=slot])
-                var best: SIMD[value, WIDTH]
-                if letters > 0:
-                    if costs.pieces == 2:
-                        best = local_band_scores[R, Q, value, 2, True](
-                            references, queries, space, costs, pads, letters, table
-                        )
-                    else:
-                        best = local_band_scores[R, Q, value, 1, True](
-                            references, queries, space, costs, pads, letters, table
-                        )
-                elif costs.pieces == 2:
-                    best = local_band_scores[R, Q, value, 2](references, queries, space, costs, pads)
-                else:
-                    best = local_band_scores[R, Q, value, 1](references, queries, space, costs, pads)
-                var check_sentinels = space.group_has_sentinel
-                for lane in range(len(space.members)):
-                    var member = space.members[lane]
-                    if check_sentinels and pair_has_sentinel(references, queries, member):
-                        worker_skipped += 1
-                        continue
-                    scores_out[unsafe_offset=member] = Int32(best[lane])
-                    settled[unsafe_offset=member] = True
+                worker_skipped += _score_local_group[R, Q, value](
+                    group,
+                    held_pairs,
+                    order_ptr,
+                    references,
+                    queries,
+                    space,
+                    costs,
+                    pads,
+                    letters,
+                    table,
+                    scores_out,
+                    settled,
+                )
 
     if group_workers == 1:
         sweep(0)

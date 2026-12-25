@@ -762,13 +762,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_redteam test_determinism"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w11-band-seeds",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:07:33+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T22:27:49+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:27:42+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_redteam test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10428.146 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_redteam  [ 99.224 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9556.585 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nTotal wall time: 15s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Reused EditSpace.frontier and new EditSpace.bounds across band_doubling/pruned_distance/retrace via swap+restore and fill_tile_bounds (resetting frontier every round). Replaced fixed-size heap Lists in seeds.mojo with stack Array[T, N] (passed_rows/codes/slots in exact_matches, batch in inexact_scan, fronts in build/worth_keeping). Decomposed band_doubling (132->80 LOC via initial_bound/retry_bound) and settle (126->107 LOC by sharing banded_alignment). Max LOC: band.mojo=80, edit_distance.mojo=107, seeds.mojo=114. 0 compiler warnings. Tests: test_alignment 106/106, test_redteam 9/9, test_determinism 12/12, test-wfa 10x305/305. Bench vs r3_wave10: unit_global_10k_1t 0.151->0.151ms (1.00x), unit_infix_30k_4k_1t 0.624->0.659ms (0.95x), edit_reuse_10k_50x 32.778->32.974ms (0.99x), batch_unit_dist_200k_18t 7.137->6.331ms (1.13x), peak_rss_mb 53.30->53.38.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:27:49+00:00"
     },
     {
       "id": "r3-5",
@@ -783,13 +796,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_determinism test_redteam"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w11-common-affine",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:07:33+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T22:27:53+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:27:45+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_determinism test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10048.950 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9123.395 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_redteam  [ 99.224 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nTotal wall time: 15s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Replaced heap Lists in start_threads with stack Arrays (attributes: Array[UInt64,16], handles: Array[UInt64,64], started: Array[Bool,64] for workers<=64 with List fallback, shared run_threads helper, THREAD_STACK=8<<20 kept). Decomposed forward_segment (230->77 LOC) and window_segment (184->62 LOC) in traceback.mojo (max 93 LOC). Decomposed bidirectional (120->85 LOC), solve (188->87 LOC), free_ends_alignment (121->54 LOC), and extend (157->108 LOC) in gap_affine.mojo (max 108 LOC). common.mojo max 26 LOC. Zero compiler warnings (-Werror). test_alignment 106/106, test_determinism 12/12, test_redteam 9/9, test-wfa 10x305/305. Bench vs r3_wave10.json: batch_affine_aln_20k_1t 46.762->47.205ms (0.99x), 18t 5.616->5.698ms (0.99x); batch_infix_aln_4k_1t 32.886->33.031ms (1.00x), 18t 7.370->7.588ms (0.97x); batch_unit_dist_20k_18t 0.938->0.938ms (1.00x); batch_unit_dist_200k_18t 7.137->6.247ms (1.14x); batch_local_20k_18t 5.592->4.599ms (1.22x); peak_rss 53.30->53.41MB.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:27:53+00:00"
     },
     {
       "id": "r3-6",
@@ -804,13 +830,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_ksw_ties test_alignment test_determinism"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w11-ties-batches",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:07:33+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T22:27:46+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:27:35+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_ksw_ties test_alignment test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_ksw_ties  [ 4694.435 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_alignment  \nok    test_determinism  \nTotal wall time: 15s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Decomposed ksw_ties (_fill_and_walk_shaped 309->73 LOC, _fill_and_walk_rows 160->38 LOC; max _sweep_diagonal_cells 98 LOC), lane_local (local_stage 163->94 LOC; max local_band_scores 95 LOC), batches (capped_alignments 145->108 LOC; max 108 LOC). TieBuffers audit: added reusable back: List[UInt64] eliminating per-call traceback heap allocations in both row and diagonal walks, and switched hd/gl/ilo/ihi/vstart/coff/offset/h/e1/e2 to resize(unsafe_uninit_length=...) before unconditional full writes/fills. All 4 suites pass with -Werror (test_ksw_ties 8/8, test_alignment 106/106, test_determinism 12/12, test_redteam 9/9). bench_suite 3r vs r3_wave10: batch_local_20k_18t 4.660 vs 5.592 ms (1.20x, bounced back to baseline), batch_local_20k_1t 48.357 vs 47.952 ms (0.99x), search_local_4k_1t 60.996 vs 60.379 ms (0.99x), search_local_4k_18t 6.801 vs 6.713 ms (0.99x), batch_affine_aln_20k_18t 5.731 vs 5.616 ms (0.98x), ksw_extd2_gaps_2000x 8.839 vs 8.782 ms (0.99x), RSS 53.47 vs 53.30 MB.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:27:46+00:00"
     },
     {
       "id": "r3-7",

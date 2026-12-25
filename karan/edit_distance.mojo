@@ -98,6 +98,8 @@ struct EditSpace(Movable):
 
     var profile: Profile
     var frontier: Frontier
+    var bounds: List[Int]
+    """Reusable column tile bounds for band doubling and retrace (see `band.fill_tile_bounds`)."""
     var first_back: List[UInt8]
     var second_back: List[UInt8]
     var ahead: FrontPair
@@ -117,6 +119,7 @@ struct EditSpace(Movable):
         """Nothing profiled yet: the first pair does."""
         self.profile = Profile()
         self.frontier = Frontier()
+        self.bounds = List[Int]()
         self.first_back = List[UInt8]()
         self.second_back = List[UInt8]()
         self.ahead = FrontPair()
@@ -204,7 +207,9 @@ def edit_distance(
         heuristic.tally_into(space.tally)
     var trail = Trail()
     started = space.tally.start()
-    var distance = band_doubling[False](profile, True, probe, trail, heuristic, trusted, space.tally)
+    var distance = band_doubling[False](
+        profile, True, probe, trail, heuristic, trusted, space.tally, space.frontier, space.bounds
+    )
     space.tally.since(BAND_NS, started)
     if distance >= 0:
         space.tally.set(ENGINE, ENGINE_BAND)
@@ -254,7 +259,9 @@ def forced_distance(
     var heuristic = band_start(profile, search, probe, trusted)
     heuristic.tally_into(space.tally)
     var trail = Trail()
-    var distance = band_doubling[False](profile, True, probe, trail, heuristic, trusted, space.tally)
+    var distance = band_doubling[False](
+        profile, True, probe, trail, heuristic, trusted, space.tally, space.frontier, space.bounds
+    )
     if distance >= 0:
         space.tally.set(ENGINE, ENGINE_BAND)
         return distance
@@ -338,6 +345,8 @@ def edit_cigar(
         space.second_back,
         space.traced_ahead,
         space.traced_behind,
+        space.frontier,
+        space.bounds,
         max_memory // EDGE_WORD_BYTES,
         space.tally,
     )
@@ -429,6 +438,8 @@ def settle(
     mut second_back: List[UInt8],
     mut ahead: FrontPair,
     mut behind: FrontPair,
+    mut frontier: Frontier,
+    mut bounds: List[Int],
     budget: Int,
     mut tally: Tally,
 ) raises AlignmentError -> Settled:
@@ -459,9 +470,9 @@ def settle(
         tally.set(ENGINE, ENGINE_EMPTY)
         return Settled(columns + rows, moves^, True)
     comptime if FORCE_FULL:
-        return banded_alignment(profile, Probe(-1, columns + rows, 0), budget, tally, True)
+        return banded_alignment(profile, Probe(-1, columns + rows, 0), budget, tally, True, frontier, bounds)
     comptime if FORCE_BAND:
-        return banded_alignment(profile, projection(profile), budget, tally, False)
+        return banded_alignment(profile, projection(profile), budget, tally, False, frontier, bounds)
     comptime cost = StepCost(FORCED_STEP_TENTHS, EDITS_PER_STEP) if FORCE_DIAGONAL else ALIGNMENT_COST
     # A near-identical pair: one front, kept whole, settles it before both ends' setup would pay.
     var started = tally.start()
@@ -526,34 +537,20 @@ def settle(
             tally.set(ENGINE, ENGINE_TWO_ENDED)
             tally.set(DISTANCE, distance)
         return Settled(distance, List[UInt8](), False)
-    var probe = meeting.probe
-    var trusted = True
-    started = tally.start()
-    var heuristic = band_start(profile, meeting.probe, probe, trusted)
-    comptime if PROBES:
-        tally.since(SEEDS_NS, started)
-        tally.set(TRUSTED, Int(trusted))
-        tally.set(ESTIMATE, probe.estimate)
-        tally.set(SEARCH_ESTIMATE, meeting.probe.estimate)
-        heuristic.tally_into(tally)
-    var trail = Trail(columns, budget)
-    started = tally.start()
-    var distance = band_doubling[True](profile, False, probe, trail, heuristic, trusted, tally)
-    comptime if PROBES:
-        tally.since(BAND_NS, started)
-        started = tally.start()
-    var moves = List[UInt8](capacity=columns + rows)
-    retrace(profile, trail, heuristic, columns, rows, distance, moves, tally)
-    comptime if PROBES:
-        tally.since(TRACEBACK_NS, started)
-        tally.set(ENGINE, ENGINE_BAND)
-    return Settled(distance, moves^, True)
+    return banded_alignment(profile, meeting.probe, budget, tally, False, frontier, bounds)
 
 
-def banded_alignment(mut profile: Profile, search: Probe, budget: Int, mut tally: Tally, whole: Bool) -> Settled:
-    """Under a forced policy (see `probes.FORCE`), the distance by band doubling from `search`, its path traced
-    back over the trail, its edges kept within `budget` words; with `whole`, as one band over the whole matrix
-    and the gap heuristic alone."""
+def banded_alignment(
+    mut profile: Profile,
+    search: Probe,
+    budget: Int,
+    mut tally: Tally,
+    whole: Bool,
+    mut frontier: Frontier,
+    mut bounds: List[Int],
+) -> Settled:
+    """The distance by band doubling from `search`, its path traced back over the trail, its edges kept within
+    `budget` words; with `whole`, as one band over the whole matrix and the gap heuristic alone."""
     var columns = profile.columns
     var rows = profile.rows
     var probe = search
@@ -564,18 +561,21 @@ def banded_alignment(mut profile: Profile, search: Probe, budget: Int, mut tally
         heuristic = SeedHeuristic(columns, rows)
     else:
         heuristic = band_start(profile, search, probe, trusted)
-    tally.since(SEEDS_NS, started)
-    tally.set(TRUSTED, Int(trusted))
-    tally.set(ESTIMATE, probe.estimate)
-    tally.set(SEARCH_ESTIMATE, search.estimate)
-    heuristic.tally_into(tally)
+    comptime if PROBES:
+        tally.since(SEEDS_NS, started)
+        tally.set(TRUSTED, Int(trusted))
+        tally.set(ESTIMATE, probe.estimate)
+        tally.set(SEARCH_ESTIMATE, search.estimate)
+        heuristic.tally_into(tally)
     var trail = Trail(columns, budget)
     started = tally.start()
-    var distance = band_doubling[True](profile, False, probe, trail, heuristic, trusted, tally)
-    tally.since(BAND_NS, started)
-    started = tally.start()
+    var distance = band_doubling[True](profile, False, probe, trail, heuristic, trusted, tally, frontier, bounds)
+    comptime if PROBES:
+        tally.since(BAND_NS, started)
+        started = tally.start()
     var moves = List[UInt8](capacity=columns + rows)
-    retrace(profile, trail, heuristic, columns, rows, distance, moves, tally)
-    tally.since(TRACEBACK_NS, started)
-    tally.set(ENGINE, ENGINE_WIDE_FULL if whole else ENGINE_BAND)
+    retrace(profile, trail, heuristic, columns, rows, distance, moves, tally, frontier, bounds)
+    comptime if PROBES:
+        tally.since(TRACEBACK_NS, started)
+        tally.set(ENGINE, ENGINE_WIDE_FULL if whole else ENGINE_BAND)
     return Settled(distance, moves^, True)

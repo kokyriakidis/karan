@@ -71,6 +71,247 @@ struct TileFronts(Movable):
         self.ordered = List[Int](capacity=256)
 
 
+comptime TILE_UNREACHED = Int32(-(1 << 30))
+"""Sentinel column for diagonals a tile front's row did not grow."""
+
+comptime TILE_PAD = 2
+"""Unreached padding diagonals stored on either side of each tile front row."""
+
+
+@inline(.always)
+def tile_row_ptr(
+    grid: MutPointer[Int32, MutUntrackedOrigin], stride: Int, window_low: Int, level: Int
+) -> MutPointer[Int32, MutUntrackedOrigin]:
+    """A cost's row, indexed by diagonal, two diagonals either side of what it grew reading unreached."""
+    return grid.unsafe_offset(level * stride + TILE_PAD - window_low)
+
+
+@inline(.always)
+def tile_column_at(
+    grid: MutPointer[Int32, MutUntrackedOrigin],
+    lows: ImmPointer[Int, _],
+    highs: ImmPointer[Int, _],
+    stride: Int,
+    window_low: Int,
+    level: Int,
+    diagonal: Int,
+) -> Int:
+    """The furthest column on `diagonal` at cost level `level`, far below zero where that cost's row
+    did not grow it."""
+    if level < 0 or diagonal < lows[unsafe_offset=level] or diagonal > highs[unsafe_offset=level]:
+        return Int(TILE_UNREACHED)
+    return Int(tile_row_ptr(grid, stride, window_low, level)[unsafe_offset=diagonal])
+
+
+def collect_tile_entries(
+    edge: Edge, first_column: Int, end_row: Int, target: Int, score: Int, mut fronts: TileFronts
+) -> Int:
+    """Collects left-edge rows that could start a path to the traced cell within `score`, returning the
+    minimum entry cost."""
+    var low_row = edge.low_row
+    var high_row = min(edge.high_row, end_row)
+    fronts.entry_diagonals.clear()
+    fronts.entry_costs.clear()
+    if low_row > high_row:
+        return Int.max
+    var base = Int.max
+    var middle = clamp(first_column - target, low_row, high_row)
+    var row = middle
+    while row >= low_row:
+        var cost = edge.score(row)
+        if cost + abs(first_column - row - target) > score:
+            break
+        fronts.entry_diagonals.append(first_column - row)
+        fronts.entry_costs.append(cost)
+        base = min(base, cost)
+        row -= 1
+    row = middle + 1
+    while row <= high_row:
+        var cost = edge.score(row)
+        if cost + abs(first_column - row - target) > score:
+            break
+        fronts.entry_diagonals.append(first_column - row)
+        fronts.entry_costs.append(cost)
+        base = min(base, cost)
+        row += 1
+    return base
+
+
+def bucket_tile_entries(mut fronts: TileFronts, base: Int, count: Int, levels: Int):
+    """Buckets collected left-edge diagonals by cost into `ordered[starts[level] ..< starts[level + 1]]`,
+    so each cost reads only its own."""
+    var entry_diagonals = fronts.entry_diagonals.unsafe_ptr()
+    var entry_costs = fronts.entry_costs.unsafe_ptr()
+    fronts.starts.clear()
+    fronts.starts.resize(levels + 1, 0)
+    fronts.ordered.resize(unsafe_uninit_length=count)
+    var starts = fronts.starts.unsafe_ptr()
+    var ordered = fronts.ordered.unsafe_ptr()
+    for index in range(count):
+        starts[unsafe_offset=entry_costs[unsafe_offset=index] - base] += 1
+    var running = 0
+    for level in range(levels + 1):
+        var here = starts[unsafe_offset=level]
+        starts[unsafe_offset=level] = running
+        running += here
+    for index in range(count):
+        var level = entry_costs[unsafe_offset=index] - base
+        ordered[unsafe_offset=starts[unsafe_offset=level]] = entry_diagonals[unsafe_offset=index]
+        starts[unsafe_offset=level] += 1
+    # Placing the rows moved each cost's start on to the next cost's, so each is taken back one.
+    for level in range(levels, 0, -1):
+        starts[unsafe_offset=level] = starts[unsafe_offset=level - 1]
+    starts[unsafe_offset=0] = 0
+
+
+@inline(.always)
+def run_tile_wavefront(
+    first: ImmPointer[UInt8, _],
+    second: ImmPointer[UInt8, _],
+    first_column: Int,
+    end_column: Int,
+    end_row: Int,
+    target: Int,
+    score: Int,
+    base: Int,
+    levels: Int,
+    stride: Int,
+    window_low: Int,
+    grid: MutPointer[Int32, MutUntrackedOrigin],
+    mut fronts: TileFronts,
+):
+    """Grows the tile wavefront forward from cost `base` across `levels` rows."""
+    var lows = fronts.lows.unsafe_ptr()
+    var highs = fronts.highs.unsafe_ptr()
+    var starts = fronts.starts.unsafe_ptr()
+    var ordered = fronts.ordered.unsafe_ptr()
+    comptime Lanes = SIMD[DType.int32, LANES]
+    var lane_diagonals = Lanes()
+    comptime for lane in range(LANES):
+        lane_diagonals[lane] = Int32(lane)
+    var column_limit = Lanes(Int32(end_column))
+    var row_limit = Lanes(Int32(end_row))
+    var unreached = Lanes(TILE_UNREACHED)
+    var low = Int.max
+    var high = Int.min
+    for level in range(levels):
+        var cost = base + level
+        var new_low = low - 1
+        var new_high = high + 1
+        for index in range(starts[unsafe_offset=level], starts[unsafe_offset=level + 1]):
+            new_low = min(new_low, ordered[unsafe_offset=index])
+            new_high = max(new_high, ordered[unsafe_offset=index])
+        # Room to reach the traced cell: no more diagonals off than costs left.
+        new_low = max(new_low, target - (score - cost))
+        new_high = min(new_high, target + (score - cost))
+        lows[unsafe_offset=level] = new_low
+        highs[unsafe_offset=level] = new_high
+        if new_low > new_high:
+            low = Int.max
+            high = Int.min
+            continue
+        var current = tile_row_ptr(grid, stride, window_low, level)
+        # The diagonals the cost before reaches: the furthest column at no more than it, then one more
+        # edit from it. A substitution past the tile's end leaves the front where it was, as `same`
+        # keeps it. The rest of the row reads unreached, the lanes stored past the last included.
+        var from_low = max(new_low, low - 1)
+        var from_high = min(new_high, high + 1)
+        # When the cost before reaches none of them, an empty range past the row, so all of it reads
+        # unreached below but for the left-edge rows starting at this cost.
+        if from_low > from_high:
+            from_low = new_high + TILE_PAD + 1
+            from_high = new_high + TILE_PAD
+        var previous = tile_row_ptr(grid, stride, window_low, level - 1)
+        var diagonal = from_low
+        while diagonal <= from_high:
+            var diagonals = lane_diagonals + Int32(diagonal)
+            var stop = min(column_limit, row_limit + diagonals)
+            var same = previous.unsafe_offset(diagonal).unsafe_load[width=LANES]()
+            var below = previous.unsafe_offset(diagonal - 1).unsafe_load[width=LANES]()
+            var above = previous.unsafe_offset(diagonal + 1).unsafe_load[width=LANES]()
+            var deleted = below.lt(column_limit).select(below + 1, unreached)
+            var inserted = above.le(stop).select(above, unreached)
+            var entry = max(min(same + 1, stop), max(deleted, inserted))
+            comptime if GATHERED_SLIDES:
+                var inside = diagonals.le(Int32(from_high))
+                var slid = gathered_slides(first, second, inside.select(entry, unreached), diagonals)
+                current.unsafe_offset(diagonal).unsafe_store(min(slid, stop))
+            else:
+                current.unsafe_offset(diagonal).unsafe_store(entry)
+            diagonal += LANES
+        for diagonal in range(new_low - TILE_PAD, from_low):
+            current[unsafe_offset=diagonal] = TILE_UNREACHED
+        for diagonal in range(from_high + 1, new_high + TILE_PAD + 1):
+            current[unsafe_offset=diagonal] = TILE_UNREACHED
+        comptime if not GATHERED_SLIDES:
+            for diagonal in range(from_low, from_high + 1):
+                var column = Int(current[unsafe_offset=diagonal])
+                if column >= 0:
+                    var stop = min(end_column, end_row + diagonal)
+                    current[unsafe_offset=diagonal] = Int32(min(slide(first, second, column, diagonal), stop))
+        for index in range(starts[unsafe_offset=level], starts[unsafe_offset=level + 1]):
+            var diagonal = ordered[unsafe_offset=index]
+            if diagonal < new_low or diagonal > new_high:
+                continue
+            var stop = min(end_column, end_row + diagonal)
+            var slid = min(slide_forward(first, second, first_column, first_column - diagonal), stop)
+            current[unsafe_offset=diagonal] = max(current[unsafe_offset=diagonal], Int32(slid))
+        low = new_low
+        high = new_high
+
+
+@inline(.always)
+def backtrace_tile_front(
+    grid: MutPointer[Int32, MutUntrackedOrigin],
+    lows: ImmPointer[Int, _],
+    highs: ImmPointer[Int, _],
+    stride: Int,
+    window_low: Int,
+    first_column: Int,
+    end_column: Int,
+    target: Int,
+    levels: Int,
+    mut moves: List[UInt8],
+) -> Int:
+    """Traces back from `(end_column, target)` through the tile wavefront rows, appending moves right to
+    left and returning the left-edge row or -1 on failure."""
+    if tile_column_at(grid, lows, highs, stride, window_low, levels - 1, target) != end_column:
+        return -1
+    var block = len(moves)
+    var diagonal = target
+    var column = end_column
+    var level = levels - 1
+    while True:
+        while level > 0 and tile_column_at(grid, lows, highs, stride, window_low, level - 1, diagonal) >= column:
+            level -= 1
+        var same = tile_column_at(grid, lows, highs, stride, window_low, level - 1, diagonal)
+        var below = tile_column_at(grid, lows, highs, stride, window_low, level - 1, diagonal - 1)
+        var above = tile_column_at(grid, lows, highs, stride, window_low, level - 1, diagonal + 1)
+        var substituted = same + 1 if same >= first_column and same < end_column else -1
+        var deleted = below + 1 if below >= first_column and below < end_column else -1
+        var inserted = above if above >= first_column else -1
+        var entry = min(column, max(substituted, max(deleted, inserted)))
+        if entry <= first_column:
+            append_diagonals(moves, column - first_column)
+            return first_column - diagonal
+        append_diagonals(moves, column - entry)
+        if substituted >= entry:
+            moves.append(DIAGONAL)
+            column = entry - 1
+        elif deleted >= entry:
+            moves.append(LEFT)
+            column = entry - 1
+            diagonal -= 1
+        else:
+            moves.append(UP)
+            column = entry
+            diagonal += 1
+        level -= 1
+        if level < 0:
+            moves.resize(block, 0)
+            return -1
+
+
 @inline(.never)
 def forward_segment(
     profile: Profile,
@@ -102,38 +343,8 @@ def forward_segment(
     grew and two either side, which read unreached; a row steps eight diagonals at a time, and on
     AVX-512 slides them together, as the diagonal transition does (see `step_front`).
     """
-    var first = profile.column_codes.unsafe_ptr()
-    var second = profile.row_codes.unsafe_ptr()
     var target = end_column - end_row
-    comptime UNREACHED = Int32(-(1 << 30))
-    comptime PAD = 2
-    var low_row = edge.low_row
-    var high_row = min(edge.high_row, end_row)
-    if low_row > high_row:
-        return -1
-    # The left-edge rows a path to the traced cell within `score` could start from.
-    fronts.entry_diagonals.clear()
-    fronts.entry_costs.clear()
-    var base = Int.max
-    var middle = clamp(first_column - target, low_row, high_row)
-    var row = middle
-    while row >= low_row:
-        var cost = edge.score(row)
-        if cost + abs(first_column - row - target) > score:
-            break
-        fronts.entry_diagonals.append(first_column - row)
-        fronts.entry_costs.append(cost)
-        base = min(base, cost)
-        row -= 1
-    row = middle + 1
-    while row <= high_row:
-        var cost = edge.score(row)
-        if cost + abs(first_column - row - target) > score:
-            break
-        fronts.entry_diagonals.append(first_column - row)
-        fronts.entry_costs.append(cost)
-        base = min(base, cost)
-        row += 1
+    var base = collect_tile_entries(edge, first_column, end_row, target, score, fronts)
     var count = len(fronts.entry_costs)
     var levels = score - base + 1
     if count == 0 or levels > limit:
@@ -142,7 +353,7 @@ def forward_segment(
     # costs it has left to climb.
     var reach = levels - 1
     var window_low = target - reach
-    var stride = 2 * reach + 1 + 2 * PAD
+    var stride = 2 * reach + 1 + 2 * TILE_PAD
     if levels * stride > TILE_WORK:
         return -1
     # Room past the last row for a lane group's stores past its end.
@@ -151,157 +362,34 @@ def forward_segment(
     # Every level writes its own bounds below before any is read.
     fronts.lows.resize(unsafe_uninit_length=levels)
     fronts.highs.resize(unsafe_uninit_length=levels)
-    var lows = fronts.lows.unsafe_ptr()
-    var highs = fronts.highs.unsafe_ptr()
-    var entry_diagonals = fronts.entry_diagonals.unsafe_ptr()
-    var entry_costs = fronts.entry_costs.unsafe_ptr()
-    # The rows by cost, `ordered[starts[level] ..< starts[level + 1]]`, so a cost reads only its own.
-    fronts.starts.clear()
-    fronts.starts.resize(levels + 1, 0)
-    fronts.ordered.resize(unsafe_uninit_length=count)
-    var starts = fronts.starts.unsafe_ptr()
-    var ordered = fronts.ordered.unsafe_ptr()
-    for index in range(count):
-        starts[unsafe_offset=entry_costs[unsafe_offset=index] - base] += 1
-    var running = 0
-    for level in range(levels + 1):
-        var here = starts[unsafe_offset=level]
-        starts[unsafe_offset=level] = running
-        running += here
-    for index in range(count):
-        var level = entry_costs[unsafe_offset=index] - base
-        ordered[unsafe_offset=starts[unsafe_offset=level]] = entry_diagonals[unsafe_offset=index]
-        starts[unsafe_offset=level] += 1
-    # Placing the rows moved each cost's start on to the next cost's, so each is taken back one.
-    for level in range(levels, 0, -1):
-        starts[unsafe_offset=level] = starts[unsafe_offset=level - 1]
-    starts[unsafe_offset=0] = 0
-
-    @inline(.always)
-    def row_of(level: Int) {imm grid, imm stride, imm window_low} -> MutPointer[Int32, MutUntrackedOrigin]:
-        """A cost's row, indexed by diagonal, two diagonals either side of what it grew reading unreached."""
-        return grid.unsafe_offset(level * stride + PAD - window_low)
-
-    comptime Lanes = SIMD[DType.int32, LANES]
-    var lane_diagonals = Lanes()
-    comptime for lane in range(LANES):
-        lane_diagonals[lane] = Int32(lane)
-    var column_limit = Lanes(Int32(end_column))
-    var row_limit = Lanes(Int32(end_row))
-    var unreached = Lanes(UNREACHED)
-    var low = Int.max
-    var high = Int.min
-    for level in range(levels):
-        var cost = base + level
-        var new_low = low - 1
-        var new_high = high + 1
-        for index in range(starts[unsafe_offset=level], starts[unsafe_offset=level + 1]):
-            new_low = min(new_low, ordered[unsafe_offset=index])
-            new_high = max(new_high, ordered[unsafe_offset=index])
-        # Room to reach the traced cell: no more diagonals off than costs left.
-        new_low = max(new_low, target - (score - cost))
-        new_high = min(new_high, target + (score - cost))
-        lows[unsafe_offset=level] = new_low
-        highs[unsafe_offset=level] = new_high
-        if new_low > new_high:
-            low = Int.max
-            high = Int.min
-            continue
-        var current = row_of(level)
-        # The diagonals the cost before reaches: the furthest column at no more than it, then one more
-        # edit from it. A substitution past the tile's end leaves the front where it was, as `same`
-        # keeps it. The rest of the row reads unreached, the lanes stored past the last included.
-        var from_low = max(new_low, low - 1)
-        var from_high = min(new_high, high + 1)
-        # When the cost before reaches none of them, an empty range past the row, so all of it reads
-        # unreached below but for the left-edge rows starting at this cost.
-        if from_low > from_high:
-            from_low = new_high + PAD + 1
-            from_high = new_high + PAD
-        var previous = row_of(level - 1)
-        var diagonal = from_low
-        while diagonal <= from_high:
-            var diagonals = lane_diagonals + Int32(diagonal)
-            var stop = min(column_limit, row_limit + diagonals)
-            var same = previous.unsafe_offset(diagonal).unsafe_load[width=LANES]()
-            var below = previous.unsafe_offset(diagonal - 1).unsafe_load[width=LANES]()
-            var above = previous.unsafe_offset(diagonal + 1).unsafe_load[width=LANES]()
-            var deleted = below.lt(column_limit).select(below + 1, unreached)
-            var inserted = above.le(stop).select(above, unreached)
-            var entry = max(min(same + 1, stop), max(deleted, inserted))
-            comptime if GATHERED_SLIDES:
-                var inside = diagonals.le(Int32(from_high))
-                var slid = gathered_slides(first, second, inside.select(entry, unreached), diagonals)
-                current.unsafe_offset(diagonal).unsafe_store(min(slid, stop))
-            else:
-                current.unsafe_offset(diagonal).unsafe_store(entry)
-            diagonal += LANES
-        for diagonal in range(new_low - PAD, from_low):
-            current[unsafe_offset=diagonal] = UNREACHED
-        for diagonal in range(from_high + 1, new_high + PAD + 1):
-            current[unsafe_offset=diagonal] = UNREACHED
-        comptime if not GATHERED_SLIDES:
-            for diagonal in range(from_low, from_high + 1):
-                var column = Int(current[unsafe_offset=diagonal])
-                if column >= 0:
-                    var stop = min(end_column, end_row + diagonal)
-                    current[unsafe_offset=diagonal] = Int32(min(slide(first, second, column, diagonal), stop))
-        for index in range(starts[unsafe_offset=level], starts[unsafe_offset=level + 1]):
-            var diagonal = ordered[unsafe_offset=index]
-            if diagonal < new_low or diagonal > new_high:
-                continue
-            var stop = min(end_column, end_row + diagonal)
-            var slid = min(slide_forward(first, second, first_column, first_column - diagonal), stop)
-            current[unsafe_offset=diagonal] = max(current[unsafe_offset=diagonal], Int32(slid))
-        low = new_low
-        high = new_high
-
-    @inline(.always)
-    def at(level: Int, diagonal: Int) {imm row_of, imm lows, imm highs} -> Int:
-        """The furthest column on `diagonal` at cost level `level`, far below zero where that cost's row
-        did not grow it."""
-        if level < 0 or diagonal < lows[unsafe_offset=level] or diagonal > highs[unsafe_offset=level]:
-            return Int(UNREACHED)
-        return Int(row_of(level)[unsafe_offset=diagonal])
-
-    if at(levels - 1, target) != end_column:
-        return -1
-
-    # The backtrace: at each cell's own cost, the furthest source, a substitution before a base of
-    # the first sequence alone before one of the second; matches back to the left edge end the tile.
-    var block = len(moves)
-    var diagonal = target
-    var column = end_column
-    var level = levels - 1
-    while True:
-        while level > 0 and at(level - 1, diagonal) >= column:
-            level -= 1
-        var same = at(level - 1, diagonal)
-        var below = at(level - 1, diagonal - 1)
-        var above = at(level - 1, diagonal + 1)
-        var substituted = same + 1 if same >= first_column and same < end_column else -1
-        var deleted = below + 1 if below >= first_column and below < end_column else -1
-        var inserted = above if above >= first_column else -1
-        var entry = min(column, max(substituted, max(deleted, inserted)))
-        if entry <= first_column:
-            append_diagonals(moves, column - first_column)
-            return first_column - diagonal
-        append_diagonals(moves, column - entry)
-        if substituted >= entry:
-            moves.append(DIAGONAL)
-            column = entry - 1
-        elif deleted >= entry:
-            moves.append(LEFT)
-            column = entry - 1
-            diagonal -= 1
-        else:
-            moves.append(UP)
-            column = entry
-            diagonal += 1
-        level -= 1
-        if level < 0:
-            moves.resize(block, 0)
-            return -1
+    bucket_tile_entries(fronts, base, count, levels)
+    run_tile_wavefront(
+        profile.column_codes.unsafe_ptr(),
+        profile.row_codes.unsafe_ptr(),
+        first_column,
+        end_column,
+        end_row,
+        target,
+        score,
+        base,
+        levels,
+        stride,
+        window_low,
+        grid,
+        fronts,
+    )
+    return backtrace_tile_front(
+        grid,
+        fronts.lows.unsafe_ptr(),
+        fronts.highs.unsafe_ptr(),
+        stride,
+        window_low,
+        first_column,
+        end_column,
+        target,
+        levels,
+        moves,
+    )
 
 
 comptime RECOMPUTE_WORDS = 4
@@ -383,6 +471,183 @@ def recomputed_segment(
         window *= 2
 
 
+def sweep_window[
+    extended: Bool
+](
+    profile: Profile,
+    trail: Trail,
+    first_column: Int,
+    top: Int,
+    offset: Int,
+    count: Int,
+    width: Int,
+    anchor: Int,
+    floor: Bool,
+    mut buffers: Recompute,
+):
+    """Computes one bit-parallel sweep (ceiling or floor) over the recomputation window."""
+    var column_low = profile.column_low.unsafe_ptr().unsafe_offset(COLUMN_PADDING + first_column - 1)
+    var column_high = profile.column_high.unsafe_ptr().unsafe_offset(COLUMN_PADDING + first_column - 1)
+    var row_low = profile.row_low.unsafe_ptr().unsafe_offset(top)
+    var row_high = profile.row_high.unsafe_ptr().unsafe_offset(top)
+    # The third plane exists only for symbols past `ACGT` (see `Profile.extended`).
+    var column_extra = profile.column_extra.unsafe_ptr().unsafe_offset(COLUMN_PADDING + first_column - 1)
+    var row_extra = profile.row_extra.unsafe_ptr().unsafe_offset(top)
+    var plus = (buffers.low_plus if floor else buffers.plus).unsafe_ptr()
+    var minus = (buffers.low_minus if floor else buffers.minus).unsafe_ptr()
+    var bases = (buffers.low_bases if floor else buffers.bases).unsafe_ptr()
+    for word in range(count):
+        plus[unsafe_offset=word] = trail.edge_plus[offset + word]
+        minus[unsafe_offset=word] = trail.edge_minus[offset + word]
+    for step in range(1, width + 1):
+        # The top row's score rises by one a column, or for the floor falls by one.
+        var horizontal_plus = UInt64(0) if floor else UInt64(1)
+        var horizontal_minus = UInt64(1) if floor else UInt64(0)
+        var low = column_low[unsafe_offset=step]
+        var high = column_high[unsafe_offset=step]
+        var extra = column_extra[unsafe_offset=step] if extended else UInt64(0)
+        for word in range(count):
+            var vertical_plus = plus[unsafe_offset=(step - 1) * count + word]
+            var vertical_minus = minus[unsafe_offset=(step - 1) * count + word]
+            var matches = (low ^ row_low[unsafe_offset=word]) & (high ^ row_high[unsafe_offset=word])
+            comptime if extended:
+                matches &= extra ^ row_extra[unsafe_offset=word]
+            advance[1](horizontal_plus, horizontal_minus, vertical_plus, vertical_minus, matches)
+            plus[unsafe_offset=step * count + word] = vertical_plus
+            minus[unsafe_offset=step * count + word] = vertical_minus
+    # Scores at each word's top on every column, from the window's top row.
+    for step in range(width + 1):
+        var running = anchor - step if floor else anchor + step
+        bases[unsafe_offset=step * (count + 1)] = running
+        for word in range(count):
+            running += word_value(plus[unsafe_offset=step * count + word], minus[unsafe_offset=step * count + word])
+            bases[unsafe_offset=step * (count + 1) + word + 1] = running
+
+
+@inline(.always)
+def window_score(
+    plus: ImmPointer[UInt64, _],
+    minus: ImmPointer[UInt64, _],
+    bases: ImmPointer[Int, _],
+    count: Int,
+    top: Int,
+    step: Int,
+    row: Int,
+) -> Int:
+    """The score at `row` on the window's column `step`, from one sweep's differences and its scores at
+    each word's top."""
+    var word = (row - 1) // WORD_BITS - top if row > top * WORD_BITS else 0
+    if row == top * WORD_BITS:
+        return bases[unsafe_offset=step * (count + 1)]
+    var bits = row - (top + word) * WORD_BITS
+    var kept = ALL_ONES if bits == WORD_BITS else (UInt64(1) << UInt64(bits)) - 1
+    return bases[unsafe_offset=step * (count + 1) + word] + word_value(
+        plus[unsafe_offset=step * count + word] & kept, minus[unsafe_offset=step * count + word] & kept
+    )
+
+
+@inline(.always)
+def window_optimal(buffers: Recompute, count: Int, top: Int, whole: Bool, step: Int, row: Int, needed: Int) -> Int:
+    """1 when the cell's score is `needed`, so a path of it joins the trace optimally; 0 when it
+    cannot be; -1 when this window cannot tell."""
+    if (
+        window_score(
+            buffers.plus.unsafe_ptr(), buffers.minus.unsafe_ptr(), buffers.bases.unsafe_ptr(), count, top, step, row
+        )
+        == needed
+    ):
+        return 1
+    if (
+        whole
+        or window_score(
+            buffers.low_plus.unsafe_ptr(),
+            buffers.low_minus.unsafe_ptr(),
+            buffers.low_bases.unsafe_ptr(),
+            count,
+            top,
+            step,
+            row,
+        )
+        > needed
+    ):
+        return 0
+    return -1
+
+
+def trace_window(
+    profile: Profile,
+    first_column: Int,
+    top: Int,
+    count: Int,
+    width: Int,
+    end_row: Int,
+    score: Int,
+    whole: Bool,
+    buffers: Recompute,
+    mut moves: List[UInt8],
+) -> Int:
+    """Backtraces through the recomputation window using WFA2-lib's tie-breaking rule, or drops appended
+    moves and returns -1 when a taller window is required."""
+    var lowest = top * WORD_BITS
+    var start = len(moves)
+    var step = width
+    var row = end_row
+    var current = score
+    while step > 0:
+        var column = first_column + step - 1
+        var inside = row > lowest
+        if not inside and not whole:
+            # On the window's top row a substitution or a gap from the row above, which the rule takes
+            # before a deletion, cannot be weighed: a taller window must tell. Taking the deletion there
+            # traced an equally cheap path the rule does not name.
+            moves.resize(start, 0)
+            return -1
+        var differs = inside and profile.column_codes[column] != profile.row_codes[row - 1]
+        if differs:
+            var found = window_optimal(buffers, count, top, whole, step - 1, row - 1, current - 1)
+            if found < 0:
+                moves.resize(start, 0)
+                return -1
+            if found == 1:
+                moves.append(DIAGONAL)
+                current -= 1
+                step -= 1
+                row -= 1
+                continue
+        var found = window_optimal(buffers, count, top, whole, step - 1, row, current - 1)
+        if found < 0:
+            moves.resize(start, 0)
+            return -1
+        if found == 1:
+            moves.append(LEFT)
+            current -= 1
+            step -= 1
+            continue
+        if not inside:
+            # The band's top: the path keeps to the band, so it goes on up the gap.
+            moves.append(UP)
+            current -= 1
+            row -= 1
+            continue
+        found = window_optimal(buffers, count, top, whole, step, row - 1, current - 1)
+        if found < 0:
+            moves.resize(start, 0)
+            return -1
+        if found == 1:
+            moves.append(UP)
+            current -= 1
+            row -= 1
+            continue
+        # No edit enters the cell optimally, so it is a match the path came along.
+        if differs or window_optimal(buffers, count, top, whole, step - 1, row - 1, current) != 1:
+            moves.resize(start, 0)
+            return -1
+        moves.append(DIAGONAL)
+        step -= 1
+        row -= 1
+    return row
+
+
 def window_segment[
     extended: Bool
 ](
@@ -428,145 +693,23 @@ def window_segment[
     var anchor = trail.anchors[tile]
     for word in range(trail.offsets[tile], offset):
         anchor += word_value(trail.edge_plus[word], trail.edge_minus[word])
-    var column_low = profile.column_low.unsafe_ptr().unsafe_offset(COLUMN_PADDING + first_column - 1)
-    var column_high = profile.column_high.unsafe_ptr().unsafe_offset(COLUMN_PADDING + first_column - 1)
-    var row_low = profile.row_low.unsafe_ptr().unsafe_offset(top)
-    var row_high = profile.row_high.unsafe_ptr().unsafe_offset(top)
-    # The third plane exists only for symbols past `ACGT` (see `Profile.extended`).
-    var column_extra = profile.column_extra.unsafe_ptr().unsafe_offset(COLUMN_PADDING + first_column - 1)
-    var row_extra = profile.row_extra.unsafe_ptr().unsafe_offset(top)
     for sweep in range(sweeps):
-        var floor = sweep == 1
-        var plus = (buffers.low_plus if floor else buffers.plus).unsafe_ptr()
-        var minus = (buffers.low_minus if floor else buffers.minus).unsafe_ptr()
-        var bases = (buffers.low_bases if floor else buffers.bases).unsafe_ptr()
-        for word in range(count):
-            plus[unsafe_offset=word] = trail.edge_plus[offset + word]
-            minus[unsafe_offset=word] = trail.edge_minus[offset + word]
-        for step in range(1, width + 1):
-            # The top row's score rises by one a column, or for the floor falls by one.
-            var horizontal_plus = UInt64(0) if floor else UInt64(1)
-            var horizontal_minus = UInt64(1) if floor else UInt64(0)
-            var low = column_low[unsafe_offset=step]
-            var high = column_high[unsafe_offset=step]
-            var extra = column_extra[unsafe_offset=step] if extended else UInt64(0)
-            for word in range(count):
-                var vertical_plus = plus[unsafe_offset=(step - 1) * count + word]
-                var vertical_minus = minus[unsafe_offset=(step - 1) * count + word]
-                var matches = (low ^ row_low[unsafe_offset=word]) & (high ^ row_high[unsafe_offset=word])
-                comptime if extended:
-                    matches &= extra ^ row_extra[unsafe_offset=word]
-                advance[1](horizontal_plus, horizontal_minus, vertical_plus, vertical_minus, matches)
-                plus[unsafe_offset=step * count + word] = vertical_plus
-                minus[unsafe_offset=step * count + word] = vertical_minus
-        # Scores at each word's top on every column, from the window's top row.
-        for step in range(width + 1):
-            var running = anchor - step if floor else anchor + step
-            bases[unsafe_offset=step * (count + 1)] = running
-            for word in range(count):
-                running += word_value(plus[unsafe_offset=step * count + word], minus[unsafe_offset=step * count + word])
-                bases[unsafe_offset=step * (count + 1) + word + 1] = running
-
-    @inline(.always)
-    def score_in(
-        plus: ImmPointer[UInt64, _], minus: ImmPointer[UInt64, _], bases: ImmPointer[Int, _], step: Int, row: Int
-    ) {imm count, imm top} -> Int:
-        """The score at `row` on the window's column `step`, from one sweep's differences and its scores at
-        each word's top."""
-        var word = (row - 1) // WORD_BITS - top if row > top * WORD_BITS else 0
-        if row == top * WORD_BITS:
-            return bases[unsafe_offset=step * (count + 1)]
-        var bits = row - (top + word) * WORD_BITS
-        var kept = ALL_ONES if bits == WORD_BITS else (UInt64(1) << UInt64(bits)) - 1
-        return bases[unsafe_offset=step * (count + 1) + word] + word_value(
-            plus[unsafe_offset=step * count + word] & kept, minus[unsafe_offset=step * count + word] & kept
+        sweep_window[extended](profile, trail, first_column, top, offset, count, width, anchor, sweep == 1, buffers)
+    if (
+        not whole
+        and window_score(
+            buffers.plus.unsafe_ptr(),
+            buffers.minus.unsafe_ptr(),
+            buffers.bases.unsafe_ptr(),
+            count,
+            top,
+            width,
+            end_row,
         )
-
-    var plus = buffers.plus.unsafe_ptr()
-    var minus = buffers.minus.unsafe_ptr()
-    var bases = buffers.bases.unsafe_ptr()
-    var low_plus = buffers.low_plus.unsafe_ptr()
-    var low_minus = buffers.low_minus.unsafe_ptr()
-    var low_bases = buffers.low_bases.unsafe_ptr()
-
-    @inline(.always)
-    def optimal(
-        step: Int, row: Int, needed: Int
-    ) {imm plus, imm minus, imm bases, imm low_plus, imm low_minus, imm low_bases, imm whole, imm score_in} -> Int:
-        """1 when the cell's score is `needed`, so a path of it joins the trace optimally; 0 when it
-        cannot be; -1 when this window cannot tell."""
-        if score_in(plus, minus, bases, step, row) == needed:
-            return 1
-        if whole or score_in(low_plus, low_minus, low_bases, step, row) > needed:
-            return 0
+        != score
+    ):
         return -1
-
-    if not whole and score_in(plus, minus, bases, width, end_row) != score:
-        return -1
-    var lowest = top * WORD_BITS
-    var start = len(moves)
-    var step = width
-    var row = end_row
-    var current = score
-
-    @inline(.always)
-    def give_up(mut moves: List[UInt8]) {imm start}:
-        """Drops the moves this window appended, so a taller one starts where it did."""
-        moves.resize(start, 0)
-
-    while step > 0:
-        var column = first_column + step - 1
-        var inside = row > lowest
-        if not inside and not whole:
-            # On the window's top row a substitution or a gap from the row above, which the rule takes
-            # before a deletion, cannot be weighed: a taller window must tell. Taking the deletion there
-            # traced an equally cheap path the rule does not name.
-            give_up(moves)
-            return -1
-        var differs = inside and profile.column_codes[column] != profile.row_codes[row - 1]
-        if differs:
-            var found = optimal(step - 1, row - 1, current - 1)
-            if found < 0:
-                give_up(moves)
-                return -1
-            if found == 1:
-                moves.append(DIAGONAL)
-                current -= 1
-                step -= 1
-                row -= 1
-                continue
-        var found = optimal(step - 1, row, current - 1)
-        if found < 0:
-            give_up(moves)
-            return -1
-        if found == 1:
-            moves.append(LEFT)
-            current -= 1
-            step -= 1
-            continue
-        if not inside:
-            # The band's top: the path keeps to the band, so it goes on up the gap.
-            moves.append(UP)
-            current -= 1
-            row -= 1
-            continue
-        found = optimal(step, row - 1, current - 1)
-        if found < 0:
-            give_up(moves)
-            return -1
-        if found == 1:
-            moves.append(UP)
-            current -= 1
-            row -= 1
-            continue
-        # No edit enters the cell optimally, so it is a match the path came along.
-        if differs or optimal(step - 1, row - 1, current) != 1:
-            give_up(moves)
-            return -1
-        moves.append(DIAGONAL)
-        step -= 1
-        row -= 1
-    return row
+    return trace_window(profile, first_column, top, count, width, end_row, score, whole, buffers, moves)
 
 
 struct TileTracer(Movable):

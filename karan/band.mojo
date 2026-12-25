@@ -18,7 +18,6 @@ from .bit_parallel import (
     Profile,
     Resume,
     Sweep,
-    tile_bounds,
     Trail,
     TRAIL_REPLAYED_TILES,
     TRAIL_REPLAYED_WORD_COLUMNS,
@@ -86,6 +85,18 @@ struct Round(ImplicitlyCopyable, TrivialRegisterPassable):
     """The distance a checkpoint projected when it gave the round up, or -1."""
 
 
+def fill_tile_bounds(mut bounds: List[Int], columns: Int, width: Int):
+    """Where each column tile starts, plus `columns`, reusing `bounds`'s capacity; the last tile absorbs a
+    sliver too thin to stagger."""
+    bounds.clear()
+    bounds.append(0)
+    while bounds[len(bounds) - 1] < columns:
+        var end = min(bounds[len(bounds) - 1] + width, columns)
+        if columns - end < 2 * LANES:
+            end = columns
+        bounds.append(end)
+
+
 struct Band(Movable):
     """One round of band doubling, advanced a tile at a time.
 
@@ -129,6 +140,8 @@ struct Band(Movable):
         mut profile: Profile,
         threshold: Int,
         adapt: Bool,
+        mut frontier: Frontier,
+        mut bounds: List[Int],
     ):
         self.columns = profile.columns
         self.rows = profile.rows
@@ -138,10 +151,14 @@ struct Band(Movable):
         self.threshold = threshold
         # One tile's width of horizontal edge, since each tile starts again from `+1` above (see
         # `Sweep.shifted`); the last tile may absorb a sliver of up to `2 * LANES` more columns.
-        self.frontier = Frontier(BAND_COLUMNS + 2 * LANES, self.words)
+        self.frontier = Frontier()
+        swap(self.frontier, frontier)
+        self.frontier.reset(BAND_COLUMNS + 2 * LANES, self.words)
         profile.build_planes()
         self.sweep = self.frontier.sweep(profile)
-        self.bounds = tile_bounds(self.columns, BAND_COLUMNS)
+        self.bounds = List[Int]()
+        swap(self.bounds, bounds)
+        fill_tile_bounds(self.bounds, self.columns, BAND_COLUMNS)
         self.top = 0
         self.end_word = 0
         self.anchor = 0
@@ -151,6 +168,11 @@ struct Band(Movable):
         self.adapt = adapt
         self.edge = Edge()
         self.checkpoint = 0
+
+    def restore(mut self, mut frontier: Frontier, mut bounds: List[Int]):
+        """Returns the borrowed frontier and tile bounds buffers to the caller for reuse."""
+        swap(self.frontier, frontier)
+        swap(self.bounds, bounds)
 
     def tiles(self) -> Int:
         """The number of tiles across the matrix."""
@@ -355,7 +377,15 @@ struct Band(Movable):
 
 def pruned_distance[
     record: Bool, seeded: Bool
-](mut profile: Profile, threshold: Int, mut trail: Trail, mut heuristic: SeedHeuristic, adapt: Bool,) -> Round:
+](
+    mut profile: Profile,
+    threshold: Int,
+    mut trail: Trail,
+    mut heuristic: SeedHeuristic,
+    adapt: Bool,
+    mut frontier: Frontier,
+    mut bounds: List[Int],
+) -> Round:
     """One round of band doubling with A*PA2-simple's pruning.
 
     Only cells a path of cost at most `threshold` could cross are computed. Ukkonen's band bounds
@@ -385,10 +415,12 @@ def pruned_distance[
     """
     comptime if record:
         trail.clear(threshold, adapt)
-    var band = Band(profile, threshold, adapt)
+    var band = Band(profile, threshold, adapt, frontier, bounds)
+    var done = False
     for tile in range(band.tiles()):
         if not band.prepare[seeded](tile, heuristic):
-            return band.outcome
+            done = True
+            break
         comptime if record:
             band.record(tile, trail)
         comptime if PROBES:
@@ -398,8 +430,11 @@ def pruned_distance[
             )
         band.sweep_tile(profile, tile)
         if not band.finish[seeded](tile, heuristic):
-            return band.outcome
-    return band.result()
+            done = True
+            break
+    var result = band.outcome if done else band.result()
+    band.restore(frontier, bounds)
+    return result
 
 
 def replay[
@@ -446,6 +481,8 @@ def retrace(
     score: Int,
     mut moves: List[UInt8],
     mut tally: Tally,
+    mut frontier: Frontier,
+    mut bounds: List[Int],
 ):
     """An optimal path from `(start_column, start_row)`, scoring `score`, back to the origin, as moves
     right to left, traced over the trail's tiles from the last (see `TileTracer`).
@@ -461,13 +498,15 @@ def retrace(
     for tile in range(trail.tiles() - 1, -1, -1):
         if not trail.kept(tile):
             if not band:
-                band = Band(profile, trail.start_threshold, trail.adapt)
+                band = Band(profile, trail.start_threshold, trail.adapt, frontier, bounds)
             if heuristic.seeds > 0:
                 replay[True](profile, trail, heuristic, tile, band.value(), swept_end)
             else:
                 replay[False](profile, trail, heuristic, tile, band.value(), swept_end)
         tracer.trace(profile, trail, tile, moves)
         trail.release(tile)
+    if band:
+        band.value().restore(frontier, bounds)
     tracer.finish(moves)
     comptime if PROBES:
         tally.add(TRACED_TILES, trail.tiles())
@@ -520,6 +559,79 @@ comptime DOUBLING_START = 256
 first step past the heuristic at the origin."""
 
 
+def initial_bound(
+    columns: Int, rows: Int, probe: Probe, origin: Int, has_seeds: Bool, chains_well: Bool, trusted: Bool
+) -> Int:
+    """The first bound for band doubling, aimed past `probe` and above every score already ruled out."""
+    var gap = abs(rows - columns)
+    var aimed = probe.estimate + probe.estimate // 8
+    if columns <= SHORT_COLUMNS:
+        aimed = min(probe.estimate * SHORT_AIM // 10, probe.estimate + SHORT_REACH)
+    var threshold = max(gap, probe.floor + 1, aimed + PROBE_MARGIN)
+    if not trusted:
+        # As A*PA2 starts: a step past what is known, the heuristic at the origin or the floor.
+        threshold = min(threshold, max(gap, probe.floor + 1, origin) + DOUBLING_START)
+    if has_seeds:
+        if chains_well:
+            # Matches survive: the origin's bound lies within a few percent of the distance on a
+            # close pair, closer than any projection, so start just past it. On a more divergent
+            # pair the round dies early, a share of the way across proportional to how far the
+            # bound sits above the origin's, and its death estimates the rest (see `retry_bound`).
+            threshold = origin + SEED_SLACK
+        # Otherwise few matches survive and the bound is one edit a seed, well short of a divergent
+        # pair's distance: the projection leads, the bound only floors it.
+        threshold = max(threshold, gap, probe.floor + 1, origin + SEED_SLACK)
+    return threshold
+
+
+def retry_bound(
+    attempt: Round, bound: Int, mut best: Int, origin: Int, columns: Int, has_seeds: Bool, trusted: Bool
+) -> Int:
+    """The next bound after a failed round, grown from the bound the round ended on and capped by `best`."""
+    var found = attempt.distance
+    # Grown from the bound the round ended on, which a checkpoint may have lowered: from the one it
+    # started on, a round lowered and then failed would jump back to a bound it already knew was loose.
+    var next_bound = 2 * bound
+    if found >= 0:
+        # Still the cost of a real alignment, so it caps every later bound.
+        best = min(best, found)
+    else:
+        # The round pruned every row `reached` columns into its sweep, where the best alignment's
+        # score plus heuristic had climbed from the heuristic at the origin past the bound;
+        # that climb scaled to the whole width estimates the distance.
+        var estimate = Int.max
+        if attempt.estimate >= 0:
+            # A checkpoint gave the round up, with its own projection.
+            estimate = attempt.estimate
+        elif attempt.reached > 0 and (attempt.reached < columns or has_seeds):
+            # A seeded round that crossed every column and still missed the end climbed past the
+            # bound in its last tile: the bound itself is the projection, and the retry aims its
+            # margin past it rather than doubling a bound that may be nearly enough.
+            estimate = min(estimate, origin + (bound - origin) * columns // attempt.reached)
+        if estimate != Int.max:
+            next_bound = max(bound + bound // 4, estimate + estimate // 8 + PROBE_MARGIN)
+            if has_seeds:
+                # The origin's bound is certain; only the climb above it is estimated, and the
+                # retry aims a quarter of that climb past it: half overshot the final bound by a
+                # tenth or more on the long reads, widening the band that succeeds.
+                next_bound = max(bound + SEED_SLACK, estimate + (estimate - origin) // 4 + PROBE_MARGIN)
+    if found < 0 and has_seeds and attempt.reached * SEEDED_TRUST_SHARE < columns:
+        # A seeded round that died within its first columns projects from those alone, which on
+        # real reads hold their errors gathered at the start: its margin over the origin's bound
+        # grows `SEEDED_GROWTH` times instead, as A*PA2's grows, until a round gets far enough in
+        # for its death to say where the distance lies.
+        next_bound = origin + SEEDED_GROWTH * max(bound - origin, SEED_SLACK)
+    if not trusted and attempt.reached * SEEDED_TRUST_SHARE < columns:
+        # A round's estimate comes from where it stopped, which errors gathered at the start can set
+        # as far off as the first projection: at most doubling instead, unless the round crossed as
+        # much of the matrix as a seeded one must for its death to project (see `SEEDED_TRUST_SHARE`).
+        # Errors gathered at the end stop a round late and project short, which a doubling never
+        # caught either. Doubling regardless, 10 kbp pairs at 10% whose first projection disagreed
+        # spent 37% of their band on failed rounds, a round more than their deaths' projections needed.
+        next_bound = min(next_bound, 2 * bound)
+    return min(next_bound, best)
+
+
 def band_doubling[
     record: Bool
 ](
@@ -530,6 +642,8 @@ def band_doubling[
     mut heuristic: SeedHeuristic,
     trusted: Bool,
     mut tally: Tally,
+    mut frontier: Frontier,
+    mut bounds: List[Int],
 ) -> Int:
     """Band doubling: the distance, or -1 once the band would cover the matrix and `give_up_wide`
     hands it back for a sweep of the whole.
@@ -550,27 +664,12 @@ def band_doubling[
     """
     var columns = profile.columns
     var rows = profile.rows
-    var gap = abs(rows - columns)
-    var aimed = probe.estimate + probe.estimate // 8
-    if columns <= SHORT_COLUMNS:
-        aimed = min(probe.estimate * SHORT_AIM // 10, probe.estimate + SHORT_REACH)
     # The heuristic at the origin is a lower bound on the distance. With seeds it lands within about a
     # sixth of it on a close pair, where the projection from a few edits strays further.
     var origin = heuristic.h(0, 0)
-    var threshold = max(gap, probe.floor + 1, aimed + PROBE_MARGIN)
-    if not trusted:
-        # As A*PA2 starts: a step past what is known, the heuristic at the origin or the floor.
-        threshold = min(threshold, max(gap, probe.floor + 1, origin) + DOUBLING_START)
-    if heuristic.seeds > 0:
-        if heuristic.chains_well():
-            # Matches survive: the origin's bound lies within a few percent of the distance on a
-            # close pair, closer than any projection, so start just past it. On a more divergent
-            # pair the round dies early, a share of the way across proportional to how far the
-            # bound sits above the origin's, and its death estimates the rest (see below).
-            threshold = origin + SEED_SLACK
-        # Otherwise few matches survive and the bound is one edit a seed, well short of a divergent
-        # pair's distance: the projection leads, the bound only floors it.
-        threshold = max(threshold, gap, probe.floor + 1, origin + SEED_SLACK)
+    var has_seeds = heuristic.seeds > 0
+    var chains_well = heuristic.chains_well() if has_seeds else False
+    var threshold = initial_bound(columns, rows, probe, origin, has_seeds, chains_well, trusted)
     var best = Int.max
     # Only the first round re-aims at checkpoints and may give itself up there: on reads whose errors
     # gather at an end, a later round given up on its own climb would jump past a bound that was enough.
@@ -591,10 +690,12 @@ def band_doubling[
         var tiles_before = trail.probe.get(TRAIL_TILES)
         # A round with seeds and one without each take their own copy (see `SeedHeuristic.bound`).
         var attempt: Round
-        if heuristic.seeds > 0:
-            attempt = pruned_distance[record, True](profile, threshold, trail, heuristic, first_round)
+        if has_seeds:
+            attempt = pruned_distance[record, True](profile, threshold, trail, heuristic, first_round, frontier, bounds)
         else:
-            attempt = pruned_distance[record, False](profile, threshold, trail, heuristic, first_round)
+            attempt = pruned_distance[record, False](
+                profile, threshold, trail, heuristic, first_round, frontier, bounds
+            )
         comptime if PROBES:
             tally.add(TILES, trail.probe.get(TRAIL_TILES) - tiles_before)
             tally.add(WORD_COLUMNS, trail.probe.get(TRAIL_WORD_COLUMNS) - swept_before)
@@ -610,48 +711,7 @@ def band_doubling[
             return found
         if attempt.estimate >= 0:
             tally.add(CHECKPOINT_GIVE_UPS, 1)
-
-        # Grown from the bound the round ended on, which a checkpoint may have lowered: from the one it
-        # started on, a round lowered and then failed would jump back to a bound it already knew was loose.
-        var next_bound = 2 * bound
-        if found >= 0:
-            # Still the cost of a real alignment, so it caps every later bound.
-            best = min(best, found)
-        else:
-            # The round pruned every row `reached` columns into its sweep, where the best alignment's
-            # score plus heuristic had climbed from the heuristic at the origin past the bound;
-            # that climb scaled to the whole width estimates the distance.
-            var estimate = Int.max
-            if attempt.estimate >= 0:
-                # A checkpoint gave the round up, with its own projection.
-                estimate = attempt.estimate
-            elif attempt.reached > 0 and (attempt.reached < columns or heuristic.seeds > 0):
-                # A seeded round that crossed every column and still missed the end climbed past the
-                # bound in its last tile: the bound itself is the projection, and the retry aims its
-                # margin past it rather than doubling a bound that may be nearly enough.
-                estimate = min(estimate, origin + (bound - origin) * columns // attempt.reached)
-            if estimate != Int.max:
-                next_bound = max(bound + bound // 4, estimate + estimate // 8 + PROBE_MARGIN)
-                if heuristic.seeds > 0:
-                    # The origin's bound is certain; only the climb above it is estimated, and the
-                    # retry aims a quarter of that climb past it: half overshot the final bound by a
-                    # tenth or more on the long reads, widening the band that succeeds.
-                    next_bound = max(bound + SEED_SLACK, estimate + (estimate - origin) // 4 + PROBE_MARGIN)
-        if found < 0 and heuristic.seeds > 0 and attempt.reached * SEEDED_TRUST_SHARE < columns:
-            # A seeded round that died within its first columns projects from those alone, which on
-            # real reads hold their errors gathered at the start: its margin over the origin's bound
-            # grows `SEEDED_GROWTH` times instead, as A*PA2's grows, until a round gets far enough in
-            # for its death to say where the distance lies.
-            next_bound = origin + SEEDED_GROWTH * max(bound - origin, SEED_SLACK)
-        if not trusted and attempt.reached * SEEDED_TRUST_SHARE < columns:
-            # A round's estimate comes from where it stopped, which errors gathered at the start can set
-            # as far off as the first projection: at most doubling instead, unless the round crossed as
-            # much of the matrix as a seeded one must for its death to project (see `SEEDED_TRUST_SHARE`).
-            # Errors gathered at the end stop a round late and project short, which a doubling never
-            # caught either. Doubling regardless, 10 kbp pairs at 10% whose first projection disagreed
-            # spent 37% of their band on failed rounds, a round more than their deaths' projections needed.
-            next_bound = min(next_bound, 2 * bound)
-        threshold = min(next_bound, best)
+        threshold = retry_bound(attempt, bound, best, origin, columns, has_seeds, trusted)
 
 
 def band_start(profile: Profile, search: Probe, mut probe: Probe, mut trusted: Bool) -> SeedHeuristic:

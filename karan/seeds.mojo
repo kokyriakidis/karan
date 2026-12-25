@@ -163,6 +163,8 @@ comptime SEED_SLACK = 64
 
 comptime LOOKAHEAD_SEEDS = 14
 """Seeds a match's local pruning looks ahead, its own included: A*PA2-full's `p`."""
+comptime MAX_FRONTS = 8 * LOOKAHEAD_SEEDS + 3
+"""Upper bound on the diagonal-front buffer for local pruning (`4 * max_cost * LOOKAHEAD_SEEDS + 3`)."""
 
 
 comptime LAYER_SLOTS = 8
@@ -520,7 +522,7 @@ struct SeedHeuristic(Movable):
         var window_low = max(-self.rows, self.columns - self.rows - reach)
         var window_high = min(self.columns, self.columns - self.rows + reach)
         var leftmost = Leftmost(window_low, window_high)
-        var fronts = List[Int](length=4 * self.cost * LOOKAHEAD_SEEDS + 3, fill=0)
+        var fronts = Array[Int, MAX_FRONTS](fill=0)
         for seed in range(self.seeds - 1, -1, -1):
             var column = seed * self.length
             var potential = self.potential(column)
@@ -699,9 +701,9 @@ struct SeedHeuristic(Movable):
         # filter, its table slot fetched ahead, then the probes, their slots on their way. The table is
         # larger than a core's own cache on long pairs, and a probe that waited on its miss held up the next.
         comptime AHEAD = PrefetchOptions().for_read().high_locality()
-        var passed_rows = List[Int](length=EXACT_BATCH, fill=0)
-        var passed_codes = List[Int](length=EXACT_BATCH, fill=0)
-        var passed_slots = List[Int](length=EXACT_BATCH, fill=0)
+        var passed_rows = Array[Int, EXACT_BATCH](fill=0)
+        var passed_codes = Array[Int, EXACT_BATCH](fill=0)
+        var passed_slots = Array[Int, EXACT_BATCH](fill=0)
         var rows_ptr = passed_rows.unsafe_ptr()
         var codes_ptr = passed_codes.unsafe_ptr()
         var slots_ptr = passed_slots.unsafe_ptr()
@@ -855,7 +857,7 @@ struct SeedHeuristic(Movable):
         comptime K = INEXACT_LENGTH
         comptime CODE = (UInt64(1) << UInt64(ENTRY_BITS)) - 1
         comptime AHEAD = PrefetchOptions().for_read().high_locality()
-        var batch = List[Int32](length=4 * SCAN_BATCH, fill=0)
+        var batch = Array[Int32, 4 * SCAN_BATCH](fill=0)
         var bounds = batch.unsafe_ptr()
         # A left half needs half a seed after it.
         var end_row = self.rows - HALF + 1
@@ -1041,7 +1043,7 @@ struct SeedHeuristic(Movable):
         end_row: Int,
         match_cost: Int,
         leftmost: Leftmost,
-        mut fronts: List[Int],
+        mut fronts: Array[Int, MAX_FRONTS],
     ) -> Bool:
         """A*PA2's local pruning, its pre-pruning: whether a match can lower the cost of some path, so dropping
         it would not.
