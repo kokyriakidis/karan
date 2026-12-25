@@ -156,6 +156,49 @@ def scan_right_edge(
     return (least, reach)
 
 
+@always_inline
+def _prepare_band_tile[
+    free_start: Bool
+](
+    mut frontier: Frontier,
+    first_column: Int,
+    end_word: Int,
+    words: Int,
+    last: Int,
+    rows: Int,
+    bound: Int,
+    best: Int,
+    mut swept: Int,
+    mut top: Int,
+    mut anchor: Int,
+    mut score: Int,
+):
+    """Restarts words entering the band, advances the top word (when anchored), and computes the left-edge
+    last-row score when the tile reaches the pattern's bottom word."""
+    # Words left behind and now back in the band restart from `+1`, as if never swept.
+    for word in range(swept, end_word):
+        frontier.vertical_plus[word] = ALL_ONES
+        frontier.vertical_minus[word] = 0
+    swept = end_word
+    comptime if not free_start:
+        # A row more than `bound` above a column's diagonal scores more than `bound` there and on
+        # every column after, so the words wholly above row `first_column - bound` leave the band,
+        # their scores carried into the anchor. The top word then reads `+1` from above, the cost of
+        # a real path, as the global band's does: every score stays at least the true one, and one
+        # within the bound, whose optimal path stays inside the band, exact.
+        var tight = min(bound, best)
+        var new_top = min(max(top, (first_column - tight) // WORD_BITS), end_word - 1, last)
+        anchor += frontier.climb(top, new_top, rows)
+        top = new_top
+    if end_word == words:
+        # The last row's score at the left edge, read down it before the tile is swept, so it
+        # agrees with the words' state however long the row was out of the band: the top border,
+        # or the anchor at the band's top, every word between, and the last word to the pattern's
+        # last row.
+        score = (anchor if top > 0 else first_column) if not free_start else 0
+        score += frontier.climb(top, words, rows)
+
+
 def banded_last_row[
     free_start: Bool
 ](mut profile: Profile, mut frontier: Frontier, bound: Int, latest: Bool = False) -> Tuple[Int, Int, Int]:
@@ -216,28 +259,9 @@ def banded_last_row[
         var end_column = min(first_column + BAND_COLUMNS, columns)
         var end_word = min(ceildiv(min(reach + (end_column - first_column), rows), WORD_BITS), words)
         end_word = max(end_word, 1)
-        # Words left behind and now back in the band restart from `+1`, as if never swept.
-        for word in range(swept, end_word):
-            frontier.vertical_plus[word] = ALL_ONES
-            frontier.vertical_minus[word] = 0
-        swept = end_word
-        comptime if not free_start:
-            # A row more than `bound` above a column's diagonal scores more than `bound` there and on
-            # every column after, so the words wholly above row `first_column - bound` leave the band,
-            # their scores carried into the anchor. The top word then reads `+1` from above, the cost of
-            # a real path, as the global band's does: every score stays at least the true one, and one
-            # within the bound, whose optimal path stays inside the band, exact.
-            var tight = min(bound, best)
-            var new_top = min(max(top, (first_column - tight) // WORD_BITS), end_word - 1, last)
-            anchor += frontier.climb(top, new_top, rows)
-            top = new_top
-        if end_word == words:
-            # The last row's score at the left edge, read down it before the tile is swept, so it
-            # agrees with the words' state however long the row was out of the band: the top border,
-            # or the anchor at the band's top, every word between, and the last word to the pattern's
-            # last row.
-            score = (anchor if top > 0 else first_column) if not free_start else 0
-            score += frontier.climb(top, words, rows)
+        _prepare_band_tile[free_start](
+            frontier, first_column, end_word, words, last, rows, bound, best, swept, top, anchor, score
+        )
         var fast_end = min(end_word, last)
         if fast_end > top:
             sweep.words(profile.symbols(first_column, end_column), top, fast_end, first_column, end_column)

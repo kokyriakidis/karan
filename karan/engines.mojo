@@ -39,7 +39,7 @@ from .lanes import (
     lane_free_alignments,
 )
 from .modes import ANY_LENGTH, Alignment, Anchor, Band, Costs, Mode, Ties
-from .penalties import Penalties, penalties_of, rewarded_penalties
+from .penalties import ALIGNED, Penalties, penalties_of, rewarded_penalties
 from .probes import ENGINE, ENGINE_LANES, ENGINE_SCORED, ENGINE_SEARCH, SCORED_NS, SEARCH_NS
 from .scored import global_rewarded, local_alignment, rewarded_alignment
 from .search_space import SearchSpace
@@ -365,6 +365,104 @@ def rewarded_costs(costs: Costs, reward: Int) -> Costs:
     return out
 
 
+def _all_diagonal(moves: List[UInt8]) -> Bool:
+    """Whether every traceback move is a diagonal step (match or substitution, no indels)."""
+    comptime CHUNK = 32
+    var count = len(moves)
+    var ptr = moves.unsafe_ptr()
+    var index = 0
+    while index + CHUNK <= count:
+        if ptr.unsafe_offset(index).unsafe_load[width=CHUNK]().reduce_max() != UInt8(ALIGNED):
+            return False
+        index += CHUNK
+    while index < count:
+        if ptr[unsafe_offset=index] != UInt8(ALIGNED):
+            return False
+        index += 1
+    return True
+
+
+def _ksw_span_band(band: Band, n: Int, m: Int, ref_start: Int, query_start: Int, from_end: Bool) -> Tuple[Int, Int]:
+    """The band's diagonals as the span's own cells read them, `i - j` at reference letter `i` and query letter
+    `j` of the span: counted from the start of both sequences, or for an extension fixed at their ends, from
+    there (`Band.mirrored`)."""
+    if from_end:
+        return ((n - m) - band.high, (n - m) - band.low)
+    var shift = ref_start - query_start
+    return (band.low - shift, band.high - shift)
+
+
+def _ksw_try_walk(
+    first: ImmSpan[UInt8, _],
+    second: ImmSpan[UInt8, _],
+    costs: Costs,
+    low: Int,
+    high: Int,
+    span_cost: Int,
+    max_bytes: Int,
+    mut space: SearchSpace,
+    mut walked: Bool,
+) -> List[UInt64]:
+    """Attempts to walk a span globally under `Ties.KSW2`; sets `walked` and returns runs on exact match."""
+    walked = False
+    try:
+        var whole = least_costly(
+            first,
+            second,
+            costs,
+            Mode.GLOBAL,
+            Band(low, high),
+            Int.max,
+            Ties.KSW2,
+            True,
+            max_bytes // KEPT_BYTES,
+            space,
+            walked,
+            True,
+        )
+        if walked and aligned(whole) and whole.cost == span_cost:
+            if len(whole.runs) > 0:
+                var out = List[UInt64]()
+                swap(out, whole.runs)
+                return out^
+            return runs_of(whole.cigar)
+        walked = False
+    except:
+        walked = False
+    return List[UInt64]()
+
+
+def _ksw_merge_eqx(var written: List[UInt64]) -> List[UInt64]:
+    """Merges `=` and `X` runs into `M` runs for non-EQX CIGAR output."""
+    var merged = List[UInt64](capacity=len(written))
+    for r in written:
+        var letter = UInt8(r & 0xFF)
+        if letter == UInt8(ord("=")) or letter == UInt8(ord("X")):
+            letter = UInt8(ord("M"))
+        if len(merged) > 0 and UInt8(merged[len(merged) - 1] & 0xFF) == letter:
+            merged[len(merged) - 1] += r & ~UInt64(0xFF)
+        else:
+            merged.append((r & ~UInt64(0xFF)) | UInt64(letter))
+    return merged^
+
+
+def _ksw_runs_text(written: List[UInt64]) -> String:
+    """Formats CIGAR runs as text."""
+    var text = String()
+    for r in written:
+        text += String(Int(r >> 8))
+        text += chr(Int(r & 0xFF))
+    return text^
+
+
+def _ksw_cost_for_reward(written: List[UInt64], reward: Int, score: Int) -> Int:
+    var matches = 0
+    for r in written:
+        if UInt8(r & 0xFF) == UInt8(ord("=")):
+            matches += Int(r >> 8)
+    return reward * matches - score
+
+
 def ksw_rewrite(
     mut found: Alignment,
     reference: ImmSpan[UInt8, _],
@@ -385,77 +483,29 @@ def ksw_rewrite(
     the path it holds, left as it is where the cells to sweep would take more than `max_bytes`."""
     if found.reference_end <= found.reference_start and found.query_end <= found.query_start:
         return
-    var guide = found.runs.copy() if len(found.runs) > 0 else runs_of(found.cigar)
-    # The band's diagonals as the span's own cells read them, `i - j` at reference letter `i` and query letter
-    # `j` of the span: counted from the start of both sequences, or for an extension fixed at their ends, from
-    # there (`Band.mirrored`).
     var n = found.reference_end - found.reference_start
     var m = found.query_end - found.query_start
-    var low: Int
-    var high: Int
-    if from_end:
-        low = (n - m) - band.high
-        high = (n - m) - band.low
-    else:
-        var shift = found.reference_start - found.query_start
-        low = band.low - shift
-        high = band.high - shift
-    var first = reference[found.reference_start : found.reference_end]
-    var second = query[found.query_start : found.query_end]
     # The span's cost as `costs` price it: with a reward folded in, the reward's letters less twice the score.
     var span_cost = reward * (n + m) - 2 * found.score if reward > 0 else found.cost
-    var written = List[UInt64]()
+    if span_cost == 0:
+        return
+    var low, high = _ksw_span_band(band, n, m, found.reference_start, found.query_start, from_end)
+    var first = reference[found.reference_start : found.reference_end]
+    var second = query[found.query_start : found.query_end]
     var walked = False
-    try:
-        var whole = least_costly(
-            first,
-            second,
-            costs,
-            Mode.GLOBAL,
-            Band(low, high),
-            Int.max,
-            Ties.KSW2,
-            True,
-            max_bytes // KEPT_BYTES,
-            space,
-            walked,
-            True,
-        )
-        if walked and aligned(whole) and whole.cost == span_cost:
-            written = whole.runs.copy() if len(whole.runs) > 0 else runs_of(whole.cigar)
-        else:
-            walked = False
-    except:
-        walked = False
+    var written = _ksw_try_walk(first, second, costs, low, high, span_cost, max_bytes, space, walked)
     if not walked:
+        var guide = found.runs.copy() if len(found.runs) > 0 else runs_of(found.cigar)
         written = ksw_cigar(first, second, costs, Span(guide), space.ties, low, high, max_bytes=max_bytes)
     if reward > 0:
-        var matches = 0
-        for r in written:
-            if UInt8(r & 0xFF) == UInt8(ord("=")):
-                matches += Int(r >> 8)
-        found.cost = reward * matches - found.score
+        found.cost = _ksw_cost_for_reward(written, reward, found.score)
     if not eqx:
-        # `=` and `X` as one `M`.
-        var merged = List[UInt64](capacity=len(written))
-        for r in written:
-            var letter = UInt8(r & 0xFF)
-            if letter == UInt8(ord("=")) or letter == UInt8(ord("X")):
-                letter = UInt8(ord("M"))
-            if len(merged) > 0 and UInt8(merged[len(merged) - 1] & 0xFF) == letter:
-                merged[len(merged) - 1] += r & ~UInt64(0xFF)
-            else:
-                merged.append((r & ~UInt64(0xFF)) | UInt64(letter))
-        written = merged^
+        written = _ksw_merge_eqx(written^)
     if len(found.runs) > 0 or runs:
         found.runs = written^
         found.cigar = String()
     else:
-        var text = String()
-        for r in written:
-            text += String(Int(r >> 8))
-            text += chr(Int(r & 0xFF))
-        found.cigar = text^
+        found.cigar = _ksw_runs_text(written)
 
 
 def as_runs(mut found: Alignment):
@@ -492,6 +542,60 @@ def bits_serve(costs: Costs, mode: Mode, band: Band, max_cost: Int) -> Bool:
     return mode.reference_start >= ANY_LENGTH and (mode.reference_end >= ANY_LENGTH or mode.reference_end == 0)
 
 
+def _edit_least_costly(
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    costs: Costs,
+    ends: EndsFree,
+    ties: Ties,
+    rule: Ties,
+    eqx: Bool,
+    limit: Int,
+    mut space: SearchSpace,
+    mut walked: Bool,
+    runs: Bool,
+) raises AlignmentError -> Optional[Alignment]:
+    """Bit-parallel sweep path for `least_costly`; returns None when an unknown symbol falls back to wavefront."""
+    var columns = len(reference)
+    var rows = len(query)
+    try:
+        var scale = costs.unit_scale()
+        if ends.first_begin == 0 and ends.first_end == 0:
+            var whole = edit_cigar(reference, query, space.edit, eqx, rule, kept_bytes(limit), runs)
+            walked = rule == Ties.KSW2
+            var cost = whole.distance * scale
+            var whole_runs = whole.runs^
+            whole.runs = List[UInt64]()
+            return Alignment(cost, -cost, whole^.take_cigar(), 0, columns, 0, rows, whole_runs^)
+        var started = space.edit.tally.start()
+        var hit: EditHit
+        if ends.first_end == 0:
+            # A suffix: a prefix of both reversed, the rule's span mirrored, as `Ties.RIGHT` is `Ties.LEFT`
+            # over both reversed.
+            var query_back = reversed_list(query)
+            var reference_back = reversed_list(reference)
+            var mirrored = edit_search(
+                Span(query_back),
+                Span(reference_back),
+                True,
+                Ties.RIGHT if ties == Ties.LEFT else Ties.LEFT,
+            )
+            hit = EditHit(mirrored.distance, columns - mirrored.end, columns - mirrored.start)
+        else:
+            hit = edit_search(query, reference, ends.first_begin == 0, ties)
+        space.edit.tally.since(SEARCH_NS, started)
+        var found = edit_cigar(reference[hit.start : hit.end], query, space.edit, eqx, rule, kept_bytes(limit), runs)
+        walked = rule == Ties.KSW2
+        var cost = found.distance * scale
+        var found_runs = found.runs^
+        found.runs = List[UInt64]()
+        return Alignment(cost, -cost, found^.take_cigar(), hit.start, hit.end, 0, rows, found_runs^)
+    except error:
+        if error.kind != ErrorKind.UNKNOWN_SYMBOL:
+            raise error
+        return None
+
+
 def least_costly(
     reference: ImmSpan[UInt8, _],
     query: ImmSpan[UInt8, _],
@@ -518,43 +622,9 @@ def least_costly(
     var rows = len(query)
     var ends = EndsFree.of(mode, columns, rows)
     if swept_by_bits(costs, ends, band, max_cost, columns, rows):
-        try:
-            var scale = costs.unit_scale()
-            if ends.first_begin == 0 and ends.first_end == 0:
-                var whole = edit_cigar(reference, query, space.edit, eqx, rule, kept_bytes(limit), runs)
-                walked = rule == Ties.KSW2
-                var cost = whole.distance * scale
-                var whole_runs = whole.runs^
-                whole.runs = List[UInt64]()
-                return Alignment(cost, -cost, whole^.take_cigar(), 0, columns, 0, rows, whole_runs^)
-            var started = space.edit.tally.start()
-            var hit: EditHit
-            if ends.first_end == 0:
-                # A suffix: a prefix of both reversed, the rule's span mirrored, as `Ties.RIGHT` is `Ties.LEFT`
-                # over both reversed.
-                var query_back = reversed_list(query)
-                var reference_back = reversed_list(reference)
-                var mirrored = edit_search(
-                    Span(query_back),
-                    Span(reference_back),
-                    True,
-                    Ties.RIGHT if ties == Ties.LEFT else Ties.LEFT,
-                )
-                hit = EditHit(mirrored.distance, columns - mirrored.end, columns - mirrored.start)
-            else:
-                hit = edit_search(query, reference, ends.first_begin == 0, ties)
-            space.edit.tally.since(SEARCH_NS, started)
-            var found = edit_cigar(
-                reference[hit.start : hit.end], query, space.edit, eqx, rule, kept_bytes(limit), runs
-            )
-            walked = rule == Ties.KSW2
-            var cost = found.distance * scale
-            var found_runs = found.runs^
-            found.runs = List[UInt64]()
-            return Alignment(cost, -cost, found^.take_cigar(), hit.start, hit.end, 0, rows, found_runs^)
-        except error:
-            if error.kind != ErrorKind.UNKNOWN_SYMBOL:
-                raise error
+        var edit_found = _edit_least_costly(reference, query, costs, ends, ties, rule, eqx, limit, space, walked, runs)
+        if edit_found:
+            return edit_found.take()
     var started = space.edit.tally.start()
     var penalties = space.penalties_for(costs)
     if max_cost < 0:
@@ -972,22 +1042,43 @@ def spelled_from_lanes(
 ) -> Optional[Alignment]:
     """Spells a lane-settled pair's alignment and, when `ties == Ties.KSW2`, rewrites its CIGAR under KSW2's tie
     rule. Shared by Mojo batches and the C API."""
-    var spelled = alignment_from_lanes(reference, query, cost, moves^, span, penalties, eqx, limit)
-    if not spelled:
+    if ties != Ties.KSW2:
+        return alignment_from_lanes(reference, query, cost, moves^, span, penalties, eqx, limit)
+    var first_start = span[unsafe_offset=0]
+    var first_end = span[unsafe_offset=1]
+    var second_start = span[unsafe_offset=2]
+    var second_end = span[unsafe_offset=3]
+    var units = cost // penalties.scale
+    var n = first_end - first_start
+    var m = second_end - second_start
+    if 2 * (units + 1) * (n + m + 1) > limit:
         return None
-    var found = spelled.take()
-    if ties == Ties.KSW2:
-        ksw_rewrite(
-            found,
-            reference,
-            query,
-            rewarded_costs(costs, mode.match_score) if mode.is_scored() else costs,
-            eqx,
-            False,
-            space,
-            band,
-            mode.match_score if mode.is_scored() else 0,
-            mode.kind == Mode.EXTENSION and mode.anchor == Anchor.END,
-            limit * KEPT_BYTES,
-        )
-    return Optional(found^)
+    var first = reference[first_start:first_end]
+    var second = query[second_start:second_end]
+    if n <= 0 and m <= 0:
+        return Optional(Alignment(cost, -cost, String(), first_start, first_end, second_start, second_end))
+    # Proven-unique path: zero cost, or all diagonal moves strictly cheaper than the cheapest 1D + 1I indel pair.
+    if not mode.is_scored() and (
+        cost == 0 or (_all_diagonal(moves) and cost - costs.gap(1, True) < costs.gap(1, False))
+    ):
+        var cigar = cigar_of(first, second, moves^, units, penalties, eqx)
+        return Optional(Alignment(cost, -cost, cigar^, first_start, first_end, second_start, second_end))
+    var reward = mode.match_score if mode.is_scored() else 0
+    var effective_costs = rewarded_costs(costs, reward) if reward > 0 else costs
+    var from_end = mode.kind == Mode.EXTENSION and mode.anchor == Anchor.END
+    var max_bytes = limit * KEPT_BYTES
+    var low, high = _ksw_span_band(band, n, m, first_start, second_start, from_end)
+    var score = -cost
+    var span_cost = reward * (n + m) - 2 * score if reward > 0 else cost
+    var walked = False
+    var written = _ksw_try_walk(first, second, effective_costs, low, high, span_cost, max_bytes, space, walked)
+    if not walked:
+        var guide_cigar = cigar_of(first, second, moves^, units, penalties, eqx)
+        var guide = runs_of(guide_cigar)
+        written = ksw_cigar(first, second, effective_costs, Span(guide), space.ties, low, high, max_bytes=max_bytes)
+    var out_cost = _ksw_cost_for_reward(written, reward, score) if reward > 0 else cost
+    if not eqx:
+        written = _ksw_merge_eqx(written^)
+    return Optional(
+        Alignment(out_cost, score, _ksw_runs_text(written), first_start, first_end, second_start, second_end)
+    )

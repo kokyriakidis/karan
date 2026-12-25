@@ -919,6 +919,131 @@ def alignments(
     )
 
 
+def _score_sw_references(
+    references: List[String],
+    query: String,
+    ref_texts: StringTexts,
+    query_texts: SpanTexts,
+    costs: Costs,
+    mode: Mode,
+    workers: Int,
+    mut scores: List[Int],
+) raises AlignmentError:
+    """Scores every reference against `query` under Smith-Waterman, lanes first and parallel fallback."""
+    var count = len(references)
+    _ = penalties_of(costs)
+    var laned = local_scores_by_lane(query, references, costs, mode.match_score, workers)
+    var unsettled = List[Int]()
+    for index in range(count):
+        if laned[index]:
+            scores[index] = laned[index].value()
+        else:
+            unsettled.append(index)
+    var u_count = len(unsettled)
+    if u_count == 0:
+        return
+    if workers <= 1 or u_count == 1:
+        for index in unsettled:
+            scores[index] = score(references[index], query, costs, mode)
+        return
+    var u_ptr = unsettled.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var u_order = longest_first(u_count, IndexedTexts(ref_texts, u_ptr), query_texts, workers)
+    var u_order_ptr = u_order.unsafe_ptr()
+    var out = scores.unsafe_ptr()
+    var failed = List[Bool](length=u_count, fill=False)
+    var flags = failed.unsafe_ptr()
+    var taken = Atomic[Int64](0)
+    var u_workers = min(workers, u_count)
+
+    def sw_fallback(
+        slot: Int,
+    ) {
+        mut taken,
+        imm references,
+        imm query,
+        imm costs,
+        imm mode,
+        imm u_count,
+        imm u_workers,
+        imm u_ptr,
+        imm u_order_ptr,
+        imm out,
+        imm flags,
+    }:
+        var last = 0
+        while True:
+            var share = next_share(taken, u_count, u_workers, last)
+            if share[0] >= u_count:
+                return
+            for pos in range(share[0], share[1]):
+                var u_slot = u_order_ptr[unsafe_offset=pos]
+                var index = u_ptr[unsafe_offset=u_slot]
+                try:
+                    out[unsafe_offset=index] = score(references[index], query, costs, mode)
+                except:
+                    flags[unsafe_offset=u_slot] = True
+
+    spread(sw_fallback, u_workers, u_workers)
+    for u_slot in range(u_count):
+        if failed[u_slot]:
+            var index = unsettled[u_slot]
+            scores[index] = score(references[index], query, costs, mode)
+
+
+def _score_general_references(
+    references: List[String],
+    query: String,
+    ref_texts: StringTexts,
+    query_texts: SpanTexts,
+    costs: Costs,
+    mode: Mode,
+    workers: Int,
+    mut scores: List[Int],
+) raises AlignmentError:
+    """Scores every reference against `query` in parallel longest-first, retrying failures in order."""
+    var count = len(references)
+    var out = scores.unsafe_ptr()
+    var failed = List[Bool](length=count, fill=False)
+    var flags = failed.unsafe_ptr()
+    var score_order = longest_first(count, ref_texts, query_texts, workers)
+    var score_order_ptr = score_order.unsafe_ptr()
+    var taken = Atomic[Int64](0)
+    var s_workers = min(workers, count)
+
+    def work(
+        slot: Int,
+    ) {
+        mut taken,
+        imm references,
+        imm query,
+        imm costs,
+        imm mode,
+        imm count,
+        imm s_workers,
+        imm score_order_ptr,
+        imm out,
+        imm flags,
+    }:
+        """Scores the next unclaimed references against the query longest-first until none is left,
+        flagging any that raised."""
+        var last = 0
+        while True:
+            var share = next_share(taken, count, s_workers, last)
+            if share[0] >= count:
+                return
+            for pos in range(share[0], share[1]):
+                var index = score_order_ptr[unsafe_offset=pos]
+                try:
+                    out[unsafe_offset=index] = score(references[index], query, costs, mode)
+                except:
+                    flags[unsafe_offset=index] = True
+
+    spread(work, s_workers, s_workers)
+    for index in range(count):
+        if failed[index]:
+            scores[index] = score(references[index], query, costs, mode)
+
+
 def _score_references(
     references: List[String],
     query: String,
@@ -933,62 +1058,7 @@ def _score_references(
     var count = len(references)
     var scores = List[Int](length=count, fill=Int.min)
     if mode.kind == Mode.SMITH_WATERMAN and mode.match_score > 0:
-        _ = penalties_of(costs)
-        var laned = local_scores_by_lane(query, references, costs, mode.match_score, workers)
-        var unsettled = List[Int]()
-        for index in range(count):
-            if laned[index]:
-                scores[index] = laned[index].value()
-            else:
-                unsettled.append(index)
-        var u_count = len(unsettled)
-        if u_count > 0:
-            if workers <= 1 or u_count == 1:
-                for index in unsettled:
-                    scores[index] = score(references[index], query, costs, mode)
-            else:
-                var u_ptr = unsettled.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
-                var u_order = longest_first(u_count, IndexedTexts(ref_texts, u_ptr), query_texts, workers)
-                var u_order_ptr = u_order.unsafe_ptr()
-                var out = scores.unsafe_ptr()
-                var failed = List[Bool](length=u_count, fill=False)
-                var flags = failed.unsafe_ptr()
-                var taken = Atomic[Int64](0)
-                var u_workers = min(workers, u_count)
-
-                def sw_fallback(
-                    slot: Int,
-                ) {
-                    mut taken,
-                    imm references,
-                    imm query,
-                    imm costs,
-                    imm mode,
-                    imm u_count,
-                    imm u_workers,
-                    imm u_ptr,
-                    imm u_order_ptr,
-                    imm out,
-                    imm flags,
-                }:
-                    var last = 0
-                    while True:
-                        var share = next_share(taken, u_count, u_workers, last)
-                        if share[0] >= u_count:
-                            return
-                        for pos in range(share[0], share[1]):
-                            var u_slot = u_order_ptr[unsafe_offset=pos]
-                            var index = u_ptr[unsafe_offset=u_slot]
-                            try:
-                                out[unsafe_offset=index] = score(references[index], query, costs, mode)
-                            except:
-                                flags[unsafe_offset=u_slot] = True
-
-                spread(sw_fallback, u_workers, u_workers)
-                for u_slot in range(u_count):
-                    if failed[u_slot]:
-                        var index = unsettled[u_slot]
-                        scores[index] = score(references[index], query, costs, mode)
+        _score_sw_references(references, query, ref_texts, query_texts, costs, mode, workers, scores)
     elif not mode.is_scored():
         var found = capped_distances_texts(
             count,
@@ -1004,46 +1074,7 @@ def _score_references(
             if found[index]:
                 scores[index] = -found[index].value()
     elif count > 0:
-        var out = scores.unsafe_ptr()
-        var failed = List[Bool](length=count, fill=False)
-        var flags = failed.unsafe_ptr()
-        var score_order = longest_first(count, ref_texts, query_texts, workers)
-        var score_order_ptr = score_order.unsafe_ptr()
-        var taken = Atomic[Int64](0)
-        var s_workers = min(workers, count)
-
-        def work(
-            slot: Int,
-        ) {
-            mut taken,
-            imm references,
-            imm query,
-            imm costs,
-            imm mode,
-            imm count,
-            imm s_workers,
-            imm score_order_ptr,
-            imm out,
-            imm flags,
-        }:
-            """Scores the next unclaimed references against the query longest-first until none is left,
-            flagging any that raised."""
-            var last = 0
-            while True:
-                var share = next_share(taken, count, s_workers, last)
-                if share[0] >= count:
-                    return
-                for pos in range(share[0], share[1]):
-                    var index = score_order_ptr[unsafe_offset=pos]
-                    try:
-                        out[unsafe_offset=index] = score(references[index], query, costs, mode)
-                    except:
-                        flags[unsafe_offset=index] = True
-
-        spread(work, s_workers, s_workers)
-        for index in range(count):
-            if failed[index]:
-                scores[index] = score(references[index], query, costs, mode)
+        _score_general_references(references, query, ref_texts, query_texts, costs, mode, workers, scores)
     return scores^
 
 

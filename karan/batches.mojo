@@ -362,34 +362,83 @@ def _finalize_alignments(
             raise outside(band)
 
 
-def capped_alignments(
+def _direct_alignments(
+    pairs: Int,
     references: List[String],
     queries: List[String],
+    reference_texts: StringTexts,
+    query_texts: StringTexts,
+    mut results: List[Optional[Alignment]],
+    mut failed: List[Bool],
     costs: Costs,
     mode: Mode,
     band: Band,
     max_cost: Int,
     ties: Ties,
     eqx: Bool,
-    threads: Optional[Int],
     limit: Int,
-    raise_outside: Bool = False,
-) raises AlignmentError -> List[Optional[Alignment]]:
-    """Every pair's `aligned_within`, on every thread asked for, longest first. With `raise_outside`, the
-    uncapped `alignments`', a pair no alignment inside `band` fits raises as a failed pair does, in the batch's
-    order; else it is None, whatever the cap."""
-    var pairs = pair_count(references, queries)
-    var results = List[Optional[Alignment]](capacity=pairs)
-    for _ in range(pairs):
-        results.append(None)
-    if pairs == 0:
-        return results^
-    var workers = thread_count(threads.or_else(1), pairs)
+    workers: Int,
+):
+    """Runs every pair directly through `aligned_within` without allocating lane buffers."""
     var out = results.unsafe_ptr()
-    var failed = List[Bool](length=pairs, fill=False)
     var flags = failed.unsafe_ptr()
-    # The lanes first (see `alignments_in_lanes`); every other pair, and every pair of a mode that scores, one at
-    # a time.
+
+    def align_direct(
+        index: Int, mut space: SearchSpace
+    ) {
+        imm references,
+        imm queries,
+        imm out,
+        imm flags,
+        imm costs,
+        imm mode,
+        imm band,
+        imm max_cost,
+        imm ties,
+        imm eqx,
+        imm limit,
+    }:
+        try:
+            out[unsafe_offset=index] = optional(
+                aligned_within(
+                    references[index].as_bytes(),
+                    queries[index].as_bytes(),
+                    costs,
+                    mode,
+                    band,
+                    max_cost,
+                    ties,
+                    eqx,
+                    limit,
+                    space,
+                )
+            )
+        except:
+            flags[unsafe_offset=index] = True
+
+    each_pair(align_direct, longest_first(pairs, reference_texts, query_texts, workers), workers)
+
+
+def _laned_alignments(
+    pairs: Int,
+    references: List[String],
+    queries: List[String],
+    reference_texts: StringTexts,
+    query_texts: StringTexts,
+    mut results: List[Optional[Alignment]],
+    mut failed: List[Bool],
+    costs: Costs,
+    mode: Mode,
+    band: Band,
+    max_cost: Int,
+    ties: Ties,
+    eqx: Bool,
+    limit: Int,
+    workers: Int,
+):
+    """Runs the lane sweep first, then spells settled pairs and aligns any remaining ones."""
+    var out = results.unsafe_ptr()
+    var flags = failed.unsafe_ptr()
     var settled = List[Bool](length=pairs, fill=False)
     var settled_ptr = settled.unsafe_ptr()
     var laned = List[Optional[Int]](length=pairs, fill=None)
@@ -400,29 +449,22 @@ def capped_alignments(
     var path_ptr = paths.unsafe_ptr()
     var spans = List[Int](length=4 * pairs, fill=0)
     var span_ptr = spans.unsafe_ptr()
-    var reference_texts = StringTexts.of(references)
-    var query_texts = StringTexts.of(queries)
-    # A global alignment by `KSW2`'s ties skips the lanes: its own search walks them, where the lanes' `LEFT` path
-    # written again by KSW2's rule (`ksw_rewrite`) took 4 to 21 times as long on 100 to 768 bp pairs at 1 to 15%.
-    # Other modes write their span again either way, and the lanes find it faster.
-    var penalties: Optional[Penalties] = None
-    if ties != Ties.KSW2 or not mode.is_global():
-        penalties = alignments_in_lanes(
-            pairs,
-            reference_texts,
-            query_texts,
-            costs,
-            mode,
-            band,
-            max_cost,
-            Ties.LEFT if ties == Ties.KSW2 else ties,
-            workers,
-            limit,
-            laned_ptr,
-            path_ptr,
-            span_ptr,
-            settled_ptr,
-        )
+    var penalties = alignments_in_lanes(
+        pairs,
+        reference_texts,
+        query_texts,
+        costs,
+        mode,
+        band,
+        max_cost,
+        Ties.LEFT if ties == Ties.KSW2 else ties,
+        workers,
+        limit,
+        laned_ptr,
+        path_ptr,
+        span_ptr,
+        settled_ptr,
+    )
 
     def alignment_one(
         index: Int, mut space: SearchSpace
@@ -466,6 +508,73 @@ def capped_alignments(
         )
 
     each_pair(alignment_one, longest_first(pairs, reference_texts, query_texts, workers), workers)
+
+
+def capped_alignments(
+    references: List[String],
+    queries: List[String],
+    costs: Costs,
+    mode: Mode,
+    band: Band,
+    max_cost: Int,
+    ties: Ties,
+    eqx: Bool,
+    threads: Optional[Int],
+    limit: Int,
+    raise_outside: Bool = False,
+) raises AlignmentError -> List[Optional[Alignment]]:
+    """Every pair's `aligned_within`, on every thread asked for, longest first. With `raise_outside`, the
+    uncapped `alignments`', a pair no alignment inside `band` fits raises as a failed pair does, in the batch's
+    order; else it is None, whatever the cap."""
+    var pairs = pair_count(references, queries)
+    var results = List[Optional[Alignment]](capacity=pairs)
+    for _ in range(pairs):
+        results.append(None)
+    if pairs == 0:
+        return results^
+    var workers = thread_count(threads.or_else(1), pairs)
+    var failed = List[Bool](length=pairs, fill=False)
+    var reference_texts = StringTexts.of(references)
+    var query_texts = StringTexts.of(queries)
+    # A global alignment by `KSW2`'s ties skips the lanes and their buffers: its own search walks them, where the
+    # lanes' `LEFT` path written again by KSW2's rule (`ksw_rewrite`) took 4 to 21 times as long on 100 to 768 bp
+    # pairs at 1 to 15%. Other modes write their span again either way, and the lanes find it faster.
+    if ties == Ties.KSW2 and mode.is_global():
+        _direct_alignments(
+            pairs,
+            references,
+            queries,
+            reference_texts,
+            query_texts,
+            results,
+            failed,
+            costs,
+            mode,
+            band,
+            max_cost,
+            ties,
+            eqx,
+            limit,
+            workers,
+        )
+    else:
+        _laned_alignments(
+            pairs,
+            references,
+            queries,
+            reference_texts,
+            query_texts,
+            results,
+            failed,
+            costs,
+            mode,
+            band,
+            max_cost,
+            ties,
+            eqx,
+            limit,
+            workers,
+        )
     _finalize_alignments(
         pairs, references, queries, results, failed, costs, mode, band, max_cost, ties, eqx, limit, raise_outside
     )

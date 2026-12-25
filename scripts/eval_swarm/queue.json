@@ -933,6 +933,187 @@
         }
       ],
       "submitted_at": "2026-12-25T22:34:18+00:00"
+    },
+    {
+      "id": "r4-1",
+      "title": "Exact upper-bound short-circuit in _fenwick_dp and decompose seeded_align_impl",
+      "category": "memory-perf",
+      "pattern": "exact-upper-bound",
+      "target_files": [
+        "karan/seeded.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_seeded test_redteam test_determinism"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w14-seeded-ub",
+      "created_at": "2026-12-25T22:44:42+00:00",
+      "updated_at": "2026-12-25T22:50:40+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:50:35+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_seeded test_redteam test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_seeded  [ 11.883 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_redteam  [ 335.538 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_determinism  [ 10158.539 ] 13 tests run: 13 passed , 0 failed , 0 skipped \nTotal wall time: 36s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added exact mathematical upper-bound short-circuit in _fenwick_dp (probing j=i-1 against ceiling=prefix_max_dp+ai.span to skip Fenwick+remaining local window on exact ceiling hit, skipping Fenwick when f_ub cannot match cand1 or beat ai.span while preserving exact Fenwick-before-local tie-breaking, and breaking local loop on ceiling hit), extracted @always_inline _local_cand/_fenwick_query, and decomposed seeded_align_impl (186->44 LOC) into _extend_infix_ends (15 LOC), _emit_overhang (61 LOC), and _emit_seeded_body (105 LOC). Max function LOC in karan/seeded.mojo: 105 (all <=115). Formatted with mojo format -l 120. Exactness check vs original un-short-circuited DP: 307/307 cases (26,529 anchors) matched bit-for-bit on dp[], pred[], best_last (incl. exact Fenwick==local tie, infix f_pen tie, span boundary, unpacked >2Gbp path, and 300 randomized SV/collinear/overlapping/infix cases). test_seeded built & passed with -D ASSERT=all -Werror (0 warnings, 10/10). tests/run.sh: test_seeded 10/10, test_redteam 11/11, test_determinism 13/13. bench_suite.py --rounds 3 vs r4_baseline.json: seeded_global_1mb_1t 0.875->0.176 ms (4.97x), seeded_reuse_1mb_10x 8.756->1.535 ms (5.70x), peak_rss_mb 73.00->72.52.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:50:40+00:00"
+    },
+    {
+      "id": "r4-2",
+      "title": "Zero-waste ksw_rewrite/spelled_from_lanes, skip dead KSW2 lane allocs, decompose least_costly/_score_references",
+      "category": "memory-perf",
+      "pattern": "deferred-work",
+      "target_files": [
+        "karan/engines.mojo",
+        "karan/batches.mojo",
+        "karan/api.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_determinism test_redteam"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w14-engines-zero-waste",
+      "created_at": "2026-12-25T22:44:42+00:00",
+      "updated_at": "2026-12-25T22:52:56+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:52:49+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_determinism test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10034.437 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9201.194 ] 13 tests run: 13 passed , 0 failed , 0 skipped \nok    test_redteam  [ 283.946 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 15s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Zero-waste ksw_rewrite (span_cost==0 fast path, deferred guide construction into fallback, swap instead of copy), spelled_from_lanes (unique-path fast path for cost==0 or all-diagonal with cost-gap(1,T)<gap(1,F), skips throwaway LEFT CIGAR on non-unique KSW2), skipped dead lane buffer allocs in capped_alignments for KSW2 global (~1.46 MB/20k batch), decomposed least_costly/capped_alignments/_score_references. Max LOC: engines 93, batches 89, api 112. All tests pass with -Werror (0 warnings): alignment 106/106, determinism 13/13, redteam 11/11, ksw_ties 8/8, test-wfa 10x305/305, C API shared-lib OK, 8/8 targeted KSW2 parity checks. Bench vs r4_baseline: batch_infix_aln_4k_1t 32.510->31.805 ms (1.02x), batch_infix_aln_4k_18t 7.510->7.213 ms (1.04x), batch_affine_aln_20k_1t 46.114->47.478 ms (0.97x), batch_affine_aln_20k_18t 5.667->5.828 ms (0.97x), batch_infix_aln_4k_right_18t 6.831->6.978 ms (0.98x), peak_rss_mb 73.00->73.25 MB.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:52:56+00:00"
+    },
+    {
+      "id": "r4-3",
+      "title": "Tiered GPU myers_kernel[4/16/64], host pack floor, decompose device_edit/gotoh/edit_search",
+      "category": "memory-perf",
+      "pattern": "gpu-register-tiering",
+      "target_files": [
+        "karan/device_edit.mojo",
+        "karan/gotoh.mojo",
+        "karan/edit_search.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_determinism test_redteam"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w14-gpu-myers-gotoh",
+      "created_at": "2026-12-25T22:44:42+00:00",
+      "updated_at": "2026-12-25T22:55:05+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:54:54+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_determinism test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9786.154 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 8967.723 ] 13 tests run: 13 passed , 0 failed , 0 skipped \nok    test_redteam  [ 291.463 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 46s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Tiered GPU myers_kernel[4/16/64] sized by max_words (tracked in offset prefix-sum loop); host packing workers calibrated to max(min(max(threads,1),pairs//2048),1) with inline single-thread loops; fixed Metal write-combined host-buffer RMW stall in fill_pair via cached accumulation and streaming write-only stores (gpu_edit_20k_warm 31.075ms -> 8.729ms, 3.56x faster); decomposed device_edit_distances (max 79 LOC), gotoh linear_path/_split_level_parallel (max 100 LOC), edit_search banded_last_row (max 98 LOC) with zero warnings and zero regressions; test_alignment (106/106), test_determinism (13/13), test_redteam (11/11), and all 3 GPU tiers (4/16/64, inline & parallel, 4096bp) passed.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:55:05+00:00"
+    },
+    {
+      "id": "r4-4",
+      "title": "Decompose chaining.chain_rmq_into, long_align.align, long_align.chain_seeds",
+      "category": "architecture",
+      "pattern": "decompose-large-fn",
+      "target_files": [
+        "karan/chaining.mojo",
+        "karan/long_align.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_long test_ksw2 test_ksw_ties"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T22:44:42+00:00",
+      "updated_at": "2026-12-25T22:44:42+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "r4-5",
+      "title": "Decompose GPU band_groups and score_groups kernels and dispatchers",
+      "category": "architecture",
+      "pattern": "decompose-large-fn",
+      "target_files": [
+        "karan/band_groups.mojo",
+        "karan/score_groups.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_determinism"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T22:44:42+00:00",
+      "updated_at": "2026-12-25T22:44:42+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "r4-6",
+      "title": "Decompose GPU device_align and ksw2_gpu kernels",
+      "category": "architecture",
+      "pattern": "decompose-large-fn",
+      "target_files": [
+        "karan/device_align.mojo",
+        "karan/ksw2_gpu.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_ksw2 test_determinism"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T22:44:42+00:00",
+      "updated_at": "2026-12-25T22:44:42+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "r4-7",
+      "title": "Fenwick brute-force oracle, ksw_rewrite unique-path torture, GPU Myers tier parity tests",
+      "category": "validation",
+      "pattern": "adversarial-coverage",
+      "target_files": [
+        "tests/test_seeded.mojo",
+        "tests/test_redteam.mojo",
+        "tests/test_determinism.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T22:44:42+00:00",
+      "updated_at": "2026-12-25T22:44:42+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
     }
   ]
 }

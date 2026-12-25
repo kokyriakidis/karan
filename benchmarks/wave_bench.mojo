@@ -1,6 +1,7 @@
 """Focused micro-benchmark suite for Wave 1..4 tracking (single-pair, batch 1T/18T, Scoring, seeded)."""
 
 from std.time import perf_counter_ns
+from max.gpu.host import DeviceContext
 from karan import (
     Aligner,
     Costs,
@@ -19,6 +20,8 @@ from karan import (
     scores,
     search,
 )
+from karan.common import DeviceScope
+from karan.device_edit import device_edit_distances
 from karan.gotoh import AffineGapCosts
 from karan.ksw2 import KswBuffers, KswResult, ksw_extd2
 from karan.long_fill import KSW_L, KSW_W, gen_mat
@@ -367,3 +370,18 @@ def main() raises:
     var sls = score(sc_r, sc_q, scoring, Mode.local(), placement=Placement.on_cpu(1))
     t1 = perf_counter_ns()
     emit("scoring_local_score_3k_1t", Float64(t1 - t0) * 1e-6, sls)
+
+    # 16. Warm Metal GPU benchmarks (when accelerator is present)
+    if DeviceContext.number_of_devices() > 0:
+        var gpu_scope = DeviceScope(0)
+        var gw_e = device_edit_distances(gpu_scope, s_refs, s_qrys, 18)
+        t0 = perf_counter_ns()
+        var g_e = device_edit_distances(gpu_scope, s_refs, s_qrys, 18)
+        t1 = perf_counter_ns()
+        emit("gpu_edit_20k_warm", Float64(t1 - t0) * 1e-6, g_e[0] + (gw_e[0] - gw_e[0]))
+
+        var gw_l = scores(i_refs, i_qrys, sc_dna, Mode.local(), placement=Placement.on_gpu(0, 18))
+        t0 = perf_counter_ns()
+        var g_l = scores(i_refs, i_qrys, sc_dna, Mode.local(), placement=Placement.on_gpu(0, 18))
+        t1 = perf_counter_ns()
+        emit("gpu_local_4k_warm", Float64(t1 - t0) * 1e-6, g_l[0] + (gw_l[0] - gw_l[0]))
