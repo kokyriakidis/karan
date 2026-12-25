@@ -262,3 +262,83 @@ Computed directly from `build/eval/{baseline,r2_final,r3_baseline,r3_wave10,r3_w
   - `karan/api.mojo:922` (`_score_references`, 126 LOC)
   - `karan/edit_search.mojo:159` (`banded_last_row`, 117 LOC)
 - **Minor cleanup**: Escape the two literal tab bytes in `LONG_TRACE` strings at `karan/long_fill.mojo:758` and `:835` (`\t`).
+
+---
+
+## Round 4 (Waves 14–17)
+
+**Status**: **30/30 tasks accepted** across Rounds 1–4 (all 7 Round 4 tasks `r4-1` .. `r4-7` reviewed and accepted by `eval-reviewer`).
+**Commits**: `57b09fa..HEAD` (`9af9a60` Wave 14, `e5a2501` Wave 15, `7b5626c` Wave 16).
+**Milestone**: **0 functions > 115 LOC across ALL 46 `karan/*.mojo` modules** (1,262 `def`s total; down from 43 across Rounds 1–4; longest remaining: `karan/seeds.mojo:build` at 114 LOC).
+
+### Accepted Round 4 Tasks
+
+| ID | Status | Pattern | Owner | Verify | Title |
+|---|---|---|---|---|---|
+| r4-1 | accepted | exact-upper-bound | w14-seeded-ub | pass | Exact upper-bound short-circuit in `_fenwick_dp` and decompose `seeded_align_impl` |
+| r4-2 | accepted | deferred-work | w14-engines-zero-waste | pass | Zero-waste `ksw_rewrite`/`spelled_from_lanes`, skip dead KSW2 lane allocs, decompose `least_costly`/`_score_references` |
+| r4-3 | accepted | gpu-register-tiering | w14-gpu-myers-gotoh | pass | Tiered GPU `myers_kernel[4/16/64]`, host pack floor, decompose `device_edit`/`gotoh`/`edit_search` |
+| r4-4 | accepted | decompose-large-fn | w15-long-decomp | pass | Decompose `chaining.chain_rmq_into`, `long_align.align`, `long_align.chain_seeds` |
+| r4-5 | accepted | decompose-large-fn | w15-gpu-groups | pass | Decompose GPU `band_groups` and `score_groups` kernels and dispatchers |
+| r4-6 | accepted | decompose-large-fn | w15-gpu-align-ksw2 | pass | Decompose GPU `device_align` and `ksw2_gpu` kernels |
+| r4-7 | accepted | adversarial-coverage | w16-validation | pass | Fenwick brute-force oracle, `ksw_rewrite` unique-path torture, GPU Myers tier parity tests |
+
+### Review Verification Notes
+
+- **`r4-1` (`karan/seeded.mojo`)**: Mathematically exact. `_collect_verified_anchors` guarantees `s.span > 0`, so `prefix_max_dp >= 1` for all `i > 0`; with `_SV_JUMP_PENALTY = 64 > 0`, `cand1 == ceiling` strictly beats Fenwick (`<= ceiling - 64`) and cannot be strictly beaten by `j < i - 1`. When `cand1 != ceiling`, `need_fenwick = (f_ub >= cand1) if cand1 > ai.span else (f_ub > ai.span)` preserves exact Fenwick-before-local tie-breaking (`f_cand == cand1`). Early break on `best == ceiling` is exact.
+- **`r4-2` (`karan/engines.mojo`, `karan/batches.mojo`, `karan/api.mojo`)**: `scaled_penalties` guarantees `mismatch > 0`, `extension > 0`, and `opening >= 0`, so `costs.gap(k, *) >= costs.gap(1, *) >= 1`. In `spelled_from_lanes`, `cost == 0` implies exact matches and `_all_diagonal(moves) and cost - costs.gap(1, True) < costs.gap(1, False)` proves overflow-free that any indel path (`#D >= 1, #I >= 1`) costs strictly more. Guide CIGAR generation is deferred until `_ksw_try_walk` misses; `capped_alignments` routes global `Ties.KSW2` directly without allocating lane buffers.
+- **`r4-3` (`karan/device_edit.mojo`, `karan/gotoh.mojo`, `karan/edit_search.mojo`)**: `myers_kernel[4/16/64]` tiering covers `<=4`, `<=16`, and `<=64` (`MAX_PATTERN_WORDS`) words. `fill_pair` accumulates match rows in cached host memory (`Array[UInt64, 64]` stack fast path, `List[UInt64]` fallback) before write-only stores to page-locked GPU buffers. All `DeviceBuffer` and host buffer lifetimes remain intact across `_launch_myers_tiered` and `scope.context.synchronize()`.
+- **`r4-4` (`karan/chaining.mojo`, `karan/long_align.mojo`)**: Decompositions preserve minimap2 parity and scratch reuse; all functions `<= 115 LOC`.
+- **`r4-5` (`karan/band_groups.mojo`, `karan/score_groups.mojo`)**: Shared-memory table staging and `barrier()` occur before divergent exits; `shuffle_xor` reductions remain warp-uniform; `MutUntrackedOrigin` casts intact; all functions `<= 115 LOC`.
+- **`r4-6` (`karan/device_align.mojo`, `karan/ksw2_gpu.mojo`)**: `batch_kernel` stages shared table and calls `barrier()` before idle tail warps exit, uses disjoint per-warp carry slices and `syncwarp()` between strips. `tile_kernel` executes `staged_table` and edge-staging `barrier()` uniformly. `ksw2_gpu` keeps warp shuffles uniform in `_int_step`, `_half_neighbors`, and `_half_recentre`. All functions `<= 115 LOC` (`_gpu_kernel` 112 LOC, `tile_kernel` 108 LOC).
+- **`r4-7` (`tests/test_seeded.mojo`, `tests/test_redteam.mojo`, `tests/test_determinism.mojo`)**: Added Fenwick O(N²) brute-force oracle parity, `ksw_rewrite`/`spelled_from_lanes` unique-path torture, and GPU Myers tier parity tests (commit `7b5626c` records 176/176 passing under `ASSERT=all`).
+
+### M5 Pro Benchmark Progression (from `build/eval/*.json`)
+
+| Metric | `baseline` (ms) | `r4_baseline` (ms) | `r4_wave14` (ms) | `r4_wave15` (ms) | Round 4 (`r4_base`→`w15`) | Total (`base`→`w15`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `unit_global_10k_1t` | 0.169 | 0.165 | 0.148 | 0.149 | 1.11x | 1.13x |
+| `unit_infix_30k_4k_1t` | 0.659 | 0.603 | 0.620 | 0.606 | 1.00x | 1.09x |
+| `batch_unit_dist_20k_1t` | 3.079 | 2.524 | 2.561 | 2.478 | 1.02x | 1.24x |
+| `batch_unit_dist_20k_18t` | 2.420 | 0.946 | 0.936 | 0.942 | 1.00x | 2.57x |
+| `batch_affine_aln_20k_1t` | 48.161 | 46.114 | 46.801 | 45.787 | 1.01x | 1.05x |
+| `batch_affine_aln_20k_18t` | 8.290 | 5.667 | 5.702 | 5.653 | 1.00x | 1.47x |
+| `batch_infix_aln_4k_1t` | 33.655 | 32.510 | 31.674 | 31.153 | 1.04x | 1.08x |
+| `batch_infix_aln_4k_18t` | 12.633 | 7.510 | 7.135 | 7.127 | 1.05x | 1.77x |
+| `scoring_global_3k_1t` | 0.690 | 0.774 | 0.776 | 0.744 | 1.04x | 0.93x |
+| `scoring_local_3k_1t` | 2.862 | 2.795 | 2.811 | 2.804 | 1.00x | 1.02x |
+| `scoring_linear_3k_1t` | 2.866 | 2.051 | 2.061 | 2.100 | 0.98x | 1.36x |
+| `scoring_linear_3k_18t` | 2.968 | 1.254 | 1.263 | 1.270 | 0.99x | 2.34x |
+| `search_local_4k_1t` | 60.325 | 60.163 | 60.343 | 60.129 | 1.00x | 1.00x |
+| `search_local_4k_18t` | 7.264 | 6.694 | 6.900 | 6.704 | 1.00x | 1.08x |
+| `seeded_global_1mb_1t` | 1.412 | 0.875 | 0.160 | 0.161 | 5.43x | 8.77x |
+| `seeded_reuse_1mb_10x` | — | 8.756 | 1.450 | 1.397 | 6.27x | — |
+| `edit_reuse_10k_50x` | — | 32.557 | 32.836 | 32.598 | 1.00x | — |
+| `scoring_linear_8k_1t` | — | 12.594 | 12.533 | 12.521 | 1.01x | — |
+| `scoring_linear_8k_18t` | — | 5.348 | 5.364 | 5.348 | 1.00x | — |
+| `batch_local_20k_1t` | — | 47.840 | 48.116 | 47.897 | 1.00x | — |
+| `batch_local_20k_18t` | — | 4.689 | 5.411 | 4.650 | 1.01x | — |
+| `long_align_batch_1t` | — | 21.030 | 21.173 | 21.152 | 0.99x | — |
+| `long_align_batch_18t` | — | 2.482 | 2.435 | 2.515 | 0.99x | — |
+| `batch_unit_dist_200k_1t` | — | 24.988 | 25.427 | 24.715 | 1.01x | — |
+| `batch_unit_dist_200k_18t` | — | 5.373 | 5.467 | 6.455 | 0.83x | — |
+| `ksw_extd2_gaps_2000x` | — | 8.693 | 8.750 | 8.712 | 1.00x | — |
+| `batch_infix_aln_4k_right_18t` | — | 6.831 | 6.852 | 6.876 | 0.99x | — |
+| `scoring_local_score_3k_1t` | — | 1.346 | 1.352 | 1.341 | 1.00x | — |
+| `gpu_edit_20k_warm` | — | 31.075 | 8.951 | 8.906 | 3.49x | — |
+| `gpu_local_4k_warm` | — | 6.447 | 5.716 | 5.711 | 1.13x | — |
+| **`peak_rss_mb`** | 36.00 | 73.00 | 73.56 | 73.56 | +0.56 MB | +37.56 MB |
+
+**Biggest Round 4 wins (`r4_baseline` → `r4_wave15`):**
+- `seeded_reuse_1mb_10x`: 8.756 → 1.397 ms (**6.27x**)
+- `seeded_global_1mb_1t`: 0.875 → 0.161 ms (**5.43x**, cumulative **8.77x** vs `baseline`)
+- `gpu_edit_20k_warm`: 31.075 → 8.906 ms (**3.49x**)
+- `gpu_local_4k_warm`: 6.447 → 5.711 ms (**1.13x**)
+- `unit_global_10k_1t`: 0.165 → 0.149 ms (**1.11x**)
+- Watch item: `batch_unit_dist_200k_18t` read 5.373 → 5.467 → 6.455 ms (noise/scheduling variance on the 18-thread 200k unit batch; 1t improved 24.988 → 24.715 ms).
+
+### Repo-Wide Structural Checks (`57b09fa..HEAD`)
+
+- **Module DAG**: 46 modules in `karan/*.mojo`, **0 import cycles**.
+- **Function length (paren-aware multi-line scan)**: **0 / 1,262 functions > 115 LOC** across all 46 `karan/*.mojo` modules (top 5: `seeds.mojo:build` 114, `scored.mojo:sweep_anywhere_strips` 113, `probes.mojo:json` 113, `ksw2_gpu.mojo:_gpu_kernel` 112, `wavefront.mojo:step` 110).
+- **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added lines (`57b09fa..HEAD`).

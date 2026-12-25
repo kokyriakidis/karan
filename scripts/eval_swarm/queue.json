@@ -945,10 +945,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_seeded test_redteam test_determinism"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w14-seeded-ub",
       "created_at": "2026-12-25T22:44:42+00:00",
-      "updated_at": "2026-12-25T22:50:40+00:00",
+      "updated_at": "2026-12-25T23:14:52+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:50:35+00:00",
@@ -963,7 +963,14 @@
         ]
       },
       "summary": "Added exact mathematical upper-bound short-circuit in _fenwick_dp (probing j=i-1 against ceiling=prefix_max_dp+ai.span to skip Fenwick+remaining local window on exact ceiling hit, skipping Fenwick when f_ub cannot match cand1 or beat ai.span while preserving exact Fenwick-before-local tie-breaking, and breaking local loop on ceiling hit), extracted @always_inline _local_cand/_fenwick_query, and decomposed seeded_align_impl (186->44 LOC) into _extend_infix_ends (15 LOC), _emit_overhang (61 LOC), and _emit_seeded_body (105 LOC). Max function LOC in karan/seeded.mojo: 105 (all <=115). Formatted with mojo format -l 120. Exactness check vs original un-short-circuited DP: 307/307 cases (26,529 anchors) matched bit-for-bit on dp[], pred[], best_last (incl. exact Fenwick==local tie, infix f_pen tie, span boundary, unpacked >2Gbp path, and 300 randomized SV/collinear/overlapping/infix cases). test_seeded built & passed with -D ASSERT=all -Werror (0 warnings, 10/10). tests/run.sh: test_seeded 10/10, test_redteam 11/11, test_determinism 13/13. bench_suite.py --rounds 3 vs r4_baseline.json: seeded_global_1mb_1t 0.875->0.176 ms (4.97x), seeded_reuse_1mb_10x 8.756->1.535 ms (5.70x), peak_rss_mb 73.00->72.52.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Mathematical soundness confirmed: _collect_verified_anchors enforces s.span > 0 (so prefix_max_dp >= 1 for i > 0), _SV_JUMP_PENALTY = 64 > 0, cand1 == ceiling uniquely wins without Fenwick/remaining window, need_fenwick preserves exact Fenwick-before-local tie-break (f_ub >= cand1 when cand1 > ai.span, f_ub > ai.span otherwise), early break on best == ceiling is exact. Clean seeded_align_impl decomposition, 0 deprecated syntax, <=115 LOC.",
+          "at": "2026-12-25T23:14:52+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:50:40+00:00"
     },
     {
@@ -979,10 +986,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_determinism test_redteam"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w14-engines-zero-waste",
       "created_at": "2026-12-25T22:44:42+00:00",
-      "updated_at": "2026-12-25T22:52:56+00:00",
+      "updated_at": "2026-12-25T23:14:52+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:52:49+00:00",
@@ -997,7 +1004,14 @@
         ]
       },
       "summary": "Zero-waste ksw_rewrite (span_cost==0 fast path, deferred guide construction into fallback, swap instead of copy), spelled_from_lanes (unique-path fast path for cost==0 or all-diagonal with cost-gap(1,T)<gap(1,F), skips throwaway LEFT CIGAR on non-unique KSW2), skipped dead lane buffer allocs in capped_alignments for KSW2 global (~1.46 MB/20k batch), decomposed least_costly/capped_alignments/_score_references. Max LOC: engines 93, batches 89, api 112. All tests pass with -Werror (0 warnings): alignment 106/106, determinism 13/13, redteam 11/11, ksw_ties 8/8, test-wfa 10x305/305, C API shared-lib OK, 8/8 targeted KSW2 parity checks. Bench vs r4_baseline: batch_infix_aln_4k_1t 32.510->31.805 ms (1.02x), batch_infix_aln_4k_18t 7.510->7.213 ms (1.04x), batch_affine_aln_20k_1t 46.114->47.478 ms (0.97x), batch_affine_aln_20k_18t 5.667->5.828 ms (0.97x), batch_infix_aln_4k_right_18t 6.831->6.978 ms (0.98x), peak_rss_mb 73.00->73.25 MB.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Soundness confirmed: scaled_penalties enforces mismatch > 0 and extension > 0 (opening >= 0), so costs.gap(k, *) >= costs.gap(1, *) >= 1. In spelled_from_lanes, cost == 0 implies all exact matches and (_all_diagonal and cost - gap(1,T) < gap(1,F)) is overflow-free proof that any indel path costs strictly more; ksw_rewrite span_cost == 0 short-circuit is exact. Guide deferred until _ksw_try_walk misses; capped_alignments skips lane allocs for global KSW2; least_costly/_score_references cleanly decomposed, 0 deprecated syntax, <=115 LOC.",
+          "at": "2026-12-25T23:14:52+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:52:56+00:00"
     },
     {
@@ -1013,10 +1027,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_determinism test_redteam"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w14-gpu-myers-gotoh",
       "created_at": "2026-12-25T22:44:42+00:00",
-      "updated_at": "2026-12-25T22:55:05+00:00",
+      "updated_at": "2026-12-25T23:14:52+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T22:54:54+00:00",
@@ -1031,7 +1045,14 @@
         ]
       },
       "summary": "Tiered GPU myers_kernel[4/16/64] sized by max_words (tracked in offset prefix-sum loop); host packing workers calibrated to max(min(max(threads,1),pairs//2048),1) with inline single-thread loops; fixed Metal write-combined host-buffer RMW stall in fill_pair via cached accumulation and streaming write-only stores (gpu_edit_20k_warm 31.075ms -> 8.729ms, 3.56x faster); decomposed device_edit_distances (max 79 LOC), gotoh linear_path/_split_level_parallel (max 100 LOC), edit_search banded_last_row (max 98 LOC) with zero warnings and zero regressions; test_alignment (106/106), test_determinism (13/13), test_redteam (11/11), and all 3 GPU tiers (4/16/64, inline & parallel, 4096bp) passed.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Verified myers_kernel[4/16/64] tier bounds (<=4, <=16, else MAX_PATTERN_WORDS=64), cached row accumulator in fill_pair (Array[64] stack path + List fallback, write-only streaming to page-locked GPU buffer), all DeviceBuffer/host buffer lifetimes intact across _launch_myers_tiered and context.synchronize(), gotoh/edit_search cleanly decomposed, 0 deprecated syntax, <=115 LOC.",
+          "at": "2026-12-25T23:14:52+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T22:55:05+00:00"
     },
     {
@@ -1046,10 +1067,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_long test_ksw2 test_ksw_ties"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w15-long-decomp",
       "created_at": "2026-12-25T22:44:42+00:00",
-      "updated_at": "2026-12-25T23:01:46+00:00",
+      "updated_at": "2026-12-25T23:14:52+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T23:01:14+00:00",
@@ -1064,7 +1085,14 @@
         ]
       },
       "summary": "Decomposed chaining.chain_rmq_into (171->104 LOC via @always_inline _rmq_prepare_leaves, _rmq_advance_window, _rmq_scan_inner using disjoint ChainSpace fields), long_align.chain_seeds (142->79 LOC via @always_inline _pack_and_collect_minimizers, _maybe_long_join), and long_align.LongAligner.align (143->60 LOC via @always_inline _build_qseq0, _squeeze_anchors, _align_regions, _collect_alignments). Max LOC: chaining.mojo=104, long_align.mojo=96 (0 functions >115). Zero-alloc scratch reuse preserved; zero warnings under -Werror. Verified: test_long 14/14, test_ksw2 11/11, test_ksw_ties 8/8, test_determinism 13/13, fuzz-long 200 1 (517 alignments, 128 poisoned bytes caught, 72 unread), board.py verify r4-4 PASS. Isolated 3-round bench: long_align_batch_1t 21.067ms (base 21.173ms), 18t 2.716ms (base 2.435ms). Full wave_bench 3-round (under parallel host load, all suites ~0.90-0.94x): long_align_batch_1t 22.578ms (0.94x), 18t 2.764ms (0.88x), peak_rss 72.78MB (base 73.56MB).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Verified chaining.chain_rmq_into and long_align.{align,chain_seeds} decompositions preserve minimap2 parity and scratch reuse; 0 deprecated syntax, all functions <=115 LOC.",
+          "at": "2026-12-25T23:14:52+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T23:01:46+00:00"
     },
     {
@@ -1079,10 +1107,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_determinism"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w15-gpu-groups",
       "created_at": "2026-12-25T22:44:42+00:00",
-      "updated_at": "2026-12-25T23:03:50+00:00",
+      "updated_at": "2026-12-25T23:14:52+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T23:03:43+00:00",
@@ -1097,7 +1125,14 @@
         ]
       },
       "summary": "Decomposed band_groups.mojo (max 102 LOC: band_score_kernel 246->58, banded_scores 234->93; helpers _record_leftover, _read_packed_letter, _update_band_cell, _advance_band_step, _band_proof_bound, _band_step_exceeds_bound, _sweep_band, _measure_band_stretches, _pack_band_chunk, _enqueue_band_chunk, _collect_unsettled_pairs, _run_band_chunks) and score_groups.mojo (max 108 LOC: group_scores 140->108, _grouped_scores_tier 186->99; helpers _warp_max_steps, _preload_columns, _step_group_row, _emit_group_result, _measure_score_stretches, _pack_score_chunk, _enqueue_score_chunk). Preserved DeviceBuffer origins, shared-memory stack_allocation/barrier in kernels, and 18T spread packing (worker sweep: 1T=6.77ms, 18T=3.57ms med). 0 warnings under -Werror; formatted with mojo format -l 120. tests/run.sh: test_alignment 106/106, test_determinism 13/13; board verify PASS. bench_suite gpu_local_4k_warm 6.074ms vs 5.716ms base (interleaved A/B vs HEAD on same M5 Pro: score_groups 4.045/5.743ms new vs 4.265/6.270ms old; band_groups 1.637/1.738ms new vs 1.535/1.916ms old).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Verified band_groups and score_groups GPU shared-memory table staging, barrier() placement before divergent returns, shuffle_xor warp uniformity, and MutUntrackedOrigin casts; 0 deprecated syntax, all functions <=115 LOC.",
+          "at": "2026-12-25T23:14:52+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T23:03:50+00:00"
     },
     {
@@ -1112,10 +1147,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_ksw2 test_determinism"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w15-gpu-align-ksw2",
       "created_at": "2026-12-25T22:44:42+00:00",
-      "updated_at": "2026-12-25T23:02:04+00:00",
+      "updated_at": "2026-12-25T23:14:52+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T23:02:01+00:00",
@@ -1130,7 +1165,14 @@
         ]
       },
       "summary": "Decomposed all 4 GPU kernels to <= 112 LOC using @always_inline helpers while preserving exact barrier(), syncwarp(), shared-memory, warp-shuffle, and pointer-origin semantics. device_align.mojo max 108 LOC (tile_kernel 108, batch_kernel 103; added _init_batch_carry, _batch_strip, _batch_traceback, _TileGeometry, _tile_left_border, _tile_top_border, _stage_tile_left, _init_tile_top, _sweep_tile; MutPointer shared-memory annotations). ksw2_gpu.mojo max 112 LOC (_gpu_kernel 112, _half_kernel 73; added _int_cell_update, _int_step, _HalfCosts, _HalfState, _half_neighbors, _half_recentre, _half_step). Formatted with mojo format -l 120; 0 functions > 115 LOC in both files; 0 compiler warnings (0-byte build logs). Passed live Metal 4 GPU suites: test_alignment 106/106, test_ksw2 11/11, test_determinism 13/13; board verify PASS.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Verified device_align (batch_kernel barrier before idle tail warp exit, disjoint carry slices, syncwarp between strips; tile_kernel uniform staged_table + edge staging barrier) and ksw2_gpu (uniform warp shuffles in _int_step/_half_neighbors/_half_recentre, syncwarp placement); 0 deprecated syntax, all functions <=115 LOC (max: _gpu_kernel 112 LOC, tile_kernel 108 LOC).",
+          "at": "2026-12-25T23:14:52+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T23:02:04+00:00"
     },
     {
@@ -1146,10 +1188,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w16-validation",
       "created_at": "2026-12-25T22:44:42+00:00",
-      "updated_at": "2026-12-25T23:12:20+00:00",
+      "updated_at": "2026-12-25T23:14:52+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T23:12:14+00:00",
@@ -1164,7 +1206,14 @@
         ]
       },
       "summary": "Added 3 Round 4 validation tests: (1) tests/test_seeded.mojo::test_fenwick_chain_matches_naive_oracle (O(N^2) oracle parity for dp/pred/best_last/CIGAR across collinear, overlapping, SV-drift, exact f_cand==cand1 global+infix ties, boundary f_cand==ai.span skip & drift & +1, is_infix+max_cost pruning, 24 random trials); (2) tests/test_redteam.mojo::test_spelled_from_lanes_and_ksw_rewrite_torture (0-edit, 0-indel < and >= gap(1,T)+gap(1,F) incl 1D+1I==2X custom/asymmetric/two-piece costs, multi-indel ties, GLOBAL/INFIX/ends_free under KSW2/LEFT/RIGHT & eqx=T/F, batch vs align + direct spelled_from_lanes); (3) tests/test_determinism.mojo::test_device_edit_distances_tier_parity (GPU W=4/W=16/W=64/mixed-tier + exact boundaries 1,64,65,256,257,1024,1025,1500 bp vs CPU distances, threads=1/4, high-level GPU distances). Formatted 3 owned files. All 7 suites pass (176/176, 0 warnings) in both tests/run.sh (14s) and -D ASSERT=all -Werror (test_alignment 106/106, test_determinism 14/14, test_ksw2 11/11, test_ksw_ties 8/8, test_long 14/14, test_redteam 12/12, test_seeded 11/11).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Verified added Fenwick O(N^2) oracle parity test (test_seeded.mojo), ksw_rewrite/spelled_from_lanes torture test (test_redteam.mojo), and GPU Myers tier parity test (test_determinism.mojo); 0 deprecated syntax, Wave 16 commit records 176/176 ASSERT=all.",
+          "at": "2026-12-25T23:14:52+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T23:12:20+00:00"
     }
   ]
