@@ -211,90 +211,28 @@ def _resize[T: Copyable & Deinitable](mut buf: List[T], n: Int, value: T):
         buf.resize(n, value)
 
 
-def ksw_extd2[
-    L: Int = 16, W: Int = L
+@always_inline
+def _ksw_init_buffers[
+    L: Int, W: Int
 ](
     query: Span[UInt8, _],
     target: Span[UInt8, _],
-    m: Int,
-    mat: Span[Int8, _],
-    q_in: Int,
-    e_in: Int,
-    q2_in: Int,
-    e2_in: Int,
-    w_in: Int,
-    zdrop: Int,
-    end_bonus: Int,
-    flag: Int,
+    q: Int,
+    e: Int,
+    q2: Int,
+    e2: Int,
+    approx_max: Bool,
+    with_cigar: Bool,
+    n_col_: Int,
+    tlen_: Int,
+    qlen_: Int,
     mut buf: KswBuffers,
-    mut ez: KswResult,
 ):
-    """`ksw_extd2_sse(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag, ez)`.
-
-    `L` is the vector width the results follow: the cells an anti-diagonal computes past the band's edge are those of
-    whole `L`-wide vectors, as the C's (16, SSE) are. `W`, a multiple of `L`, is how many cells one instruction
-    computes: an anti-diagonal's cells depend only on the one before, so its `L`-rounded range runs `W` at a time, the
-    last piece storing nothing past it; `ksw_extd2[16, 64]` gives the C's results at AVX-512's width."""
-    comptime assert W % L == 0, "W computes whole L-wide vectors"
-    comptime V = SIMD[DType.int8, W]
-    ez.reset()
+    """Allocates and initializes KSW2 scratch buffers for one call."""
     var qlen = len(query)
     var tlen = len(target)
-    if m <= 1 or qlen <= 0 or tlen <= 0:
-        return
-    var q = q_in
-    var e = e_in
-    var q2 = q2_in
-    var e2 = e2_in
-    if q2 + e2 < q + e:
-        var tq = q
-        q = q2
-        q2 = tq
-        var te = e
-        e = e2
-        e2 = te
-    var qe = q_in + e_in  # the C sets qe before it swaps the pieces, and H[0] subtracts that one
-    var with_cigar = (flag & KSW_EZ_SCORE_ONLY) == 0
-    var generic = (flag & KSW_EZ_GENERIC_SC) != 0
-    var approx_max = (flag & KSW_EZ_APPROX_MAX) != 0
-    var right = (flag & KSW_EZ_RIGHT) != 0
-    var zero_ = V(0)
-    var q_ = V(Int8(q))
-    var q2_ = V(Int8(q2))
-    var qe_ = V(Int8(q + e))
-    var qe2_ = V(Int8(q2 + e2))
-    var sc_mch = Int8(mat[0])
-    var sc_mis = Int8(mat[1])
-    var sc_n = Int8(-e2) if mat[m * m - 1] == 0 else mat[m * m - 1]
-    var sc_mch_ = V(sc_mch)
-    var sc_mis_ = V(sc_mis)
-    var sc_n_ = V(sc_n)
-    var m1_ = SIMD[DType.uint8, W](UInt8(m - 1))
-
-    var w = w_in
-    if w < 0:
-        w = tlen if tlen > qlen else qlen
-    var wl = w
-    var wr = w
-    var tlen_ = (tlen + L - 1) // L
-    var n_col_ = qlen if qlen < tlen else tlen
-    n_col_ = ((n_col_ if n_col_ < w + 1 else w + 1) + L - 1) // L + 1
-    var qlen_ = (qlen + L - 1) // L
-    var max_sc = Int(mat[0])
-    var min_sc = Int(mat[1])
-    for k in range(1, m * m):
-        max_sc = max(max_sc, Int(mat[k]))
-        min_sc = min(min_sc, Int(mat[k]))
-    if -min_sc > 2 * (q + e):
-        return
-
-    var long_thres = (q2 - q) // (e - e2) - 1 if e != e2 else 0
-    if q2 + e2 + long_thres * e2 > q + e + long_thres * e:
-        long_thres += 1
-    var long_diff = long_thres * (e - e2) - (q2 - q) - e2
-
     # The arrays, a `W` vector past the last cell so a vector's tail may be loaded, and one before the first so the
-    # cell before a range always exists (see the core loop).
+    # cell before a range always exists (see `_ksw_core_loop`).
     var n = W + tlen_ * L + W
     _resize(buf.u, n, Int8(0))
     _resize(buf.v, n, Int8(0))
@@ -303,13 +241,6 @@ def ksw_extd2[
     _resize(buf.x2, n, Int8(0))
     _resize(buf.y2, n, Int8(0))
     _resize(buf.s, n, Int8(0))
-    var u = buf.u.unsafe_ptr().unsafe_offset(W)
-    var v = buf.v.unsafe_ptr().unsafe_offset(W)
-    var x = buf.x.unsafe_ptr().unsafe_offset(W)
-    var y = buf.y.unsafe_ptr().unsafe_offset(W)
-    var x2 = buf.x2.unsafe_ptr().unsafe_offset(W)
-    var y2 = buf.y2.unsafe_ptr().unsafe_offset(W)
-    var s = buf.s.unsafe_ptr().unsafe_offset(W)
     # Each array starts as one byte throughout.
     unsafe_memset(buf.u.unsafe_ptr(), UInt8(Int8(-q - e)), n)
     unsafe_memset(buf.v.unsafe_ptr(), UInt8(Int8(-q - e)), n)
@@ -337,8 +268,7 @@ def ksw_extd2[
         k += 1
     if not approx_max:
         _resize(buf.h, tlen_ * L + 16, Int32(0))
-    var h = buf.h.unsafe_ptr()
-    if not approx_max:
+        var h = buf.h.unsafe_ptr()
         var neg16 = SIMD[DType.int32, 16](Int32(KSW_NEG_INF))
         var hk = 0
         while hk + 16 <= tlen_ * L:
@@ -351,28 +281,381 @@ def ksw_extd2[
         _resize(buf.p, (qlen + tlen - 1) * n_col_ * L + W, UInt8(0))
         _resize(buf.off, qlen + tlen - 1, 0)
         _resize(buf.off_end, qlen + tlen - 1, 0)
-    var p = buf.p.unsafe_ptr()
-    var u8 = u
-    var v8 = v
-    var x8 = x
-    var x28 = x2
 
+
+struct _KswParams[W: Int](ImplicitlyCopyable, TrivialRegisterPassable):
+    """Scalar and SIMD scoring constants shared across one `ksw_extd2` call."""
+
+    var q: Int
+    var e: Int
+    var q2: Int
+    var e2: Int
+    var qe: Int
+    var wl: Int
+    var wr: Int
+    var n_col_: Int
+    var tlen_: Int
+    var long_thres: Int
+    var long_diff: Int
+    var zdrop: Int
+    var flag: Int
+    var generic: Bool
+    var approx_max: Bool
+    var m1_: SIMD[DType.uint8, Self.W]
+    var sc_mch_: SIMD[DType.int8, Self.W]
+    var sc_mis_: SIMD[DType.int8, Self.W]
+    var sc_n_: SIMD[DType.int8, Self.W]
+    var q_: SIMD[DType.int8, Self.W]
+    var q2_: SIMD[DType.int8, Self.W]
+    var qe_: SIMD[DType.int8, Self.W]
+    var qe2_: SIMD[DType.int8, Self.W]
+    var zero_: SIMD[DType.int8, Self.W]
+
+    def __init__(
+        out self,
+        q: Int,
+        e: Int,
+        q2: Int,
+        e2: Int,
+        qe: Int,
+        w: Int,
+        n_col_: Int,
+        tlen_: Int,
+        long_thres: Int,
+        long_diff: Int,
+        zdrop: Int,
+        flag: Int,
+        m: Int,
+        mat: Span[Int8, _],
+    ):
+        comptime V = SIMD[DType.int8, Self.W]
+        self.q = q
+        self.e = e
+        self.q2 = q2
+        self.e2 = e2
+        self.qe = qe
+        self.wl = w
+        self.wr = w
+        self.n_col_ = n_col_
+        self.tlen_ = tlen_
+        self.long_thres = long_thres
+        self.long_diff = long_diff
+        self.zdrop = zdrop
+        self.flag = flag
+        self.generic = (flag & KSW_EZ_GENERIC_SC) != 0
+        self.approx_max = (flag & KSW_EZ_APPROX_MAX) != 0
+        self.m1_ = SIMD[DType.uint8, Self.W](UInt8(m - 1))
+        self.sc_mch_ = V(Int8(mat[0]))
+        self.sc_mis_ = V(Int8(mat[1]))
+        self.sc_n_ = V(Int8(-e2) if mat[m * m - 1] == 0 else mat[m * m - 1])
+        self.q_ = V(Int8(q))
+        self.q2_ = V(Int8(q2))
+        self.qe_ = V(Int8(q + e))
+        self.qe2_ = V(Int8(q2 + e2))
+        self.zero_ = V(0)
+
+
+@always_inline
+def _ksw_fill_scores[
+    L: Int, W: Int
+](
+    params: _KswParams[W],
+    m: Int,
+    mat: Span[Int8, _],
+    sf: ImmPointer[UInt8, _],
+    qrr: ImmPointer[UInt8, _],
+    s: MutPointer[Int8, _],
+    st0: Int,
+    en0: Int,
+):
+    """The scores for one anti-diagonal, from the first cell on in whole vectors, as the C stores them."""
+    var s_end = st0 + ((en0 - st0) // L + 1) * L
+    var t = st0 if not params.generic else s_end
+    if params.generic:
+        for cell in range(st0, en0 + 1):
+            s[unsafe_offset=cell] = mat[Int(sf[unsafe_offset=cell]) * m + Int(qrr[unsafe_offset=cell])]
+    while t < s_end:
+        var sq = sf.unsafe_offset(t).unsafe_load[width=W]()
+        var sr = qrr.unsafe_offset(t).unsafe_load[width=W]()
+        var wild = sq.eq(params.m1_) | sr.eq(params.m1_)
+        var sc = wild.select(params.sc_n_, sq.eq(sr).select(params.sc_mch_, params.sc_mis_))
+        comptime if W > L:
+            if s_end - t < W:
+                sc = _lanes_below[W](s_end - t).select(sc, s.unsafe_offset(t).unsafe_load[width=W]())
+        s.unsafe_offset(t).unsafe_store(sc)
+        t += W
+
+
+@always_inline
+def _ksw_core_loop[
+    L: Int, W: Int, with_cigar: Bool, right: Bool
+](
+    st: Int,
+    en: Int,
+    s: MutPointer[Int8, _],
+    u: MutPointer[Int8, _],
+    v: MutPointer[Int8, _],
+    x: MutPointer[Int8, _],
+    y: MutPointer[Int8, _],
+    x2: MutPointer[Int8, _],
+    y2: MutPointer[Int8, _],
+    pr: MutPointer[UInt8, _],
+    params: _KswParams[W],
+):
+    """Inner anti-diagonal SIMD loop with `with_cigar` and `right` specialized at compile time."""
+    comptime V = SIMD[DType.int8, W]
+    var zero_ = params.zero_
+    var at = st + (en - st) // W * W
+    while at >= st:
+        var z = s.unsafe_offset(at).unsafe_load[width=W]()
+        var xo = x.unsafe_offset(at).unsafe_load[width=W]()
+        var xt1 = x.unsafe_offset(at - 1).unsafe_load[width=W]()
+        var vo = v.unsafe_offset(at).unsafe_load[width=W]()
+        var vt1 = v.unsafe_offset(at - 1).unsafe_load[width=W]()
+        var a = xt1 + vt1
+        var ut = u.unsafe_offset(at).unsafe_load[width=W]()
+        var yo = y.unsafe_offset(at).unsafe_load[width=W]()
+        var b = yo + ut
+        var x2o = x2.unsafe_offset(at).unsafe_load[width=W]()
+        var x2t1 = x2.unsafe_offset(at - 1).unsafe_load[width=W]()
+        var a2 = x2t1 + vt1
+        var y2o = y2.unsafe_offset(at).unsafe_load[width=W]()
+        var b2 = y2o + ut
+        var cells = en - at + 1
+        var d = V(0)
+        comptime if not with_cigar:
+            z = max(z, a)
+            z = max(z, b)
+            z = max(z, a2)
+            z = max(z, b2)
+            z = min(z, params.sc_mch_)
+        elif not right:
+            d = a.gt(z).select(V(1), V(0))
+            z = max(z, a)
+            d = b.gt(z).select(V(2), d)
+            z = max(z, b)
+            d = a2.gt(z).select(V(3), d)
+            z = max(z, a2)
+            d = b2.gt(z).select(V(4), d)
+            z = max(z, b2)
+            z = min(z, params.sc_mch_)
+        else:
+            d = z.gt(a).select(V(0), V(1))
+            z = max(z, a)
+            d = z.gt(b).select(d, V(2))
+            z = max(z, b)
+            d = z.gt(a2).select(d, V(3))
+            z = max(z, a2)
+            d = z.gt(b2).select(d, V(4))
+            z = max(z, b2)
+            z = min(z, params.sc_mch_)
+        # Save u and v; turn a, b, a2, b2 into what a run through each layer costs the next cell.
+        u.unsafe_offset(at).unsafe_store(_keep[L](z - vt1, ut, cells))
+        v.unsafe_offset(at).unsafe_store(_keep[L](z - ut, vo, cells))
+        var tmp = z - params.q_
+        a = a - tmp
+        b = b - tmp
+        tmp = z - params.q2_
+        a2 = a2 - tmp
+        b2 = b2 - tmp
+        comptime if not with_cigar or not right:
+            var ka = a.gt(zero_)
+            var kb = b.gt(zero_)
+            var ka2 = a2.gt(zero_)
+            var kb2 = b2.gt(zero_)
+            x.unsafe_offset(at).unsafe_store(_keep[L](ka.select(a, zero_) - params.qe_, xo, cells))
+            y.unsafe_offset(at).unsafe_store(_keep[L](kb.select(b, zero_) - params.qe_, yo, cells))
+            x2.unsafe_offset(at).unsafe_store(_keep[L](ka2.select(a2, zero_) - params.qe2_, x2o, cells))
+            y2.unsafe_offset(at).unsafe_store(_keep[L](kb2.select(b2, zero_) - params.qe2_, y2o, cells))
+            comptime if with_cigar:
+                d = d | ka.select(V(0x08), zero_)
+                d = d | kb.select(V(0x10), zero_)
+                d = d | ka2.select(V(0x20), zero_)
+                d = d | kb2.select(V(0x40), zero_)
+        else:
+            var na = zero_.gt(a)
+            var nb = zero_.gt(b)
+            var na2 = zero_.gt(a2)
+            var nb2 = zero_.gt(b2)
+            x.unsafe_offset(at).unsafe_store(_keep[L](na.select(zero_, a) - params.qe_, xo, cells))
+            y.unsafe_offset(at).unsafe_store(_keep[L](nb.select(zero_, b) - params.qe_, yo, cells))
+            x2.unsafe_offset(at).unsafe_store(_keep[L](na2.select(zero_, a2) - params.qe2_, x2o, cells))
+            y2.unsafe_offset(at).unsafe_store(_keep[L](nb2.select(zero_, b2) - params.qe2_, y2o, cells))
+            d = d | na.select(zero_, V(0x08))
+            d = d | nb.select(zero_, V(0x10))
+            d = d | na2.select(zero_, V(0x20))
+            d = d | nb2.select(zero_, V(0x40))
+        comptime if with_cigar:
+            pr.unsafe_offset(at).unsafe_store(d.cast[DType.uint8]())
+        at -= W
+
+
+@always_inline
+def _ksw_exact_max(
+    r: Int,
+    st0: Int,
+    en0: Int,
+    tlen: Int,
+    qlen: Int,
+    qe: Int,
+    zdrop: Int,
+    e2: Int,
+    h: MutPointer[Int32, _],
+    u8: ImmPointer[Int8, _],
+    v8: ImmPointer[Int8, _],
+    mut ez: KswResult,
+) -> Bool:
+    """The exact maximum, with the C's 32-bit array and its four-way reduction. Returns True on Z-drop."""
+    var max_h: Int
+    var max_t: Int
+    if r > 0:
+        var en1 = st0 + (en0 - st0) // 4 * 4
+        if en0 > 0:
+            h[unsafe_offset=en0] = h[unsafe_offset=en0 - 1] + Int32(u8[unsafe_offset=en0])
+        else:
+            h[unsafe_offset=en0] = h[unsafe_offset=en0] + Int32(v8[unsafe_offset=en0])
+        max_h = Int(h[unsafe_offset=en0])
+        max_t = en0
+        # The C reduces four lanes, each the positions `st0 + i (mod 4)`, keeping each lane's first maximum, then
+        # takes the lanes in order, a later one only when strictly greater. The same here sixteen at a time:
+        # each of the sixteen lanes keeps its first maximum, the lanes of one residue mod 4 then give their
+        # class's maximum at its first position.
+        comptime M = 16
+        var lanes = SIMD[DType.int32, M]()
+        comptime for k in range(M):
+            lanes[k] = Int32(k)
+        var best = SIMD[DType.int32, M](Int32.min)
+        var at_best = SIMD[DType.int32, M](0)
+        var tk = st0
+        while tk + M <= en1:
+            var hv = (
+                h.unsafe_offset(tk).unsafe_load[width=M]()
+                + v8.unsafe_offset(tk).unsafe_load[width=M]().cast[DType.int32]()
+            )
+            h.unsafe_offset(tk).unsafe_store(hv)
+            var gt = hv.gt(best)
+            best = gt.select(hv, best)
+            at_best = gt.select(lanes + Int32(tk), at_best)
+            tk += M
+        # Lanes 8 apart, then 4 apart, are of one class: the greater of each pair, at the earlier position on a tie.
+        var lo8 = best.slice[8, offset=0]()
+        var hi8 = best.slice[8, offset=8]()
+        var lo8_at = at_best.slice[8, offset=0]()
+        var hi8_at = at_best.slice[8, offset=8]()
+        var take8 = hi8.gt(lo8) | (hi8.eq(lo8) & hi8_at.lt(lo8_at))
+        var best8 = take8.select(hi8, lo8)
+        var at8 = take8.select(hi8_at, lo8_at)
+        var lo4 = best8.slice[4, offset=0]()
+        var hi4 = best8.slice[4, offset=4]()
+        var lo4_at = at8.slice[4, offset=0]()
+        var hi4_at = at8.slice[4, offset=4]()
+        var take4 = hi4.gt(lo4) | (hi4.eq(lo4) & hi4_at.lt(lo4_at))
+        var class_best = take4.select(hi4, lo4)
+        var class_at = take4.select(hi4_at, lo4_at)
+        # The rest of the whole fours, after every position above.
+        var lanes4 = lanes.slice[4, offset=0]()
+        while tk < en1:
+            var hv = (
+                h.unsafe_offset(tk).unsafe_load[width=4]()
+                + v8.unsafe_offset(tk).unsafe_load[width=4]().cast[DType.int32]()
+            )
+            h.unsafe_offset(tk).unsafe_store(hv)
+            var gt = hv.gt(class_best)
+            class_best = gt.select(hv, class_best)
+            class_at = gt.select(lanes4 + Int32(tk), class_at)
+            tk += 4
+        comptime for i in range(4):
+            if max_h < Int(class_best[i]):
+                max_h = Int(class_best[i])
+                max_t = Int(class_at[i])
+        while tk < en0:
+            h[unsafe_offset=tk] += Int32(v8[unsafe_offset=tk])
+            if Int(h[unsafe_offset=tk]) > max_h:
+                max_h = Int(h[unsafe_offset=tk])
+                max_t = tk
+            tk += 1
+    else:
+        h[unsafe_offset=0] = Int32(Int(v8[unsafe_offset=0]) - qe)
+        max_h = Int(h[unsafe_offset=0])
+        max_t = 0
+    if en0 == tlen - 1 and Int(h[unsafe_offset=en0]) > ez.mte:
+        ez.mte = Int(h[unsafe_offset=en0])
+        ez.mte_q = r - en0
+    if r - st0 == qlen - 1 and Int(h[unsafe_offset=st0]) > ez.mqe:
+        ez.mqe = Int(h[unsafe_offset=st0])
+        ez.mqe_t = st0
+    if _apply_zdrop(ez, max_h, r, max_t, zdrop, e2):
+        return True
+    if r == qlen + tlen - 2 and en0 == tlen - 1:
+        ez.score = Int(h[unsafe_offset=tlen - 1])
+    return False
+
+
+@always_inline
+def _ksw_approx_max(
+    r: Int,
+    st0: Int,
+    en0: Int,
+    tlen: Int,
+    qlen: Int,
+    qe: Int,
+    zdrop: Int,
+    e2: Int,
+    flag: Int,
+    u8: ImmPointer[Int8, _],
+    v8: ImmPointer[Int8, _],
+    mut h0: Int,
+    mut last_h0_t: Int,
+    mut ez: KswResult,
+) -> Bool:
+    """The approximate maximum along one path; the Z-drop only with `APPROX_DROP`. Returns True on Z-drop."""
+    if r > 0:
+        if last_h0_t >= st0 and last_h0_t <= en0 and last_h0_t + 1 >= st0 and last_h0_t + 1 <= en0:
+            var d0 = Int(v8[unsafe_offset=last_h0_t])
+            var d1 = Int(u8[unsafe_offset=last_h0_t + 1])
+            if d0 > d1:
+                h0 += d0
+            else:
+                h0 += d1
+                last_h0_t += 1
+        elif last_h0_t >= st0 and last_h0_t <= en0:
+            h0 += Int(v8[unsafe_offset=last_h0_t])
+        else:
+            last_h0_t += 1
+            h0 += Int(u8[unsafe_offset=last_h0_t])
+    else:
+        h0 = Int(v8[unsafe_offset=0]) - qe
+        last_h0_t = 0
+    if (flag & KSW_EZ_APPROX_DROP) != 0 and _apply_zdrop(ez, h0, r, last_h0_t, zdrop, e2):
+        return True
+    if r == qlen + tlen - 2 and en0 == tlen - 1:
+        ez.score = h0
+    return False
+
+
+@always_inline
+def _ksw_run_diagonals[
+    L: Int, W: Int, with_cigar: Bool, right: Bool
+](qlen: Int, tlen: Int, m: Int, mat: Span[Int8, _], params: _KswParams[W], mut buf: KswBuffers, mut ez: KswResult):
+    """Runs all anti-diagonals with `with_cigar` and `right` specialized once for the whole call."""
+    var u = buf.u.unsafe_ptr().unsafe_offset(W)
+    var v = buf.v.unsafe_ptr().unsafe_offset(W)
+    var x = buf.x.unsafe_ptr().unsafe_offset(W)
+    var y = buf.y.unsafe_ptr().unsafe_offset(W)
+    var x2 = buf.x2.unsafe_ptr().unsafe_offset(W)
+    var y2 = buf.y2.unsafe_ptr().unsafe_offset(W)
+    var s = buf.s.unsafe_ptr().unsafe_offset(W)
+    var sf = buf.sfqr.unsafe_ptr()
+    var qr = sf.unsafe_offset(params.tlen_ * L)
+    var h = buf.h.unsafe_ptr()
+    var p = buf.p.unsafe_ptr()
     var h0 = 0
     var last_h0_t = 0
     var last_st = -1
     var last_en = -1
     for r in range(qlen + tlen - 1):
-        var st = 0
-        var en = tlen - 1
-        # The boundaries.
-        if st < r - qlen + 1:
-            st = r - qlen + 1
-        if en > r:
-            en = r
-        if st < (r - wr + 1) >> 1:
-            st = (r - wr + 1) >> 1
-        if en > (r + wl) >> 1:
-            en = (r + wl) >> 1
+        var st = max(max(0, r - qlen + 1), (r - params.wr + 1) >> 1)
+        var en = min(min(tlen - 1, r), (r + params.wl) >> 1)
         if st > en:
             ez.zdropped = True
             break
@@ -380,271 +663,130 @@ def ksw_extd2[
         var en0 = en
         st = st // L * L
         en = (en + L) // L * L - 1
-        # Boundary conditions.
-        var x1: Int8
-        var x21: Int8
-        var v1: Int8
+        var x1 = Int8(-params.q - params.e)
+        var x21 = Int8(-params.q2 - params.e2)
+        var v1 = Int8(-params.q - params.e)
         if st > 0:
             if st - 1 >= last_st and st - 1 <= last_en:
-                x1 = x8[unsafe_offset=st - 1]
-                x21 = x28[unsafe_offset=st - 1]
-                v1 = v8[unsafe_offset=st - 1]
-            else:
-                x1 = Int8(-q - e)
-                x21 = Int8(-q2 - e2)
-                v1 = Int8(-q - e)
-        else:
-            x1 = Int8(-q - e)
-            x21 = Int8(-q2 - e2)
-            v1 = Int8(-q - e) if r == 0 else (
-                Int8(-e) if r < long_thres else (Int8(long_diff) if r == long_thres else Int8(-e2))
+                x1 = x[unsafe_offset=st - 1]
+                x21 = x2[unsafe_offset=st - 1]
+                v1 = v[unsafe_offset=st - 1]
+        elif r != 0:
+            v1 = Int8(-params.e) if r < params.long_thres else (
+                Int8(params.long_diff) if r == params.long_thres else Int8(-params.e2)
             )
         if en >= r:
-            y[unsafe_offset=r] = Int8(-q - e)
-            y2[unsafe_offset=r] = Int8(-q2 - e2)
-            u8[unsafe_offset=r] = Int8(-q - e) if r == 0 else (
-                Int8(-e) if r < long_thres else (Int8(long_diff) if r == long_thres else Int8(-e2))
+            y[unsafe_offset=r] = Int8(-params.q - params.e)
+            y2[unsafe_offset=r] = Int8(-params.q2 - params.e2)
+            u[unsafe_offset=r] = Int8(-params.q - params.e) if r == 0 else (
+                Int8(-params.e) if r
+                < params.long_thres else (Int8(params.long_diff) if r == params.long_thres else Int8(-params.e2))
             )
-        # The scores, from the first cell on in whole vectors, as the C stores them.
-        var qrr = qr.unsafe_offset(qlen - 1 - r)
-        var s_end = st0 + ((en0 - st0) // L + 1) * L
-        var t = st0 if not generic else s_end
-        if generic:
-            for cell in range(st0, en0 + 1):
-                s[unsafe_offset=cell] = mat[Int(sf[unsafe_offset=cell]) * m + Int(qrr[unsafe_offset=cell])]
-        while t < s_end:
-            var sq = sf.unsafe_offset(t).unsafe_load[width=W]()
-            var sr = qrr.unsafe_offset(t).unsafe_load[width=W]()
-            var wild = sq.eq(m1_) | sr.eq(m1_)
-            var sc = wild.select(sc_n_, sq.eq(sr).select(sc_mch_, sc_mis_))
-            comptime if W > L:
-                if s_end - t < W:
-                    sc = _lanes_below[W](s_end - t).select(sc, s.unsafe_offset(t).unsafe_load[width=W]())
-            s.unsafe_offset(t).unsafe_store(sc)
-            t += W
-        # The core loop.
-        var pr = p.unsafe_offset(r * n_col_ * L - st)
-        if with_cigar:
+        _ksw_fill_scores[L, W](params, m, mat, sf, qr.unsafe_offset(qlen - 1 - r), s, st0, en0)
+        var pr = p.unsafe_offset(r * params.n_col_ * L - st)
+        comptime if with_cigar:
             buf.off[r] = st
             buf.off_end[r] = en
-        # Each cell reads the cell before it (`x`, `v`, `x2`) as it was: the pieces run last to first, so a piece's
-        # load one cell early reads cells no piece has written yet; the cell before the range holds the boundary
-        # values meanwhile, and gets its own back after (a stale cell the C keeps).
         var kept_x = x[unsafe_offset=st - 1]
         var kept_v = v[unsafe_offset=st - 1]
         var kept_x2 = x2[unsafe_offset=st - 1]
         x[unsafe_offset=st - 1] = x1
         v[unsafe_offset=st - 1] = v1
         x2[unsafe_offset=st - 1] = x21
-        var at = st + (en - st) // W * W
-        while at >= st:
-            # A piece of `W` cells; the first done, the last, may hold cells past `en`, which keep what they held
-            # (see `_keep`).
-            var z = s.unsafe_offset(at).unsafe_load[width=W]()
-            var xo = x.unsafe_offset(at).unsafe_load[width=W]()
-            var xt1 = x.unsafe_offset(at - 1).unsafe_load[width=W]()
-            var vo = v.unsafe_offset(at).unsafe_load[width=W]()
-            var vt1 = v.unsafe_offset(at - 1).unsafe_load[width=W]()
-            var a = xt1 + vt1
-            var ut = u.unsafe_offset(at).unsafe_load[width=W]()
-            var yo = y.unsafe_offset(at).unsafe_load[width=W]()
-            var b = yo + ut
-            var x2o = x2.unsafe_offset(at).unsafe_load[width=W]()
-            var x2t1 = x2.unsafe_offset(at - 1).unsafe_load[width=W]()
-            var a2 = x2t1 + vt1
-            var y2o = y2.unsafe_offset(at).unsafe_load[width=W]()
-            var b2 = y2o + ut
-            var cells = en - at + 1
-            var d = V(0)
-            if not with_cigar:
-                z = max(z, a)
-                z = max(z, b)
-                z = max(z, a2)
-                z = max(z, b2)
-                z = min(z, sc_mch_)
-            elif not right:
-                d = a.gt(z).select(V(1), V(0))
-                z = max(z, a)
-                d = b.gt(z).select(V(2), d)
-                z = max(z, b)
-                d = a2.gt(z).select(V(3), d)
-                z = max(z, a2)
-                d = b2.gt(z).select(V(4), d)
-                z = max(z, b2)
-                z = min(z, sc_mch_)
-            else:
-                d = z.gt(a).select(V(0), V(1))
-                z = max(z, a)
-                d = z.gt(b).select(d, V(2))
-                z = max(z, b)
-                d = z.gt(a2).select(d, V(3))
-                z = max(z, a2)
-                d = z.gt(b2).select(d, V(4))
-                z = max(z, b2)
-                z = min(z, sc_mch_)
-            # Save u and v; turn a, b, a2, b2 into what a run through each layer costs the next cell.
-            u.unsafe_offset(at).unsafe_store(_keep[L](z - vt1, ut, cells))
-            v.unsafe_offset(at).unsafe_store(_keep[L](z - ut, vo, cells))
-            var tmp = z - q_
-            a = a - tmp
-            b = b - tmp
-            tmp = z - q2_
-            a2 = a2 - tmp
-            b2 = b2 - tmp
-            if not with_cigar or not right:
-                var ka = a.gt(zero_)
-                var kb = b.gt(zero_)
-                var ka2 = a2.gt(zero_)
-                var kb2 = b2.gt(zero_)
-                x.unsafe_offset(at).unsafe_store(_keep[L](ka.select(a, zero_) - qe_, xo, cells))
-                y.unsafe_offset(at).unsafe_store(_keep[L](kb.select(b, zero_) - qe_, yo, cells))
-                x2.unsafe_offset(at).unsafe_store(_keep[L](ka2.select(a2, zero_) - qe2_, x2o, cells))
-                y2.unsafe_offset(at).unsafe_store(_keep[L](kb2.select(b2, zero_) - qe2_, y2o, cells))
-                if with_cigar:
-                    d = d | ka.select(V(0x08), zero_)
-                    d = d | kb.select(V(0x10), zero_)
-                    d = d | ka2.select(V(0x20), zero_)
-                    d = d | kb2.select(V(0x40), zero_)
-            else:
-                var na = zero_.gt(a)
-                var nb = zero_.gt(b)
-                var na2 = zero_.gt(a2)
-                var nb2 = zero_.gt(b2)
-                x.unsafe_offset(at).unsafe_store(_keep[L](na.select(zero_, a) - qe_, xo, cells))
-                y.unsafe_offset(at).unsafe_store(_keep[L](nb.select(zero_, b) - qe_, yo, cells))
-                x2.unsafe_offset(at).unsafe_store(_keep[L](na2.select(zero_, a2) - qe2_, x2o, cells))
-                y2.unsafe_offset(at).unsafe_store(_keep[L](nb2.select(zero_, b2) - qe2_, y2o, cells))
-                d = d | na.select(zero_, V(0x08))
-                d = d | nb.select(zero_, V(0x10))
-                d = d | na2.select(zero_, V(0x20))
-                d = d | nb2.select(zero_, V(0x40))
-            if with_cigar:
-                # Codes past `en` land in the row's slack or the next row's, which that row writes before any read.
-                pr.unsafe_offset(at).unsafe_store(d.cast[DType.uint8]())
-            at -= W
+        _ksw_core_loop[L, W, with_cigar, right](st, en, s, u, v, x, y, x2, y2, pr, params)
         x[unsafe_offset=st - 1] = kept_x
         v[unsafe_offset=st - 1] = kept_v
         x2[unsafe_offset=st - 1] = kept_x2
-        if not approx_max:
-            # The exact maximum, with the C's 32-bit array and its four-way reduction.
-            var max_h: Int
-            var max_t: Int
-            if r > 0:
-                var en1 = st0 + (en0 - st0) // 4 * 4
-                if en0 > 0:
-                    h[unsafe_offset=en0] = h[unsafe_offset=en0 - 1] + Int32(u8[unsafe_offset=en0])
-                else:
-                    h[unsafe_offset=en0] = h[unsafe_offset=en0] + Int32(v8[unsafe_offset=en0])
-                max_h = Int(h[unsafe_offset=en0])
-                max_t = en0
-                # The C reduces four lanes, each the positions `st0 + i (mod 4)`, keeping each lane's first maximum, then
-                # takes the lanes in order, a later one only when strictly greater. The same here sixteen at a time:
-                # each of the sixteen lanes keeps its first maximum, the lanes of one residue mod 4 then give their
-                # class's maximum at its first position.
-                comptime M = 16
-                var lanes = SIMD[DType.int32, M]()
-                comptime for k in range(M):
-                    lanes[k] = Int32(k)
-                var best = SIMD[DType.int32, M](Int32.min)
-                var at_best = SIMD[DType.int32, M](0)
-                var tk = st0
-                while tk + M <= en1:
-                    var hv = (
-                        h.unsafe_offset(tk).unsafe_load[width=M]()
-                        + v8.unsafe_offset(tk).unsafe_load[width=M]().cast[DType.int32]()
-                    )
-                    h.unsafe_offset(tk).unsafe_store(hv)
-                    var gt = hv.gt(best)
-                    best = gt.select(hv, best)
-                    at_best = gt.select(lanes + Int32(tk), at_best)
-                    tk += M
-                # Lanes 8 apart, then 4 apart, are of one class: the greater of each pair, at the earlier position on a
-                # tie.
-                var lo8 = best.slice[8, offset=0]()
-                var hi8 = best.slice[8, offset=8]()
-                var lo8_at = at_best.slice[8, offset=0]()
-                var hi8_at = at_best.slice[8, offset=8]()
-                var take8 = hi8.gt(lo8) | (hi8.eq(lo8) & hi8_at.lt(lo8_at))
-                var best8 = take8.select(hi8, lo8)
-                var at8 = take8.select(hi8_at, lo8_at)
-                var lo4 = best8.slice[4, offset=0]()
-                var hi4 = best8.slice[4, offset=4]()
-                var lo4_at = at8.slice[4, offset=0]()
-                var hi4_at = at8.slice[4, offset=4]()
-                var take4 = hi4.gt(lo4) | (hi4.eq(lo4) & hi4_at.lt(lo4_at))
-                var class_best = take4.select(hi4, lo4)
-                var class_at = take4.select(hi4_at, lo4_at)
-                # The rest of the whole fours, after every position above.
-                var lanes4 = lanes.slice[4, offset=0]()
-                while tk < en1:
-                    var hv = (
-                        h.unsafe_offset(tk).unsafe_load[width=4]()
-                        + v8.unsafe_offset(tk).unsafe_load[width=4]().cast[DType.int32]()
-                    )
-                    h.unsafe_offset(tk).unsafe_store(hv)
-                    var gt = hv.gt(class_best)
-                    class_best = gt.select(hv, class_best)
-                    class_at = gt.select(lanes4 + Int32(tk), class_at)
-                    tk += 4
-                comptime for i in range(4):
-                    if max_h < Int(class_best[i]):
-                        max_h = Int(class_best[i])
-                        max_t = Int(class_at[i])
-                while tk < en0:
-                    h[unsafe_offset=tk] += Int32(v8[unsafe_offset=tk])
-                    if Int(h[unsafe_offset=tk]) > max_h:
-                        max_h = Int(h[unsafe_offset=tk])
-                        max_t = tk
-                    tk += 1
-            else:
-                h[unsafe_offset=0] = Int32(Int(v8[unsafe_offset=0]) - qe)
-                max_h = Int(h[unsafe_offset=0])
-                max_t = 0
-            if en0 == tlen - 1 and Int(h[unsafe_offset=en0]) > ez.mte:
-                ez.mte = Int(h[unsafe_offset=en0])
-                ez.mte_q = r - en0
-            if r - st0 == qlen - 1 and Int(h[unsafe_offset=st0]) > ez.mqe:
-                ez.mqe = Int(h[unsafe_offset=st0])
-                ez.mqe_t = st0
-            if _apply_zdrop(ez, max_h, r, max_t, zdrop, e2):
+        if not params.approx_max:
+            if _ksw_exact_max(r, st0, en0, tlen, qlen, params.qe, params.zdrop, params.e2, h, u, v, ez):
                 break
-            if r == qlen + tlen - 2 and en0 == tlen - 1:
-                ez.score = Int(h[unsafe_offset=tlen - 1])
-        else:
-            # The approximate maximum along one path; the Z-drop only with `APPROX_DROP`.
-            if r > 0:
-                if last_h0_t >= st0 and last_h0_t <= en0 and last_h0_t + 1 >= st0 and last_h0_t + 1 <= en0:
-                    var d0 = Int(v8[unsafe_offset=last_h0_t])
-                    var d1 = Int(u8[unsafe_offset=last_h0_t + 1])
-                    if d0 > d1:
-                        h0 += d0
-                    else:
-                        h0 += d1
-                        last_h0_t += 1
-                elif last_h0_t >= st0 and last_h0_t <= en0:
-                    h0 += Int(v8[unsafe_offset=last_h0_t])
-                else:
-                    last_h0_t += 1
-                    h0 += Int(u8[unsafe_offset=last_h0_t])
-            else:
-                h0 = Int(v8[unsafe_offset=0]) - qe
-                last_h0_t = 0
-            if (flag & KSW_EZ_APPROX_DROP) != 0 and _apply_zdrop(ez, h0, r, last_h0_t, zdrop, e2):
-                break
-            if r == qlen + tlen - 2 and en0 == tlen - 1:
-                ez.score = h0
+        elif _ksw_approx_max(
+            r, st0, en0, tlen, qlen, params.qe, params.zdrop, params.e2, params.flag, u, v, h0, last_h0_t, ez
+        ):
+            break
         last_st = st
         last_en = en
+
+
+def _ksw_finish_cigar(mut ez: KswResult, buf: KswBuffers, n_col: Int, tlen: Int, qlen: Int, end_bonus: Int, flag: Int):
+    """Walks back the optimal CIGAR after all anti-diagonals finish."""
+    var rev_cigar = (flag & KSW_EZ_REV_CIGAR) != 0
+    if not ez.zdropped and (flag & KSW_EZ_EXTZ_ONLY) == 0:
+        _backtrack(ez, buf, n_col, tlen - 1, qlen - 1, rev_cigar)
+    elif not ez.zdropped and (flag & KSW_EZ_EXTZ_ONLY) != 0 and ez.mqe + end_bonus > ez.max:
+        ez.reach_end = True
+        _backtrack(ez, buf, n_col, ez.mqe_t, qlen - 1, rev_cigar)
+    elif ez.max_t >= 0 and ez.max_q >= 0:
+        _backtrack(ez, buf, n_col, ez.max_t, ez.max_q, rev_cigar)
+
+
+def ksw_extd2[
+    L: Int = 16, W: Int = L
+](
+    query: Span[UInt8, _],
+    target: Span[UInt8, _],
+    m: Int,
+    mat: Span[Int8, _],
+    q_in: Int,
+    e_in: Int,
+    q2_in: Int,
+    e2_in: Int,
+    w_in: Int,
+    zdrop: Int,
+    end_bonus: Int,
+    flag: Int,
+    mut buf: KswBuffers,
+    mut ez: KswResult,
+):
+    """`ksw_extd2_sse(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag, ez)`.
+
+    `L` is the vector width the results follow: the cells an anti-diagonal computes past the band's edge are those of
+    whole `L`-wide vectors, as the C's (16, SSE) are. `W`, a multiple of `L`, is how many cells one instruction
+    computes: an anti-diagonal's cells depend only on the one before, so its `L`-rounded range runs `W` at a time, the
+    last piece storing nothing past it; `ksw_extd2[16, 64]` gives the C's results at AVX-512's width."""
+    comptime assert W % L == 0, "W computes whole L-wide vectors"
+    ez.reset()
+    var qlen = len(query)
+    var tlen = len(target)
+    if m <= 1 or qlen <= 0 or tlen <= 0:
+        return
+    var q = q_in
+    var e = e_in
+    var q2 = q2_in
+    var e2 = e2_in
+    if q2 + e2 < q + e:
+        var tq = q
+        q = q2
+        q2 = tq
+        var te = e
+        e = e2
+        e2 = te
+    var qe = q_in + e_in  # the C sets qe before it swaps the pieces, and H[0] subtracts that one
+    var with_cigar = (flag & KSW_EZ_SCORE_ONLY) == 0
+    var right = (flag & KSW_EZ_RIGHT) != 0
+    var w = w_in if w_in >= 0 else max(tlen, qlen)
+    var tlen_ = (tlen + L - 1) // L
+    var n_col_ = (min(min(qlen, tlen), w + 1) + L - 1) // L + 1
+    var qlen_ = (qlen + L - 1) // L
+    var min_sc = Int(mat[1])
+    for k in range(1, m * m):
+        min_sc = min(min_sc, Int(mat[k]))
+    if -min_sc > 2 * (q + e):
+        return
+    var long_thres = (q2 - q) // (e - e2) - 1 if e != e2 else 0
+    if q2 + e2 + long_thres * e2 > q + e + long_thres * e:
+        long_thres += 1
+    var long_diff = long_thres * (e - e2) - (q2 - q) - e2
+    var params = _KswParams[W](q, e, q2, e2, qe, w, n_col_, tlen_, long_thres, long_diff, zdrop, flag, m, mat)
+    _ksw_init_buffers[L, W](query, target, q, e, q2, e2, params.approx_max, with_cigar, n_col_, tlen_, qlen_, buf)
     if with_cigar:
-        var rev_cigar = (flag & KSW_EZ_REV_CIGAR) != 0
-        var n_col = n_col_ * L
-        if not ez.zdropped and (flag & KSW_EZ_EXTZ_ONLY) == 0:
-            _backtrack(ez, buf, n_col, tlen - 1, qlen - 1, rev_cigar)
-        elif not ez.zdropped and (flag & KSW_EZ_EXTZ_ONLY) != 0 and ez.mqe + end_bonus > ez.max:
-            ez.reach_end = True
-            _backtrack(ez, buf, n_col, ez.mqe_t, qlen - 1, rev_cigar)
-        elif ez.max_t >= 0 and ez.max_q >= 0:
-            _backtrack(ez, buf, n_col, ez.max_t, ez.max_q, rev_cigar)
+        if right:
+            _ksw_run_diagonals[L, W, True, True](qlen, tlen, m, mat, params, buf, ez)
+        else:
+            _ksw_run_diagonals[L, W, True, False](qlen, tlen, m, mat, params, buf, ez)
+        _ksw_finish_cigar(ez, buf, n_col_ * L, tlen, qlen, end_bonus, flag)
+    else:
+        _ksw_run_diagonals[L, W, False, False](qlen, tlen, m, mat, params, buf, ez)
 
 
 def ksw_extension_stop(

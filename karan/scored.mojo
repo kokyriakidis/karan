@@ -30,8 +30,8 @@ from .gap_affine import (
 )
 from .penalties import rewarded_penalties
 from .modes import Alignment, Anchor, Band, Costs, Ties
-from .anti_diagonals import AntiDiagonals, GapLanes, lane_bits, straight_deficit, strip_rows, unreachable
-from .substitutions import SubstitutionLookup
+from .anti_diagonals import AntiDiagonals, DiagonalCells, GapLanes, lane_bits, straight_deficit, strip_rows, unreachable
+from .substitutions import SubstitutionLanes, SubstitutionLookup
 
 
 comptime ANYWHERE = 0
@@ -65,6 +65,444 @@ def best_end[
     )
 
 
+@fieldwise_init
+struct SweepBounds(ImplicitlyCopyable, TrivialRegisterPassable):
+    """Immutable problem bounds and tie-breaking parameters for a `swept_cells` pass."""
+
+    var rows: Int
+    var columns: Int
+    var down_start: Int
+    var down_end: Int
+    var across_start: Int
+    var across_end: Int
+    var highest: Bool
+    var zdrop: Int
+    var slack: Int
+
+
+@always_inline
+def make_sweep_bounds[
+    local: Bool, transposed: Bool
+](rows: Int, columns: Int, costs: Costs, ends: EndsFree, highest: Bool, zdrop: Int) -> SweepBounds:
+    """Computes oriented free-end bounds and Z-drop slack for `swept_cells`."""
+    return SweepBounds(
+        rows=rows,
+        columns=columns,
+        down_start=Int.max if local else (ends.second_begin if transposed else ends.first_begin),
+        down_end=ends.second_end if transposed else ends.first_end,
+        across_start=Int.max if local else (ends.first_begin if transposed else ends.second_begin),
+        across_end=ends.first_end if transposed else ends.second_end,
+        highest=highest,
+        zdrop=zdrop,
+        slack=costs.cheapest_extension(),
+    )
+
+
+@always_inline
+def lane_indices[dtype: DType, width: Int]() -> SIMD[dtype, width]:
+    """Vector `[0, 1, ..., width - 1]` for masking partial anti-diagonal tail steps."""
+    var idx = SIMD[dtype, width]()
+    comptime for lane in range(width):
+        idx[lane] = Scalar[dtype](lane)
+    return idx
+
+
+@always_inline
+def edge_score[dtype: DType, transposed: Bool](costs: Costs, letters: Int, free: Int, down: Bool) -> Scalar[dtype]:
+    """A cell on the first column (`down`) or first row: zero within `free` letters, past them a gap at the
+    cheaper piece, a deletion's costs for the reference's letters."""
+    if letters <= free:
+        return 0
+    return Scalar[dtype](-costs.gap(letters - free, down != transposed))
+
+
+@always_inline
+def make_gap_lanes[pieces: Int, dtype: DType, width: Int, transposed: Bool](costs: Costs) -> GapLanes[dtype, width]:
+    """Packs gap open/extend penalties into SIMD lanes for a sweep down `down_letters` and across `across_letters`."""
+    comptime Lanes = SIMD[dtype, width]
+    comptime Value = Scalar[dtype]
+    comptime two = pieces == 2
+    var down_opening = costs.opening if transposed else costs.deletion_opening
+    var down_extension = costs.extension if transposed else costs.deletion_extension
+    var down_opening2 = costs.opening2 if transposed else costs.deletion_opening2
+    var down_extension2 = costs.extension2 if transposed else costs.deletion_extension2
+    var across_opening = costs.deletion_opening if transposed else costs.opening
+    var across_extension = costs.deletion_extension if transposed else costs.extension
+    var across_opening2 = costs.deletion_opening2 if transposed else costs.opening2
+    var across_extension2 = costs.deletion_extension2 if transposed else costs.extension2
+    return GapLanes[dtype, width](
+        Lanes(Value(-down_opening - down_extension)),
+        Lanes(Value(-down_extension)),
+        Lanes(Value(-across_opening - across_extension)),
+        Lanes(Value(-across_extension)),
+        Lanes(Value(-down_opening2 - down_extension2) if two else 0),
+        Lanes(Value(-down_extension2) if two else 0),
+        Lanes(Value(-across_opening2 - across_extension2) if two else 0),
+        Lanes(Value(-across_extension2) if two else 0),
+    )
+
+
+def empty_sweep_result[
+    transposed: Bool, kind: Int, columns_kept: Bool
+](reference_len: Int, costs: Costs, bounds: SweepBounds, mut kept: List[Int]) -> Tuple[Int, Int, Int, Bool]:
+    """Handles `rows == 0 or columns == 0` early exit for `swept_cells`."""
+    comptime anywhere_end = kind != FROM_EDGE
+    comptime if anywhere_end:
+        comptime if columns_kept:
+            kept = List[Int](length=reference_len + 1, fill=0)
+        var empty_dropped = False
+        comptime if kind == FROM_ORIGIN:
+            var length = bounds.rows + bounds.columns
+            if bounds.zdrop >= 0 and length > 0:
+                var along_reference = (bounds.rows > 0) != transposed
+                empty_dropped = costs.gap(length, along_reference) > bounds.zdrop + bounds.slack * length
+        return (0, 0, 0, empty_dropped)
+    var length = bounds.rows + bounds.columns
+    var start = bounds.down_start if bounds.rows > 0 else bounds.across_start
+    var finish = bounds.down_end if bounds.rows > 0 else bounds.across_end
+    var along_reference = (bounds.rows > 0) != transposed
+    var top = Int.min
+    var reach = 0
+    for letters in range(length + 1):
+        if length - letters > finish:
+            continue
+        var value = Int(edge_score[DType.int64, transposed](costs, letters, start, bounds.rows > 0))
+        if value > top or (value == top and (along_reference == bounds.highest)):
+            top = value
+            reach = letters
+    var down = reach if bounds.rows > 0 else 0
+    var across = reach if bounds.columns > 0 else 0
+    if transposed:
+        return (top, across, down, False)
+    return (top, down, across, False)
+
+
+@always_inline
+def update_edge_ending[
+    dtype: DType, transposed: Bool
+](
+    diagonal: Int,
+    first_row: Int,
+    last_row: Int,
+    bounds: SweepBounds,
+    on_last_row: Scalar[dtype],
+    on_last_column: Scalar[dtype],
+    mut best: Int,
+    mut best_row: Int,
+    mut best_diagonal: Int,
+):
+    """Updates the best free-end score from the ends on `diagonal` among rows `first_row ..= last_row`."""
+    for side in range(2):
+        var row = bounds.rows if side == 0 else diagonal - bounds.columns
+        if row < first_row or row > last_row or diagonal - row < 0 or diagonal - row > bounds.columns:
+            continue
+        if side == 0 and bounds.columns - (diagonal - row) > bounds.across_end:
+            continue
+        if side == 1 and bounds.rows - row > bounds.down_end:
+            continue
+        var value = Int(on_last_row if side == 0 else on_last_column)
+        var lean = (diagonal - 2 * row) if transposed else (2 * row - diagonal)
+        var best_lean = (best_diagonal - 2 * best_row) if transposed else (2 * best_row - best_diagonal)
+        var beyond = (lean > best_lean) if bounds.highest else (lean < best_lean)
+        if value > best or (value == best and beyond):
+            best = value
+            best_row = row
+            best_diagonal = diagonal
+
+
+@always_inline
+def init_strip_corner[
+    pieces: Int, dtype: DType, width: Int, transposed: Bool, anywhere_end: Bool
+](
+    mut cells: DiagonalCells[dtype, width, pieces, _],
+    strip_start: Int,
+    height: Int,
+    costs: Costs,
+    bounds: SweepBounds,
+    top_cells: MutPointer[Scalar[dtype], _],
+    top_delete_cells: MutPointer[Scalar[dtype], _],
+    top_delete2_cells: MutPointer[Scalar[dtype], _],
+    mut best: Int,
+    mut best_row: Int,
+    mut best_diagonal: Int,
+):
+    """Seeds a strip's diagonal one from the row above and its first-column edge cell."""
+    cells.two_back[unsafe_offset=0] = top_cells[unsafe_offset=0]
+    cells.one_back[unsafe_offset=0] = top_cells[unsafe_offset=1]
+    cells.deletes_back[unsafe_offset=0] = top_delete_cells[unsafe_offset=1]
+    comptime if pieces == 2:
+        cells.deletes2_back[unsafe_offset=0] = top_delete2_cells[unsafe_offset=1]
+    cells.one_back[unsafe_offset=1] = edge_score[dtype, transposed](costs, strip_start + 1, bounds.down_start, True)
+    comptime if not anywhere_end:
+        update_edge_ending[dtype, transposed](
+            strip_start + 1,
+            strip_start,
+            strip_start + height,
+            bounds,
+            cells.filled(min(bounds.rows - strip_start, height)),
+            cells.filled(max(1 - bounds.columns, 0)),
+            best,
+            best_row,
+            best_diagonal,
+        )
+
+
+@always_inline
+def write_strip_borders[
+    pieces: Int, dtype: DType, width: Int, transposed: Bool
+](
+    mut cells: DiagonalCells[dtype, width, pieces, _],
+    local_diagonal: Int,
+    diagonal: Int,
+    height: Int,
+    columns: Int,
+    below: Bool,
+    costs: Costs,
+    down_start: Int,
+    top_cells: MutPointer[Scalar[dtype], _],
+    top_delete_cells: MutPointer[Scalar[dtype], _],
+    top_delete2_cells: MutPointer[Scalar[dtype], _],
+):
+    """Saves a strip's bottom row for the strip below and writes the diagonal's border cells."""
+    comptime LOW = unreachable[dtype]()
+    comptime two = pieces == 2
+    var bottom_column = local_diagonal - height
+    if below and bottom_column >= 1 and bottom_column <= columns:
+        top_cells[unsafe_offset=bottom_column] = cells.current[unsafe_offset=height]
+        top_delete_cells[unsafe_offset=bottom_column] = cells.deletes[unsafe_offset=height]
+        comptime if two:
+            top_delete2_cells[unsafe_offset=bottom_column] = cells.deletes2[unsafe_offset=height]
+    if local_diagonal <= columns:
+        cells.current[unsafe_offset=0] = top_cells[unsafe_offset=local_diagonal]
+        cells.deletes[unsafe_offset=0] = top_delete_cells[unsafe_offset=local_diagonal]
+        comptime if two:
+            cells.deletes2[unsafe_offset=0] = top_delete2_cells[unsafe_offset=local_diagonal]
+    if local_diagonal <= height:
+        cells.current[unsafe_offset=local_diagonal] = edge_score[dtype, transposed](costs, diagonal, down_start, True)
+        cells.inserts[unsafe_offset=local_diagonal] = LOW
+        comptime if two:
+            cells.inserts2[unsafe_offset=local_diagonal] = LOW
+
+
+def finish_kept_columns[
+    dtype: DType, transposed: Bool
+](length: Int, columns: Int, column_best: List[Scalar[dtype]], mut kept: List[Int]):
+    """Exports per-column best scores ordered along the reference."""
+    kept = List[Int](length=length + 1, fill=0)
+    for letters in range(length + 1):
+        kept[letters] = Int(column_best[(columns - letters) if transposed else letters])
+
+
+@always_inline
+def is_zdrop[
+    transposed: Bool
+](
+    best: Int, most: Int, diagonal: Int, furthest: Int, best_diagonal: Int, best_row: Int, zdrop: Int, slack: Int
+) -> Bool:
+    """Whether a diagonal's best fell more than `zdrop` plus gap slack below the best so far."""
+    var lean = (diagonal - 2 * furthest) if transposed else (2 * furthest - diagonal)
+    var best_lean = (best_diagonal - 2 * best_row) if transposed else (2 * best_row - best_diagonal)
+    return best - most > zdrop + slack * abs(lean - best_lean)
+
+
+def sweep_anywhere_strips[
+    pieces: Int, dtype: DType, width: Int, transposed: Bool, local: Bool, columns_kept: Bool, compared: Bool
+](
+    down_letters: ImmSpan[UInt8, _],
+    across_letters: ImmSpan[UInt8, _],
+    costs: Costs,
+    bounds: SweepBounds,
+    substitute: SubstitutionLanes[width, dtype, compared],
+    gaps: GapLanes[dtype, width],
+    mut column_best: List[Scalar[dtype]],
+    mut top: List[Scalar[dtype]],
+    mut top_deletes: List[Scalar[dtype]],
+    mut top_deletes2: List[Scalar[dtype]],
+    strip: Int,
+) -> Tuple[Int, Int, Int, Bool]:
+    """Local/extension strip sweep (`kind != FROM_EDGE`), keeping all hot loop state in locals."""
+    comptime Lanes = SIMD[dtype, width]
+    comptime Value = Scalar[dtype]
+    comptime LOW = unreachable[dtype]()
+    var rows, columns = bounds.rows, bounds.columns
+    var zdrop, slack, down_start = bounds.zdrop, bounds.slack, bounds.down_start
+    var zero = Lanes(0)
+    var nothing = zero if local else Lanes(LOW)
+    var lane_index = lane_indices[dtype, width]()
+    var best, best_row, best_diagonal = 0, 0, 0
+    var dropped = False
+    var top_cells = top.unsafe_ptr()
+    var top_delete_cells = top_deletes.unsafe_ptr()
+    var top_delete2_cells = top_deletes2.unsafe_ptr()
+    var sweep = AntiDiagonals[dtype, width, pieces](down_letters[0 : min(strip, rows)], across_letters, LOW)
+    for strip_start in range(0, rows, strip):
+        var height = min(strip, rows - strip_start)
+        var strip_end = strip_start + height
+        var below = strip_end < rows
+        if strip_start > 0:
+            sweep.reset_strip(down_letters[strip_start:strip_end], LOW)
+        var cells = sweep.cells()
+        init_strip_corner[pieces, dtype, width, transposed, True](
+            cells,
+            strip_start,
+            height,
+            costs,
+            bounds,
+            top_cells,
+            top_delete_cells,
+            top_delete2_cells,
+            best,
+            best_row,
+            best_diagonal,
+        )
+        for local_diagonal in range(2, height + columns + 1):
+            var diagonal = strip_start + local_diagonal
+            var low = max(1, local_diagonal - columns)
+            var high = min(height, local_diagonal - 1)
+            var lag = columns - local_diagonal
+            var row = low
+            var best_lanes = nothing
+            var best_step = zero
+            var step = Value(0)
+            while row <= high:
+                var score = cells.step[local, transposed](row, lag, substitute, gaps)
+                var counted = score
+                if row + width - 1 > high:
+                    counted = lane_index.lt(Lanes(Value(high - row + 1))).select(score, nothing)
+                comptime if columns_kept:
+                    var whole_row = strip_start + row
+                    var at = column_best.unsafe_ptr().unsafe_offset(
+                        (columns - diagonal + whole_row) if transposed else whole_row
+                    )
+                    at.unsafe_store(max(at.unsafe_load[width=width](), counted))
+                var later = counted.gt(best_lanes) if transposed else counted.ge(best_lanes)
+                best_lanes = later.select(counted, best_lanes)
+                best_step = later.select(Lanes(step), best_step)
+                step += 1
+                row += width
+            var most = Int(best_lanes.reduce_max())
+            if most > 0 and most >= best or (zdrop >= 0 and most < best):
+                var furthest = 0 if not transposed else Int.max
+                comptime for lane in range(width):
+                    if Int(best_lanes[lane]) == most:
+                        var at = strip_start + low + Int(best_step[lane]) * width + lane
+                        furthest = min(furthest, at) if transposed else max(furthest, at)
+                var further = (furthest < best_row) if transposed else (furthest > best_row)
+                var placed = most > 0 and (
+                    most > best
+                    or (most == best and (diagonal > best_diagonal or (diagonal == best_diagonal and further)))
+                )
+                if placed:
+                    best = most
+                    best_row = furthest
+                    best_diagonal = diagonal
+                elif zdrop >= 0 and most < best:
+                    if is_zdrop[transposed](best, most, diagonal, furthest, best_diagonal, best_row, zdrop, slack):
+                        dropped = True
+                        break
+            write_strip_borders[pieces, dtype, width, transposed](
+                cells,
+                local_diagonal,
+                diagonal,
+                height,
+                columns,
+                below,
+                costs,
+                down_start,
+                top_cells,
+                top_delete_cells,
+                top_delete2_cells,
+            )
+            cells.advance()
+        if dropped:
+            break
+        top_cells[unsafe_offset=0] = edge_score[dtype, transposed](costs, strip_end, down_start, True)
+    return (best, best_row, best_diagonal, dropped)
+
+
+def sweep_edge_strips[
+    pieces: Int, dtype: DType, width: Int, transposed: Bool, compared: Bool
+](
+    down_letters: ImmSpan[UInt8, _],
+    across_letters: ImmSpan[UInt8, _],
+    costs: Costs,
+    bounds: SweepBounds,
+    substitute: SubstitutionLanes[width, dtype, compared],
+    gaps: GapLanes[dtype, width],
+    mut top: List[Scalar[dtype]],
+    mut top_deletes: List[Scalar[dtype]],
+    mut top_deletes2: List[Scalar[dtype]],
+    strip: Int,
+) -> Tuple[Int, Int, Int, Bool]:
+    """Free-end strip sweep (`kind == FROM_EDGE`), keeping all hot loop state in locals."""
+    comptime LOW = unreachable[dtype]()
+    var rows = bounds.rows
+    var columns = bounds.columns
+    var down_start = bounds.down_start
+    var best = Int.min
+    var best_row = 0
+    var best_diagonal = 0
+    var top_cells = top.unsafe_ptr()
+    var top_delete_cells = top_deletes.unsafe_ptr()
+    var top_delete2_cells = top_deletes2.unsafe_ptr()
+    var sweep = AntiDiagonals[dtype, width, pieces](down_letters[0 : min(strip, rows)], across_letters, LOW)
+    for strip_start in range(0, rows, strip):
+        var height = min(strip, rows - strip_start)
+        var strip_end = strip_start + height
+        var below = strip_end < rows
+        if strip_start > 0:
+            sweep.reset_strip(down_letters[strip_start:strip_end], LOW)
+        var cells = sweep.cells()
+        init_strip_corner[pieces, dtype, width, transposed, False](
+            cells,
+            strip_start,
+            height,
+            costs,
+            bounds,
+            top_cells,
+            top_delete_cells,
+            top_delete2_cells,
+            best,
+            best_row,
+            best_diagonal,
+        )
+        for local_diagonal in range(2, height + columns + 1):
+            var diagonal = strip_start + local_diagonal
+            var high = min(height, local_diagonal - 1)
+            var lag = columns - local_diagonal
+            var row = max(1, local_diagonal - columns)
+            while row <= high:
+                _ = cells.step[False, transposed](row, lag, substitute, gaps)
+                row += width
+            write_strip_borders[pieces, dtype, width, transposed](
+                cells,
+                local_diagonal,
+                diagonal,
+                height,
+                columns,
+                below,
+                costs,
+                down_start,
+                top_cells,
+                top_delete_cells,
+                top_delete2_cells,
+            )
+            cells.advance()
+            update_edge_ending[dtype, transposed](
+                diagonal,
+                strip_start,
+                strip_end,
+                bounds,
+                cells.filled(min(rows - strip_start, height)),
+                cells.filled(max(local_diagonal - columns, 0)),
+                best,
+                best_row,
+                best_diagonal,
+            )
+        top_cells[unsafe_offset=0] = edge_score[dtype, transposed](costs, strip_end, down_start, True)
+    return (best, best_row, best_diagonal, False)
+
+
 def swept_cells[
     pieces: Int, dtype: DType, width: Int, transposed: Bool, kind: Int, columns_kept: Bool, compared: Bool
 ](
@@ -77,291 +515,46 @@ def swept_cells[
     zdrop: Int,
     mut kept: List[Int],
 ) -> Tuple[Int, Int, Int, Bool]:
-    """The best score of an alignment starting and ending where `kind` allows, and the reference's and
-    the query's letters up to where it ends: of several such ends, for a local alignment the furthest
-    along both together, then along the reference; from the edges the one on the highest diagonal, the
-    furthest along the reference less the query, or with `highest` false the lowest; an extension's
-    as a local alignment's. With `columns_kept`, for a local alignment, `kept` holds after it the best
-    score of every column: of the cells with as many reference letters, `len(reference) + 1` of them.
-    `lookup` scores each pair, the reference's letter its row: a `Scoring`'s substitutions, the sequences
-    codes into them, or with `compared` a match's reward and `costs.mismatch`. An extension with a `zdrop` of zero or more
-    stops as KSW2's does: once a diagonal's best lies more than `zdrop`, plus an extension a diagonal
-    between them, below the best so far, the best so far stands.
-
-    Gotoh's recurrence over scores, a local alignment's every cell floored at zero, swept by
-    anti-diagonal (see `anti_diagonals`) in `width` lanes of `dtype`, as narrow as the scores allow (see
-    `local_alignment`). For a local alignment each lane keeps its best of the diagonal and the step it came
-    at, and the diagonal's best is placed only when it meets the best so far; one from the edges, `ends`
-    saying which letters at each end are free, ends on the last row or column, at most two cells a
-    diagonal, read once it is done."""
-    comptime Lanes = SIMD[dtype, width]
+    """Best alignment score and end under `kind` (see `anti_diagonals` and `local_alignment`)."""
     comptime Value = Scalar[dtype]
     comptime LOW = unreachable[dtype]()
-    # The lanes run along the shorter sequence, so the sweep's rows stay in the core's own cache:
-    # along the reference, or with `transposed` along the query.
     var down_letters = query if transposed else reference
     var across_letters = reference if transposed else query
-    var rows = len(down_letters)
-    var columns = len(across_letters)
-    comptime local = kind == ANYWHERE
-    # A local alignment and an extension end at any cell, the best so far kept as the sweep goes.
-    comptime anywhere_end = kind != FROM_EDGE
-    # The free letters at either end of the lanes' sequence and the other's; a local alignment's start
-    # is free everywhere.
-    var down_start = Int.max if local else (ends.second_begin if transposed else ends.first_begin)
-    var down_end = ends.second_end if transposed else ends.first_end
-    var across_start = Int.max if local else (ends.first_begin if transposed else ends.second_begin)
-    var across_end = ends.first_end if transposed else ends.second_end
-    # A gap's first letter pays the opening and its extension, each further letter the extension: a
-    # gap down the lanes is of the lanes' letters, the reference's a deletion's, across them the other's.
-    var down_opening = costs.opening if transposed else costs.deletion_opening
-    var down_extension = costs.extension if transposed else costs.deletion_extension
-    var down_opening2 = costs.opening2 if transposed else costs.deletion_opening2
-    var down_extension2 = costs.extension2 if transposed else costs.deletion_extension2
-    var across_opening = costs.deletion_opening if transposed else costs.opening
-    var across_extension = costs.deletion_extension if transposed else costs.extension
-    var across_opening2 = costs.deletion_opening2 if transposed else costs.opening2
-    var across_extension2 = costs.deletion_extension2 if transposed else costs.extension2
-    comptime two = pieces == 2
-    var gaps = GapLanes[dtype, width](
-        Lanes(Value(-down_opening - down_extension)),
-        Lanes(Value(-down_extension)),
-        Lanes(Value(-across_opening - across_extension)),
-        Lanes(Value(-across_extension)),
-        Lanes(Value(-down_opening2 - down_extension2) if two else 0),
-        Lanes(Value(-down_extension2) if two else 0),
-        Lanes(Value(-across_opening2 - across_extension2) if two else 0),
-        Lanes(Value(-across_extension2) if two else 0),
+    var bounds = make_sweep_bounds[kind == ANYWHERE, transposed](
+        len(down_letters), len(across_letters), costs, ends, highest, zdrop
     )
+    if bounds.rows == 0 or bounds.columns == 0:
+        return empty_sweep_result[transposed, kind, columns_kept](len(reference), costs, bounds, kept)
+    var gaps = make_gap_lanes[pieces, dtype, width, transposed](costs)
     var substitute = lookup.lanes[width, dtype, compared]()
-    var zero = Lanes(0)
-    # A Z-drop's slack a diagonal between two bests: the cheapest a gap grows a letter.
-    var slack = costs.cheapest_extension()
-    # What a lane past the diagonal's last row counts as: nothing a best could be.
-    var nothing = zero if local else Lanes(LOW)
-    var lane_index = Lanes()
-    comptime for lane in range(width):
-        lane_index[lane] = Value(lane)
-    # Each column's best as the lanes find it: by the lanes' own row along the reference, or along the
-    # query back from the reference's end, so a lane group's cells are always a run of the store.
+    var strip = bounds.rows if zdrop >= 0 else strip_rows[dtype, width, pieces]()
+    var top = List[Value](length=bounds.columns + 1 + width, fill=LOW)
+    var top_deletes = List[Value](length=bounds.columns + 1 + width, fill=LOW)
+    var top_deletes2 = List[Value](length=bounds.columns + 1 + width if pieces == 2 else 0, fill=LOW)
+    for column in range(bounds.columns + 1):
+        top[column] = edge_score[dtype, transposed](costs, column, bounds.across_start, False)
+    comptime if kind == FROM_EDGE:
+        var res = sweep_edge_strips[pieces, dtype, width, transposed, compared](
+            down_letters, across_letters, costs, bounds, substitute, gaps, top, top_deletes, top_deletes2, strip
+        )
+        return (res[0], res[2] - res[1], res[1], res[3]) if transposed else (res[0], res[1], res[2] - res[1], res[3])
     var column_best = List[Value](length=(len(reference) + 1 + width) if columns_kept else 0, fill=0)
-
-    @inline(.always)
-    def edge(letters: Int, free: Int, down: Bool) {imm costs} -> Value:
-        """A cell on the first column, `letters` of the lanes' sequence in with `down`, or on the first row,
-        of the other's: nothing within the `free` letters, past them a gap from where they end, at the
-        cheaper piece, a deletion's costs for the reference's letters."""
-        if letters <= free:
-            return 0
-        return Value(-costs.gap(letters - free, down != transposed))
-
-    if rows == 0 or columns == 0:
-        comptime if anywhere_end:
-            comptime if columns_kept:
-                kept = List[Int](length=len(reference) + 1, fill=0)
-            var empty_dropped = False
-            comptime if kind == FROM_ORIGIN:
-                var length = rows + columns
-                if zdrop >= 0 and length > 0:
-                    var along_reference = (rows > 0) != transposed
-                    empty_dropped = costs.gap(length, along_reference) > zdrop + slack * length
-            return (0, 0, 0, empty_dropped)
-        # One sequence empty: the alignment lies along the other's edge, ending within its free letters,
-        # the furthest such end on a tie.
-        var length = rows + columns
-        var start = down_start if rows > 0 else across_start
-        var finish = down_end if rows > 0 else across_end
-        # Letters along the reference raise the diagonal, along the query lower it.
-        var along_reference = (rows > 0) != transposed
-        var top = Int.min
-        var reach = 0
-        for letters in range(length + 1):
-            if length - letters > finish:
-                continue
-            var value = Int(edge(letters, start, rows > 0))
-            if value > top or (value == top and (along_reference == highest)):
-                top = value
-                reach = letters
-        var down = reach if rows > 0 else 0
-        var across = reach if columns > 0 else 0
-        if transposed:
-            return (top, across, down, False)
-        return (top, down, across, False)
-
-    var best = 0 if anywhere_end else Int.min
-    var best_row = 0
-    var best_diagonal = 0
-    # Whether a Z-drop gave the sweep up before it covered the matrix.
-    var dropped = False
-
-    @inline(.always)
-    def ending(
-        diagonal: Int,
-        first_row: Int,
-        last_row: Int,
-        on_last_row: Value,
-        on_last_column: Value,
-        mut best: Int,
-        mut best_row: Int,
-        mut best_diagonal: Int,
-    ) {imm rows, imm columns, imm across_end, imm down_end, imm highest}:
-        """The ends on anti-diagonal `diagonal` among rows `first_row ..= last_row`, its cells on the last row
-        and the last column given: those within the letters free there, the one on the highest diagonal, the
-        reference's letters less the query's, or with `highest` false the lowest, on a tie."""
-        for side in range(2):
-            var row = rows if side == 0 else diagonal - columns
-            if row < first_row or row > last_row or diagonal - row < 0 or diagonal - row > columns:
-                continue
-            if side == 0 and columns - (diagonal - row) > across_end:
-                continue
-            if side == 1 and rows - row > down_end:
-                continue
-            var value = Int(on_last_row if side == 0 else on_last_column)
-            # The reference's letters less the query's, from the lanes' row and the rest of the anti-diagonal.
-            var lean = (diagonal - 2 * row) if transposed else (2 * row - diagonal)
-            var best_lean = (best_diagonal - 2 * best_row) if transposed else (2 * best_row - best_diagonal)
-            var beyond = (lean > best_lean) if highest else (lean < best_lean)
-            if value > best or (value == best and beyond):
-                best = value
-                best_row = row
-                best_diagonal = diagonal
-
-    # The rows go in strips that stay in the core's first cache (see `strip_rows`), each swept by anti-diagonal
-    # from the row above it, which the strip before leaves in `top`: its scores, and its deletion layers, which
-    # a gap runs on through. A Z-drop judges a whole anti-diagonal at once, so it takes the rows in one strip.
-    var strip = rows if zdrop >= 0 else strip_rows[dtype, width, pieces]()
-    var top = List[Value](length=columns + 1 + width, fill=LOW)
-    var top_deletes = List[Value](length=columns + 1 + width, fill=LOW)
-    var top_deletes2 = List[Value](length=columns + 1 + width if two else 0, fill=LOW)
-    var top_cells = top.unsafe_ptr()
-    var top_delete_cells = top_deletes.unsafe_ptr()
-    var top_delete2_cells = top_deletes2.unsafe_ptr()
-    for column in range(columns + 1):
-        top_cells[unsafe_offset=column] = edge(column, across_start, False)
-    for strip_start in range(0, rows, strip):
-        var height = min(strip, rows - strip_start)
-        var strip_end = strip_start + height
-        var below = strip_end < rows
-        var sweep = AntiDiagonals[dtype, width, pieces](down_letters[strip_start:strip_end], across_letters, LOW)
-        var cells = sweep.cells()
-        # The strip's own diagonal one: the row above's first two cells, and its first row's first cell.
-        cells.two_back[unsafe_offset=0] = top_cells[unsafe_offset=0]
-        cells.one_back[unsafe_offset=0] = top_cells[unsafe_offset=1]
-        cells.deletes_back[unsafe_offset=0] = top_delete_cells[unsafe_offset=1]
-        comptime if two:
-            cells.deletes2_back[unsafe_offset=0] = top_delete2_cells[unsafe_offset=1]
-        cells.one_back[unsafe_offset=1] = edge(strip_start + 1, down_start, True)
-        comptime if not anywhere_end:
-            ending(
-                strip_start + 1,
-                strip_start,
-                strip_end,
-                cells.filled(min(rows - strip_start, height)),
-                cells.filled(max(1 - columns, 0)),
-                best,
-                best_row,
-                best_diagonal,
-            )
-        for local_diagonal in range(2, height + columns + 1):
-            # The anti-diagonal's place in the whole matrix, and its rows in the strip's.
-            var diagonal = strip_start + local_diagonal
-            var low = max(1, local_diagonal - columns)
-            var high = min(height, local_diagonal - 1)
-            var lag = columns - local_diagonal
-            var row = low
-            # Each lane's best on this diagonal, and the step it came at, the later on a tie.
-            var best_lanes = nothing
-            var best_step = zero
-            var step = Value(0)
-            while row <= high:
-                var score = cells.step[local, transposed](row, lag, substitute, gaps)
-                comptime if anywhere_end:
-                    # Lanes past the diagonal's last row hold no cell.
-                    var counted = score
-                    if row + width - 1 > high:
-                        counted = lane_index.lt(Lanes(Value(high - row + 1))).select(score, nothing)
-                    comptime if columns_kept:
-                        var whole_row = strip_start + row
-                        var at = column_best.unsafe_ptr().unsafe_offset(
-                            (columns - diagonal + whole_row) if transposed else whole_row
-                        )
-                        at.unsafe_store(max(at.unsafe_load[width=width](), counted))
-                    var later = counted.gt(best_lanes) if transposed else counted.ge(best_lanes)
-                    best_lanes = later.select(counted, best_lanes)
-                    best_step = later.select(Lanes(step), best_step)
-                    step += 1
-                row += width
-            comptime if anywhere_end:
-                # The diagonal's best, placed at its furthest row, when it meets the best so far: a higher score,
-                # or as high on a later diagonal, or on the same one, a strip apart, at a further row.
-                var most = Int(best_lanes.reduce_max())
-                if most > 0 and most >= best or (zdrop >= 0 and most < best):
-                    var furthest = 0 if not transposed else Int.max
-                    comptime for lane in range(width):
-                        if Int(best_lanes[lane]) == most:
-                            var at = strip_start + low + Int(best_step[lane]) * width + lane
-                            furthest = min(furthest, at) if transposed else max(furthest, at)
-                    var further = (furthest < best_row) if transposed else (furthest > best_row)
-                    var placed = most > 0 and (
-                        most > best
-                        or (most == best and (diagonal > best_diagonal or (diagonal == best_diagonal and further)))
-                    )
-                    if placed:
-                        best = most
-                        best_row = furthest
-                        best_diagonal = diagonal
-                    elif zdrop >= 0 and most < best:
-                        # A Z-drop: how far the diagonal's best has fallen, a gap's slack between them.
-                        var lean = (diagonal - 2 * furthest) if transposed else (2 * furthest - diagonal)
-                        var best_lean = (best_diagonal - 2 * best_row) if transposed else (2 * best_row - best_diagonal)
-                        if best - most > zdrop + slack * abs(lean - best_lean):
-                            dropped = True
-                            break
-            # The strip's last row, on this diagonal past its first column, for the strip below, if any.
-            var bottom_column = local_diagonal - height
-            if below and bottom_column >= 1 and bottom_column <= columns:
-                top_cells[unsafe_offset=bottom_column] = cells.current[unsafe_offset=height]
-                top_delete_cells[unsafe_offset=bottom_column] = cells.deletes[unsafe_offset=height]
-                comptime if two:
-                    top_delete2_cells[unsafe_offset=bottom_column] = cells.deletes2[unsafe_offset=height]
-            # The border cells of this diagonal, written after the lanes that may have run over them: the row
-            # above the strip, and its first column, free within the letters free there, past them a gap. No
-            # interior cell reads the first column's gap layers.
-            if local_diagonal <= columns:
-                cells.current[unsafe_offset=0] = top_cells[unsafe_offset=local_diagonal]
-                cells.deletes[unsafe_offset=0] = top_delete_cells[unsafe_offset=local_diagonal]
-                comptime if two:
-                    cells.deletes2[unsafe_offset=0] = top_delete2_cells[unsafe_offset=local_diagonal]
-            if local_diagonal <= height:
-                cells.current[unsafe_offset=local_diagonal] = edge(diagonal, down_start, True)
-                cells.inserts[unsafe_offset=local_diagonal] = LOW
-                comptime if two:
-                    cells.inserts2[unsafe_offset=local_diagonal] = LOW
-            cells.advance()
-            comptime if not anywhere_end:
-                ending(
-                    diagonal,
-                    strip_start,
-                    strip_end,
-                    cells.filled(min(rows - strip_start, height)),
-                    cells.filled(max(local_diagonal - columns, 0)),
-                    best,
-                    best_row,
-                    best_diagonal,
-                )
-        if dropped:
-            break
-        # The next strip's corner: this strip's last row's first cell.
-        top_cells[unsafe_offset=0] = edge(strip_end, down_start, True)
+    var res = sweep_anywhere_strips[pieces, dtype, width, transposed, kind == ANYWHERE, columns_kept, compared](
+        down_letters,
+        across_letters,
+        costs,
+        bounds,
+        substitute,
+        gaps,
+        column_best,
+        top,
+        top_deletes,
+        top_deletes2,
+        strip,
+    )
     comptime if columns_kept:
-        var length = len(reference)
-        kept = List[Int](length=length + 1, fill=0)
-        for letters in range(length + 1):
-            kept[letters] = Int(column_best[(columns - letters) if transposed else letters])
-    # `best_row` counts the lanes' sequence, the rest of the diagonal the other's.
-    if transposed:
-        return (best, best_diagonal - best_row, best_row, dropped)
-    return (best, best_row, best_diagonal - best_row, dropped)
+        finish_kept_columns[dtype, transposed](len(reference), bounds.columns, column_best, kept)
+    return (res[0], res[2] - res[1], res[1], res[3]) if transposed else (res[0], res[1], res[2] - res[1], res[3])
 
 
 def sweep_bits[kind: Int](costs: Costs, match_score: Int, rows: Int, columns: Int) -> Int:

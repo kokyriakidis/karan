@@ -648,6 +648,190 @@
         }
       ],
       "submitted_at": "2026-12-25T21:17:53+00:00"
+    },
+    {
+      "id": "r3-1",
+      "title": "Target-aware KSW_W, comptime _ksw_core_loop, in-place fix_cigar, decompose ksw2/ksw2_lanes/long_fill",
+      "category": "memory-perf",
+      "pattern": "simd-target-width",
+      "target_files": [
+        "karan/ksw2.mojo",
+        "karan/ksw2_lanes.mojo",
+        "karan/long_fill.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_long test_ksw2 test_ksw_ties"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w10-ksw2-fill",
+      "created_at": "2026-12-25T22:07:33+00:00",
+      "updated_at": "2026-12-25T22:16:04+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:15:58+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_long test_ksw2 test_ksw_ties",
+            "returncode": 0,
+            "stdout_tail": "ok    test_long  [ 501.751 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 633.674 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 4829.891 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nTotal wall time: 15s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Target-aware KSW_W=max(KSW_L,simd_width_of[DType.int8]()) (resolves to 16 on M5 Pro ARM64 NEON); comptime-specialized _ksw_core_loop[L,W,with_cigar,right] dispatched once per call; in-place fix_cigar (0 temp List allocs); decomposed ksw_extd2 (436->67 LOC, file max 101), ksw_lanes (250->72 LOC, file max 82), align1 (229->73 LOC, file max 99). ksw_extd2_gaps_2000x 13.895->8.857ms (1.57x), long_align_batch_1t 36.921->21.464ms (1.72x), long_align_batch_18t 4.199->2.469ms (1.70x). 0 warnings, all tests+fuzz pass.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:16:04+00:00"
+    },
+    {
+      "id": "r3-2",
+      "title": "Flat packed reversed ByteTexts in framed_spans/lane_free_alignments, _lane_share, skip i16, decompose lanes",
+      "category": "memory-perf",
+      "pattern": "flat-packed-buffers",
+      "target_files": [
+        "karan/lanes.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_determinism test_redteam"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w10-lanes-flat",
+      "created_at": "2026-12-25T22:07:33+00:00",
+      "updated_at": "2026-12-25T22:16:59+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:16:54+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_determinism test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9832.561 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 8844.167 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_redteam  [ 101.548 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nTotal wall time: 45s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Replaced per-pair heap String reversals in framed_spans and lane_free_alignments with flat PackedTexts/ByteTexts using parallel single-barrier SIMD reversed_into; switched lane_alignment_stage passes from next_share to _lane_share (note: lane_alignments is bytes-only with no int16 stage; lane_distances/lane_ends already skip int16 when settled); decomposed all 7 oversized functions (max LOC 92, 0 > 115). Tests: test_alignment 106/106, test_determinism 12/12, test_redteam 9/9 (0 warnings), test-wfa 10x 305/305. Bench vs r3_baseline: batch_infix_aln_4k_right_18t 9.469->7.375ms (1.28x), batch_infix_aln_4k_18t 8.338->7.423ms (1.12x), batch_affine_aln_20k_18t 5.645->5.402ms (1.04x), batch_unit_dist_200k_18t 7.475->7.058ms (1.06x), peak_rss 53.59->53.55MB.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:16:59+00:00"
+    },
+    {
+      "id": "r3-3",
+      "title": "AntiDiagonals.reset_strip reuse, per-diagonal max hoist in reached_from, decompose scored",
+      "category": "memory-perf",
+      "pattern": "workspace-reuse",
+      "target_files": [
+        "karan/anti_diagonals.mojo",
+        "karan/scored.mojo",
+        "karan/vector_score.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_determinism test_redteam"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w10-strip-reuse",
+      "created_at": "2026-12-25T22:07:33+00:00",
+      "updated_at": "2026-12-25T22:20:24+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:20:17+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_determinism test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9765.802 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 8766.129 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_redteam  [ 87.746 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nTotal wall time: 14s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added AntiDiagonals.reset_strip (write_row_letters + fill_buffer reusing capacities, zero stale bytes across taller->shorter strips, keeping others untouched), hoisted AntiDiagonals outside strip loops in scored.mojo and vector_score.mojo, hoisted per-diagonal max reduction out of reached_from inner SIMD loop with exact earliest-row rescan in cells.current, and decomposed swept_cells (297->52 LOC) into sweep_anywhere_strips (113 LOC) / sweep_edge_strips (81 LOC) + cold helpers keeping hot state local (avoided +0.28ms regression from extracting place_diagonal_hit). Max LOC: anti_diagonals=60, scored=113, vector_score=106. All 3 tests pass with strict warnings (test_alignment 106/106, test_determinism 12/12, test_redteam 9/9). Bench vs r3_baseline.json: scoring_local_score_3k_1t 1.349 vs 1.332 ms (0.99x), scoring_local_3k_1t 2.835 vs 2.848 ms (1.00x), scoring_global_3k_1t 0.791 vs 0.773 ms (0.98x), search_local_4k_1t 60.443 vs 59.803 ms (0.99x), search_local_4k_18t 6.553 vs 6.744 ms (1.03x), peak_rss_mb 53.56 vs 53.59.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:20:24+00:00"
+    },
+    {
+      "id": "r3-4",
+      "title": "Reuse EditSpace.frontier and bounds in band_doubling, stack Array in seeds, decompose band/edit_distance",
+      "category": "memory-perf",
+      "pattern": "workspace-reuse",
+      "target_files": [
+        "karan/band.mojo",
+        "karan/seeds.mojo",
+        "karan/edit_distance.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_redteam test_determinism"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T22:07:33+00:00",
+      "updated_at": "2026-12-25T22:07:33+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "r3-5",
+      "title": "Stack Array in start_threads, decompose gap_affine and traceback",
+      "category": "architecture",
+      "pattern": "decompose-large-fn",
+      "target_files": [
+        "karan/common.mojo",
+        "karan/gap_affine.mojo",
+        "karan/traceback.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_determinism test_redteam"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T22:07:33+00:00",
+      "updated_at": "2026-12-25T22:07:33+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "r3-6",
+      "title": "Decompose ksw_ties, lane_local, batches and audit TieBuffers",
+      "category": "architecture",
+      "pattern": "decompose-large-fn",
+      "target_files": [
+        "karan/ksw_ties.mojo",
+        "karan/lane_local.mojo",
+        "karan/batches.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_ksw_ties test_alignment test_determinism"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T22:07:33+00:00",
+      "updated_at": "2026-12-25T22:07:33+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "r3-7",
+      "title": "Round 3 parity, flat-buffer determinism, multi-strip local and band reuse tests",
+      "category": "validation",
+      "pattern": "adversarial-coverage",
+      "target_files": [
+        "tests/test_ksw2.mojo",
+        "tests/test_determinism.mojo",
+        "tests/test_redteam.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T22:07:33+00:00",
+      "updated_at": "2026-12-25T22:07:33+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
     }
   ]
 }

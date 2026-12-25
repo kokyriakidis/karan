@@ -8,16 +8,20 @@ from karan import (
     Placement,
     Scoring,
     Seed,
+    Ties,
     LongAligner,
     LongPreset,
     align,
     alignments,
     distance,
     distances,
+    score,
     scores,
     search,
 )
 from karan.gotoh import AffineGapCosts
+from karan.ksw2 import KswBuffers, KswResult, ksw_extd2
+from karan.long_fill import KSW_L, KSW_W, gen_mat
 
 
 def make_dna(length: Int, seed_val: UInt64) -> String:
@@ -38,8 +42,6 @@ def make_dna_bytes(length: Int, seed_val: UInt64) -> List[UInt8]:
         state = state * 6364136223846793005 + 1442695040888963407
         out.append(LETTERS.as_bytes()[Int(state >> 62)])
     return out^
-
-
 
 
 def make_nt4_bytes(length: Int, seed_val: UInt64) -> List[UInt8]:
@@ -233,7 +235,9 @@ def main() raises:
     t0 = perf_counter_ns()
     var sd_sink = 0
     for _ in range(10):
-        var sd_r = aligner.align_seeded(Span(ref_b), Span(qry_b), Span(seeds), Costs.two_piece(6, 6, 2, 24, 1), Mode.GLOBAL)
+        var sd_r = aligner.align_seeded(
+            Span(ref_b), Span(qry_b), Span(seeds), Costs.two_piece(6, 6, 2, 24, 1), Mode.GLOBAL
+        )
         sd_sink += sd_r.value().cost if sd_r else -1
     t1 = perf_counter_ns()
     emit("seeded_reuse_1mb_10x", Float64(t1 - t0) * 1e-6, sd_sink)
@@ -331,3 +335,35 @@ def main() raises:
     var bd200_18 = distances(l_refs, l_qrys, Costs.edit(), Mode.GLOBAL, threads=18)
     t1 = perf_counter_ns()
     emit("batch_unit_dist_200k_18t", Float64(t1 - t0) * 1e-6, bd200_18[0].value())
+
+    # 13. KSW2 gap-fill kernel (2000 x 60x60 + 200 x 250x250)
+    var kq60 = make_nt4_bytes(60, 11)
+    var kt60 = make_nt4_bytes(60, 22)
+    var kq250 = make_nt4_bytes(250, 33)
+    var kt250 = make_nt4_bytes(250, 44)
+    var kmat = gen_mat(2, 4, 1)
+    var kbuf = KswBuffers()
+    var kez = KswResult()
+    ksw_extd2[KSW_L, KSW_W](Span(kq60), Span(kt60), 5, Span(kmat), 4, 2, 24, 1, 500, 400, 0, 0, kbuf, kez)
+    t0 = perf_counter_ns()
+    var k_sink = 0
+    for _ in range(2_000):
+        ksw_extd2[KSW_L, KSW_W](Span(kq60), Span(kt60), 5, Span(kmat), 4, 2, 24, 1, 500, 400, 0, 0, kbuf, kez)
+        k_sink += kez.score
+    for _ in range(200):
+        ksw_extd2[KSW_L, KSW_W](Span(kq250), Span(kt250), 5, Span(kmat), 4, 2, 24, 1, 500, 400, 0, 0, kbuf, kez)
+        k_sink += kez.score
+    t1 = perf_counter_ns()
+    emit("ksw_extd2_gaps_2000x", Float64(t1 - t0) * 1e-6, k_sink)
+
+    # 14. INFIX batch with Ties.RIGHT (4,000 pairs) at 18T
+    t0 = perf_counter_ns()
+    var bi18_r = alignments(i_refs, i_qrys, affine, Mode.INFIX, ties=Ties.RIGHT, threads=18)
+    t1 = perf_counter_ns()
+    emit("batch_infix_aln_4k_right_18t", Float64(t1 - t0) * 1e-6, bi18_r[0].cost)
+
+    # 15. Scoring local score-only (3k bp) isolating swept_cells
+    t0 = perf_counter_ns()
+    var sls = score(sc_r, sc_q, scoring, Mode.local(), placement=Placement.on_cpu(1))
+    t1 = perf_counter_ns()
+    emit("scoring_local_score_3k_1t", Float64(t1 - t0) * 1e-6, sls)

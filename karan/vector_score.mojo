@@ -83,7 +83,10 @@ def reached_from[
 
     var substitute = lookup.lanes[width, dtype]()
     var steps = GapLanes[dtype, width].symmetric(Int(gaps.open), Int(gaps.extend))
-    var wanted = Lanes(Value(target))
+    if rows == 0 or columns == 0:
+        return (0, 0)
+    var wanted_scalar = Int(Value(target))
+    var nothing = Lanes(Scalar[dtype].min)
     var lane_rows = Lanes()
     comptime for lane in range(width):
         lane_rows[lane] = Value(lane)
@@ -102,6 +105,9 @@ def reached_from[
         top_delete_cells[unsafe_offset=column] = Value(border(column) + opened)
     var best_diagonal = Int.max
     var best_row = 0
+    # Construct once so `second` is reversed/copied once and all strip buffers are reused across strips.
+    var first_height = min(strip, rows)
+    var sweep = AntiDiagonals[dtype, width](first[end_row - first_height : end_row], second[:end_column], 0, True, True)
     for strip_start in range(0, rows, strip):
         # A strip's first interior cell lies on anti-diagonal `strip_start + 2`.
         if strip_start + 2 >= best_diagonal:
@@ -110,37 +116,37 @@ def reached_from[
         var strip_end = strip_start + height
         var below = strip_end < rows
         # Row `i` reads the `i`-th letter back from the end, and so does column `j`.
-        var sweep = AntiDiagonals[dtype, width](
-            first[end_row - strip_end : end_row - strip_start], second[:end_column], 0, True, True
-        )
+        if strip_start > 0:
+            sweep.reset_strip(first[end_row - strip_end : end_row - strip_start], 0, True)
         var cells = sweep.cells()
         cells.two_back[unsafe_offset=0] = Value(border(strip_start))
         cells.one_back[unsafe_offset=0] = top_cells[unsafe_offset=1]
         cells.deletes_back[unsafe_offset=0] = top_delete_cells[unsafe_offset=1]
         cells.one_back[unsafe_offset=1] = Value(border(strip_start + 1))
         cells.inserts_back[unsafe_offset=1] = Value(border(strip_start + 1) + opened)
-        var found = False
         for local_diagonal in range(2, height + columns + 1):
             var diagonal = strip_start + local_diagonal
             if diagonal >= best_diagonal:
                 break
+            var low = max(1, local_diagonal - columns)
             var high = min(height, local_diagonal - 1)
             var lag = columns - local_diagonal
-            var row = max(1, local_diagonal - columns)
+            var row = low
+            var diag_max = nothing
             while row <= high:
                 var score = cells.step(row, lag, substitute, steps)
-                var reached = score.ge(wanted) & lane_rows.lt(Lanes(Value(high - row + 1)))
-                if reached.reduce_or():
-                    # The lanes run by row, so the first that reached it is the diagonal's earliest.
-                    for lane in range(width):
-                        if reached[lane]:
-                            best_row = strip_start + row + lane
-                            best_diagonal = diagonal
-                            break
-                    found = True
-                    break
+                var counted = score
+                if row + width - 1 > high:
+                    counted = lane_rows.lt(Lanes(Value(high - row + 1))).select(score, nothing)
+                diag_max = max(diag_max, counted)
                 row += width
-            if found:
+            if Int(diag_max.reduce_max()) >= wanted_scalar:
+                # Scan the diagonal stored in `cells.current` to capture the exact earliest row.
+                for r in range(low, high + 1):
+                    if Int(cells.current[unsafe_offset=r]) >= wanted_scalar:
+                        best_row = strip_start + r
+                        best_diagonal = diagonal
+                        break
                 break
             # The strip's last row, on this diagonal past its first column, for the strip below, if any.
             var bottom_column = local_diagonal - height

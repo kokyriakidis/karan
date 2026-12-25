@@ -12,6 +12,7 @@ where a local alignment starts; `gotoh.vector_sweep_bands` a half's last row. `v
 keeps every diagonal of its band rather than the last two, so it shares the letters and the recurrence.
 """
 
+from std.memory import unsafe_memcpy, unsafe_memset
 from std.sys import size_of
 
 from .substitutions import SubstitutionLanes
@@ -162,6 +163,39 @@ struct GapLanes[dtype: DType, width: Int](ImplicitlyCopyable):
         )
 
 
+def write_row_letters[width: Int](mut letters: List[UInt8], down: ImmSpan[UInt8, _], backward: Bool):
+    """Writes `down`'s letters into `letters` in-place (reusing capacity when large enough), with a leading
+    zero and `width` trailing zero pad bytes so no stale bytes from a taller strip remain."""
+    var rows = len(down)
+    var size = rows + 1 + width
+    if len(letters) < size:
+        letters.resize(unsafe_uninit_length=size)
+    var to = letters.unsafe_ptr()
+    var source = down.unsafe_ptr()
+    to[unsafe_offset=0] = 0
+    if backward:
+        for row in range(1, rows + 1):
+            to[unsafe_offset=row] = source[unsafe_offset=rows - row]
+    elif rows > 0:
+        unsafe_memcpy(dest=to.unsafe_offset(1), src=source, count=rows)
+    unsafe_memset(to.unsafe_offset(rows + 1), UInt8(0), width)
+
+
+@always_inline
+def fill_buffer[dtype: DType](mut values: List[Scalar[dtype]], count: Int, value: Scalar[dtype]):
+    """Fills `values[0 ..< count]` with `value`, reusing capacity when already large enough."""
+    if len(values) < count:
+        values.resize(unsafe_uninit_length=count)
+    if count == 0:
+        return
+    var ptr = values.unsafe_ptr()
+    if value == Scalar[dtype](0):
+        unsafe_memset(ptr, UInt8(0), count)
+    else:
+        for i in range(count):
+            ptr[unsafe_offset=i] = value
+
+
 def row_letters[width: Int](down: ImmSpan[UInt8, _], backward: Bool = False) -> List[UInt8]:
     """The rows' letters as a sweep of `width` lanes loads them, row `i`'s at `i`, from one, so the cells of a
     diagonal from row `i` on read them from `i`; padded past the end by code zero, a letter of every table,
@@ -249,6 +283,31 @@ struct AntiDiagonals[dtype: DType, width: Int, pieces: Int = 1](Movable):
         self.deletes2 = List[Self.Value](length=size if two else 0, fill=gaps_fill)
         self.inserts2_back = List[Self.Value](length=size if two else 0, fill=gaps_fill)
         self.inserts2 = List[Self.Value](length=size if two else 0, fill=gaps_fill)
+
+    def reset_strip(
+        mut self,
+        down: ImmSpan[UInt8, _],
+        gaps_fill: Self.Value,
+        down_backward: Bool = False,
+    ):
+        """Re-prepare the sweep for a new strip `down`, keeping `self.others` untouched and reusing all buffer
+        capacities. Every cell is zeroed and every gap layer is filled with `gaps_fill`, leaving no stale data
+        from a taller previous strip."""
+        write_row_letters[Self.width](self.letters, down, down_backward)
+        var size = len(down) + 1 + Self.width
+        comptime two = Self.pieces == 2
+        fill_buffer(self.two_back, size, Self.Value(0))
+        fill_buffer(self.one_back, size, Self.Value(0))
+        fill_buffer(self.current, size, Self.Value(0))
+        fill_buffer(self.deletes_back, size, gaps_fill)
+        fill_buffer(self.deletes, size, gaps_fill)
+        fill_buffer(self.inserts_back, size, gaps_fill)
+        fill_buffer(self.inserts, size, gaps_fill)
+        comptime if two:
+            fill_buffer(self.deletes2_back, size, gaps_fill)
+            fill_buffer(self.deletes2, size, gaps_fill)
+            fill_buffer(self.inserts2_back, size, gaps_fill)
+            fill_buffer(self.inserts2, size, gaps_fill)
 
     def cells(mut self) -> DiagonalCells[Self.dtype, Self.width, Self.pieces, origin_of(self)]:
         """The diagonals as a sweep's steps read and write them, held in registers, the sweep's buffers kept

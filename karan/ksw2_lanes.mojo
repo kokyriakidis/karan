@@ -103,67 +103,82 @@ def _push(mut cigar: List[UInt32], op: Int, length: Int):
         cigar[len(cigar) - 1] += UInt32(length << 4)
 
 
-def ksw_lanes[
+struct _LaneParams[N: Int](ImplicitlyCopyable, TrivialRegisterPassable):
+    """Band and scoring vectors shared across all rows of one `ksw_lanes` batch."""
+
+    var w: Int
+    var narrowest: Int
+    var width: Int
+    var q: Int
+    var e: Int
+    var q2: Int
+    var e2: Int
+    var lane_w: SIMD[DType.int16, Self.N]
+    var qe: SIMD[DType.int16, Self.N]
+    var qe2: SIMD[DType.int16, Self.N]
+    var ev: SIMD[DType.int16, Self.N]
+    var e2v: SIMD[DType.int16, Self.N]
+    var qv: SIMD[DType.int16, Self.N]
+    var q2v: SIMD[DType.int16, Self.N]
+    var match_: SIMD[DType.int16, Self.N]
+    var mismatch: SIMD[DType.int16, Self.N]
+    var wild: SIMD[DType.int16, Self.N]
+
+    def __init__(
+        out self,
+        w: Int,
+        narrowest: Int,
+        width: Int,
+        q: Int,
+        e: Int,
+        q2: Int,
+        e2: Int,
+        a: Int,
+        b: Int,
+        ambi: Int,
+        lane_w: SIMD[DType.int16, Self.N],
+    ):
+        comptime V = SIMD[DType.int16, Self.N]
+        self.w = w
+        self.narrowest = narrowest
+        self.width = width
+        self.q = q
+        self.e = e
+        self.q2 = q2
+        self.e2 = e2
+        self.lane_w = lane_w
+        self.qe = V(Int16(q + e))
+        self.qe2 = V(Int16(q2 + e2))
+        self.ev = V(Int16(e))
+        self.e2v = V(Int16(e2))
+        self.qv = V(Int16(q))
+        self.q2v = V(Int16(q2))
+        self.match_ = V(Int16(a))
+        self.mismatch = V(Int16(-b))
+        self.wild = V(Int16(-ambi if ambi != 0 else -e2))  # KSW2's: a wildcard scored zero scores -e2
+
+
+@always_inline
+def _lanes_prepare_buffers[
     N: Int
 ](
-    targets: List[ImmPointer[UInt8, ImmUntrackedOrigin]],
-    target_lengths: List[Int],
+    lanes: Int,
     queries: List[ImmPointer[UInt8, ImmUntrackedOrigin]],
     query_lengths: List[Int],
-    a: Int,
-    b: Int,
-    ambi: Int,
-    q_in: Int,
-    e_in: Int,
-    q2_in: Int,
-    e2_in: Int,
+    n: Int,
+    m: Int,
+    width: Int,
     w: Int,
+    q: Int,
+    e: Int,
+    q2: Int,
+    e2: Int,
+    bands: List[Int],
     mut buf: LaneBuffers[N],
-    mut cigars: List[List[UInt32]],
-    bands: List[Int] = List[Int](),
-):
-    """Aligns up to `N` pairs (the `target_lengths[l]` letters at `targets[l]` against the `query_lengths[l]` at
-    `queries[l]`, codes 0 to 3 and the wildcard 4; the pointers are untracked, so the caller keeps the letters
-    alive past the call) end to end,
-    each its CIGAR into `cigars[l]` as KSW2's (`length << 4 | op`, `M` `I` `D`), all in the band `w`, or each in
-    its own band `bands[l]` (at most `w`) when `bands` are given."""
+) -> Tuple[SIMD[DType.int16, N], Int]:
+    """Prepares query columns, DP buffers, code buffer, per-lane bands, and initializes row 0."""
     comptime V = SIMD[DType.int16, N]
     comptime B = SIMD[DType.uint8, N]
-    var lanes = len(targets)
-    for lane in range(lanes):
-        debug_assert(
-            scores_fit(
-                target_lengths[lane],
-                query_lengths[lane],
-                bands[lane] if len(bands) > 0 else w,
-                a,
-                b,
-                ambi,
-                q_in,
-                e_in,
-                q2_in,
-                e2_in,
-            ),
-            "ksw_lanes: a pair's scores pass sixteen bits in its band (see scores_fit)",
-        )
-    var q = q_in
-    var e = e_in
-    var q2 = q2_in
-    var e2 = e2_in
-    if q2 + e2 < q + e:
-        var tq = q
-        q = q2
-        q2 = tq
-        var te = e
-        e = e2
-        e2 = te
-    var n = 0
-    var m = 0
-    for l in range(lanes):
-        n = max(n, target_lengths[l])
-        m = max(m, query_lengths[l])
-    # The query letters by column, a pair a lane; past a pair's end, and in lanes no pair holds, a letter that
-    # never matters (no cell a pair's alignment reads lies there).
     buf.query.resize(m + 1, B(0))
     for j in range(1, m + 1):
         var col = B(4)
@@ -174,32 +189,18 @@ def ksw_lanes[
     buf.h.resize(m + 2, V(NEG))
     buf.e1.resize(m + 2, V(NEG))
     buf.e2.resize(m + 2, V(NEG))
-    var width = 2 * w + 1
-    # Every code the walk back reads, this call writes first (a lane's band lies inside the batch's): the buffer
-    # grows uninitialized, its old codes not copied.
     var cells = (n + 1) * width
     if buf.codes.capacity() < cells:
         buf.codes = List[B](capacity=cells)
     else:
         buf.codes.clear()
     buf.codes.resize(unsafe_uninit_length=cells)
-    # Each lane's band, and the narrowest: between the narrowest's edge and the batch's, cells are masked per lane.
     var lane_w = V(Int16(w))
     var narrowest = w
     for l in range(min(lanes, len(bands))):
         lane_w[l] = Int16(bands[l])
         narrowest = min(narrowest, bands[l])
     var neg = V(NEG)
-    var qe = V(Int16(q + e))
-    var qe2 = V(Int16(q2 + e2))
-    var ev = V(Int16(e))
-    var e2v = V(Int16(e2))
-    var qv = V(Int16(q))
-    var q2v = V(Int16(q2))
-    var match_ = V(Int16(a))
-    var mismatch = V(Int16(-b))
-    var wild = V(Int16(-ambi if ambi != 0 else -e2))  # KSW2's: a wildcard scored zero scores -e2
-    # Row 0: insertions alone, the cheaper gap piece's.
     for j in range(m + 2):
         buf.h[j] = neg
         buf.e1[j] = neg
@@ -207,103 +208,107 @@ def ksw_lanes[
     for j in range(0, min(m, w - 1) + 1):
         var h0 = V(Int16(0)) if j == 0 else V(Int16(-min(q + j * e, q2 + j * e2)))
         buf.h[j] = V(Int16(j)).le(lane_w - 1).select(h0, neg) if j > narrowest - 1 else h0
-    var h = buf.h.unsafe_ptr()
-    var e1 = buf.e1.unsafe_ptr()
-    var e2p = buf.e2.unsafe_ptr()
-    var qc = buf.query.unsafe_ptr()
-    # Wildcards are rare in reads: a batch without one scores its cells without the check. (Past a pair's end its
-    # lane holds the wildcard, but no cell of the pair's own matrix reads those cells.)
-    var wildcards = False
-    for l in range(lanes):
-        wildcards = (
-            wildcards or _has_wildcard(targets[l], target_lengths[l]) or _has_wildcard(queries[l], query_lengths[l])
-        )
-    comptime M = _mask_type[N]()
-    # A cell's code, as eight masks of `N` bits (one a lane): which comparisons made `H` (deletion, insertion, second
-    # deletion, second insertion) and which gaps go on, in the `N` bytes the cell has.
-    var codes = buf.codes.unsafe_ptr().unsafe_bitcast[Scalar[M]]()
-    for i in range(1, n + 1):
-        var tl = B(4)
-        for l in range(lanes):
-            if i - 1 < target_lengths[l]:
-                tl[l] = targets[l][unsafe_offset=i - 1]
-        var lo = max(0, i - w)
-        var hi = min(m, i + w - 1)
-        var diag = h[unsafe_offset=lo - 1] if lo > 0 else neg
-        var left = neg
-        var f1 = neg
-        var f2 = neg
-        if lo == 0:
-            # Column 0: deletions alone.
-            var hv = V(Int16(-min(q + i * e, q2 + i * e2)))
-            var d1 = max(h[unsafe_offset=0] - qe, e1[unsafe_offset=0] - ev)
-            var d2 = max(h[unsafe_offset=0] - qe2, e2p[unsafe_offset=0] - e2v)
-            diag = h[unsafe_offset=0]
-            d1 = max(d1, neg)
-            d2 = max(d2, neg)
-            if i > narrowest:
-                # Column 0 lies outside the bands narrower than `i`.
-                var inside = V(Int16(i)).le(lane_w)
-                hv = inside.select(hv, neg)
-                d1 = inside.select(d1, neg)
-                d2 = inside.select(d2, neg)
-            h[unsafe_offset=0] = hv
-            e1[unsafe_offset=0] = d1
-            e2p[unsafe_offset=0] = d2
-            left = hv
-        var row = codes.unsafe_offset(8 * i * width)
-        comptime for checked in range(2):
-            # The row's cells, with the wildcard check (`checked`) or without; one of the two runs.
-            if (checked == 1) != wildcards:
-                continue
-            for j in range(max(lo, 1), hi + 1):
-                var up = h[unsafe_offset=j]
-                var qj = qc[unsafe_offset=j]
-                var sc = tl.eq(qj).select(match_, mismatch)
-                comptime if checked == 1:
-                    sc = (tl.eq(B(4)) | qj.eq(B(4))).select(wild, sc)
-                var z = diag + sc
-                var de1 = max(max(up - qe, e1[unsafe_offset=j] - ev), neg)
-                var de2 = max(max(up - qe2, e2p[unsafe_offset=j] - e2v), neg)
-                f1 = max(max(left - qe, f1 - ev), neg)
-                f2 = max(max(left - qe2, f2 - e2v), neg)
-                var from_e1 = de1.gt(z)
-                z = max(z, de1)
-                var from_f1 = f1.gt(z)
-                z = max(z, f1)
-                var from_e2 = de2.gt(z)
-                z = max(z, de2)
-                var from_f2 = f2.gt(z)
-                z = max(z, f2)
-                # Whether the next cell's gap of each layer continues this one.
-                var cell = row.unsafe_offset(8 * (j - i + w))
-                cell[unsafe_offset=0] = pack_bits[M](from_e1)
-                cell[unsafe_offset=1] = pack_bits[M](from_f1)
-                cell[unsafe_offset=2] = pack_bits[M](from_e2)
-                cell[unsafe_offset=3] = pack_bits[M](from_f2)
-                cell[unsafe_offset=4] = pack_bits[M](de1.gt(z - qv))
-                cell[unsafe_offset=5] = pack_bits[M](f1.gt(z - qv))
-                cell[unsafe_offset=6] = pack_bits[M](de2.gt(z - q2v))
-                cell[unsafe_offset=7] = pack_bits[M](f2.gt(z - q2v))
-                if j < i - narrowest or j > i + narrowest - 1:
-                    # Outside some lane's own band: there the cell is minus infinity.
-                    var inside = V(Int16(j)).ge(V(Int16(i)) - lane_w) & V(Int16(j)).le(V(Int16(i)) + lane_w - 1)
-                    z = inside.select(z, neg)
-                    de1 = inside.select(de1, neg)
-                    de2 = inside.select(de2, neg)
-                    f1 = inside.select(f1, neg)
-                    f2 = inside.select(f2, neg)
-                diag = up
-                h[unsafe_offset=j] = z
-                e1[unsafe_offset=j] = de1
-                e2p[unsafe_offset=j] = de2
-                left = z
-        # The cell just past the band holds nothing for the next row.
-        if hi + 1 <= m:
-            h[unsafe_offset=hi + 1] = neg
-            e1[unsafe_offset=hi + 1] = neg
-            e2p[unsafe_offset=hi + 1] = neg
-    # Each pair's walk back, `ksw_backtrack` by rows, from its last cell.
+    return (lane_w, narrowest)
+
+
+@always_inline
+def _lanes_fill_row[
+    N: Int, M: DType, checked: Bool
+](
+    i: Int,
+    m: Int,
+    tl: SIMD[DType.uint8, N],
+    p: _LaneParams[N],
+    h: MutPointer[SIMD[DType.int16, N], _],
+    e1: MutPointer[SIMD[DType.int16, N], _],
+    e2p: MutPointer[SIMD[DType.int16, N], _],
+    qc: ImmPointer[SIMD[DType.uint8, N], _],
+    codes: MutPointer[Scalar[M], _],
+):
+    """Fills one DP row across all `N` lanes, with `checked` specialized at compile time for wildcards."""
+    comptime V = SIMD[DType.int16, N]
+    comptime B = SIMD[DType.uint8, N]
+    var neg = V(NEG)
+    var lo = max(0, i - p.w)
+    var hi = min(m, i + p.w - 1)
+    var diag = h[unsafe_offset=lo - 1] if lo > 0 else neg
+    var left = neg
+    var f1 = neg
+    var f2 = neg
+    if lo == 0:
+        var hv = V(Int16(-min(p.q + i * p.e, p.q2 + i * p.e2)))
+        var d1 = max(max(h[unsafe_offset=0] - p.qe, e1[unsafe_offset=0] - p.ev), neg)
+        var d2 = max(max(h[unsafe_offset=0] - p.qe2, e2p[unsafe_offset=0] - p.e2v), neg)
+        diag = h[unsafe_offset=0]
+        if i > p.narrowest:
+            var inside = V(Int16(i)).le(p.lane_w)
+            hv = inside.select(hv, neg)
+            d1 = inside.select(d1, neg)
+            d2 = inside.select(d2, neg)
+        h[unsafe_offset=0] = hv
+        e1[unsafe_offset=0] = d1
+        e2p[unsafe_offset=0] = d2
+        left = hv
+    var row = codes.unsafe_offset(8 * i * p.width)
+    for j in range(max(lo, 1), hi + 1):
+        var up = h[unsafe_offset=j]
+        var qj = qc[unsafe_offset=j]
+        var sc = tl.eq(qj).select(p.match_, p.mismatch)
+        comptime if checked:
+            sc = (tl.eq(B(4)) | qj.eq(B(4))).select(p.wild, sc)
+        var z = diag + sc
+        var de1 = max(max(up - p.qe, e1[unsafe_offset=j] - p.ev), neg)
+        var de2 = max(max(up - p.qe2, e2p[unsafe_offset=j] - p.e2v), neg)
+        f1 = max(max(left - p.qe, f1 - p.ev), neg)
+        f2 = max(max(left - p.qe2, f2 - p.e2v), neg)
+        var from_e1 = de1.gt(z)
+        z = max(z, de1)
+        var from_f1 = f1.gt(z)
+        z = max(z, f1)
+        var from_e2 = de2.gt(z)
+        z = max(z, de2)
+        var from_f2 = f2.gt(z)
+        z = max(z, f2)
+        var cell = row.unsafe_offset(8 * (j - i + p.w))
+        cell[unsafe_offset=0] = pack_bits[M](from_e1)
+        cell[unsafe_offset=1] = pack_bits[M](from_f1)
+        cell[unsafe_offset=2] = pack_bits[M](from_e2)
+        cell[unsafe_offset=3] = pack_bits[M](from_f2)
+        cell[unsafe_offset=4] = pack_bits[M](de1.gt(z - p.qv))
+        cell[unsafe_offset=5] = pack_bits[M](f1.gt(z - p.qv))
+        cell[unsafe_offset=6] = pack_bits[M](de2.gt(z - p.q2v))
+        cell[unsafe_offset=7] = pack_bits[M](f2.gt(z - p.q2v))
+        if j < i - p.narrowest or j > i + p.narrowest - 1:
+            var inside = V(Int16(j)).ge(V(Int16(i)) - p.lane_w) & V(Int16(j)).le(V(Int16(i)) + p.lane_w - 1)
+            z = inside.select(z, neg)
+            de1 = inside.select(de1, neg)
+            de2 = inside.select(de2, neg)
+            f1 = inside.select(f1, neg)
+            f2 = inside.select(f2, neg)
+        diag = up
+        h[unsafe_offset=j] = z
+        e1[unsafe_offset=j] = de1
+        e2p[unsafe_offset=j] = de2
+        left = z
+    if hi + 1 <= m:
+        h[unsafe_offset=hi + 1] = neg
+        e1[unsafe_offset=hi + 1] = neg
+        e2p[unsafe_offset=hi + 1] = neg
+
+
+def _lanes_backtrack[
+    N: Int, M: DType
+](
+    lanes: Int,
+    target_lengths: List[Int],
+    query_lengths: List[Int],
+    width: Int,
+    w: Int,
+    lane_w: SIMD[DType.int16, N],
+    codes: ImmPointer[Scalar[M], _],
+    mut cigars: List[List[UInt32]],
+):
+    """Each pair's walk back, `ksw_backtrack` by rows, from its last cell."""
     cigars.resize(lanes, List[UInt32]())
     for l in range(lanes):
         ref cigar = cigars[l]
@@ -351,6 +356,106 @@ def ksw_lanes[
         if j > 0:
             _push(cigar, 1, j)
         cigar.reverse()
+
+
+def _lanes_fill_rows[
+    N: Int, M: DType, checked: Bool
+](
+    lanes: Int,
+    n: Int,
+    m: Int,
+    targets: List[ImmPointer[UInt8, ImmUntrackedOrigin]],
+    target_lengths: List[Int],
+    p: _LaneParams[N],
+    mut buf: LaneBuffers[N],
+):
+    """Runs all DP rows for one batch, with wildcard checking specialized at compile time."""
+    comptime B = SIMD[DType.uint8, N]
+    var h = buf.h.unsafe_ptr()
+    var e1 = buf.e1.unsafe_ptr()
+    var e2p = buf.e2.unsafe_ptr()
+    var qc = buf.query.unsafe_ptr()
+    var codes = buf.codes.unsafe_ptr().unsafe_bitcast[Scalar[M]]()
+    for i in range(1, n + 1):
+        var tl = B(4)
+        for l in range(lanes):
+            if i - 1 < target_lengths[l]:
+                tl[l] = targets[l][unsafe_offset=i - 1]
+        _lanes_fill_row[N, M, checked](i, m, tl, p, h, e1, e2p, qc, codes)
+
+
+def ksw_lanes[
+    N: Int
+](
+    targets: List[ImmPointer[UInt8, ImmUntrackedOrigin]],
+    target_lengths: List[Int],
+    queries: List[ImmPointer[UInt8, ImmUntrackedOrigin]],
+    query_lengths: List[Int],
+    a: Int,
+    b: Int,
+    ambi: Int,
+    q_in: Int,
+    e_in: Int,
+    q2_in: Int,
+    e2_in: Int,
+    w: Int,
+    mut buf: LaneBuffers[N],
+    mut cigars: List[List[UInt32]],
+    bands: List[Int] = List[Int](),
+):
+    """Aligns up to `N` pairs (the `target_lengths[l]` letters at `targets[l]` against the `query_lengths[l]` at
+    `queries[l]`, codes 0 to 3 and the wildcard 4; the pointers are untracked, so the caller keeps the letters
+    alive past the call) end to end,
+    each its CIGAR into `cigars[l]` as KSW2's (`length << 4 | op`, `M` `I` `D`), all in the band `w`, or each in
+    its own band `bands[l]` (at most `w`) when `bands` are given."""
+    comptime M = _mask_type[N]()
+    var lanes = len(targets)
+    for lane in range(lanes):
+        debug_assert(
+            scores_fit(
+                target_lengths[lane],
+                query_lengths[lane],
+                bands[lane] if len(bands) > 0 else w,
+                a,
+                b,
+                ambi,
+                q_in,
+                e_in,
+                q2_in,
+                e2_in,
+            ),
+            "ksw_lanes: a pair's scores pass sixteen bits in its band (see scores_fit)",
+        )
+    var q = q_in
+    var e = e_in
+    var q2 = q2_in
+    var e2 = e2_in
+    if q2 + e2 < q + e:
+        var tq = q
+        q = q2
+        q2 = tq
+        var te = e
+        e = e2
+        e2 = te
+    var n = 0
+    var m = 0
+    for l in range(lanes):
+        n = max(n, target_lengths[l])
+        m = max(m, query_lengths[l])
+    var width = 2 * w + 1
+    var band_info = _lanes_prepare_buffers[N](lanes, queries, query_lengths, n, m, width, w, q, e, q2, e2, bands, buf)
+    var params = _LaneParams[N](w, band_info[1], width, q, e, q2, e2, a, b, ambi, band_info[0])
+    var wildcards = False
+    for l in range(lanes):
+        wildcards = (
+            wildcards or _has_wildcard(targets[l], target_lengths[l]) or _has_wildcard(queries[l], query_lengths[l])
+        )
+    if wildcards:
+        _lanes_fill_rows[N, M, True](lanes, n, m, targets, target_lengths, params, buf)
+    else:
+        _lanes_fill_rows[N, M, False](lanes, n, m, targets, target_lengths, params, buf)
+    var codes = buf.codes.unsafe_ptr().unsafe_bitcast[Scalar[M]]()
+    _lanes_backtrack[N, M](lanes, target_lengths, query_lengths, width, w, params.lane_w, codes, cigars)
 
 
 def touches_band(cigar: List[UInt32], w: Int, margin: Int) -> Bool:

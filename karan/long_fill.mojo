@@ -5,6 +5,8 @@ Z-drop tested on each fill and the chain split where it drops, an inversion betw
 fixed and scored. Internal: the bodies keep the C's shape and names so that each function reads against its namesake.
 """
 
+from std.sys.info import simd_width_of
+
 from .chaining import SEED_IGNORE, SEED_LONG_JOIN, SEED_TANDEM, Packed, mg_log2
 from .ksw2 import KSW_EZ_APPROX_MAX, KSW_EZ_EXTZ_ONLY, KSW_EZ_REV_CIGAR, KSW_EZ_RIGHT, KswBuffers, KswResult, ksw_extd2
 from .long_regions import PARENT_TMP_PRI, PARENT_UNSET, Region, split_reg
@@ -13,8 +15,8 @@ from .long_types import CIGAR_DELETION, CIGAR_INSERTION, CIGAR_MATCH, LONG_TRACE
 
 comptime KSW_L = 16
 """The vector width `ksw_extd2` follows: minimap2's SSE build, so its CIGARs byte for byte."""
-comptime KSW_W = 64
-"""Cells `ksw_extd2` computes an instruction (AVX-512's 64 bytes), the same results as 16 at a time."""
+comptime KSW_W = max(KSW_L, simd_width_of[DType.int8]())
+"""Cells `ksw_extd2` computes an instruction (target SIMD width, at least `KSW_L`), the same results as 16 at a time."""
 
 
 def ksw_ll(
@@ -168,17 +170,17 @@ def fix_cigar(mut r: Region, qseq: Span[UInt8, _], tseq: Span[UInt8, _]) -> Tupl
             k = l
         k += 1
     if to_shrink:
-        var squeezed = List[UInt32](capacity=len(cigar))
-        for run in cigar:
-            if (run >> 4) != 0:
-                squeezed.append(run)
-        var merged = List[UInt32](capacity=len(squeezed))
-        for index in range(len(squeezed)):
-            if index == len(squeezed) - 1 or (squeezed[index] & 0xF) != (squeezed[index + 1] & 0xF):
-                merged.append(squeezed[index])
+        var write_idx = 0
+        for read_idx in range(len(cigar)):
+            var run = cigar[read_idx]
+            if (run >> 4) == 0:
+                continue
+            if write_idx > 0 and (cigar[write_idx - 1] & 0xF) == (run & 0xF):
+                cigar[write_idx - 1] += (run >> 4) << 4
             else:
-                squeezed[index + 1] += (squeezed[index] >> 4) << 4
-        cigar = merged^
+                cigar[write_idx] = run
+                write_idx += 1
+        cigar.shrink(write_idx)
     var qshift = 0
     var tshift = 0
     var first_op = Int(cigar[0] & 0xF)
@@ -193,10 +195,9 @@ def fix_cigar(mut r: Region, qseq: Span[UInt8, _], tseq: Span[UInt8, _]) -> Tupl
         else:
             r.rs += l
             tshift = l
-        var rest = List[UInt32](capacity=len(cigar) - 1)
         for index in range(1, len(cigar)):
-            rest.append(cigar[index])
-        cigar = rest^
+            cigar[index - 1] = cigar[index]
+        cigar.shrink(len(cigar) - 1)
     return (qshift, tshift)
 
 
@@ -573,55 +574,12 @@ def test_zdrop(
     return 1 if drop.max_zdrop > preset.zdrop else 0
 
 
-def align1(
-    mut buf: KswBuffers,
-    mut ez: KswResult,
-    preset: LongPreset,
-    reference: Span[UInt8, _],
-    qseq0: Span[UInt8, _],
-    qlen: Int,
-    mut r: Region,
-    mut a: List[Packed],
-    mat: List[Int8],
-    mut qrev: List[UInt8],
-    mut trev: List[UInt8],
-) raises AlignmentError -> Region:
-    """`mm_align1`, not spliced: the region aligned, and the region split off it where a fill Z-dropped (no
-    anchors when none)."""
-    var r2 = Region()
-    if r.cnt == 0:
-        return r2^
-    var ref_len = len(reference)
-    var rev = a[r.as_].reverse()
-    # The query strand that matches: the forward strand, or its reverse complement after it.
-    var qseq_all = qseq0[qlen:] if rev else qseq0[:qlen]
-    var bw = Int(Float64(preset.bw) * 1.5 + 1.0)
-    var bw_long = max(Int(Float64(preset.bw_long) * 1.5 + 1.0), bw)
-    var as1 = r.as_
-    var cnt1 = r.cnt
-    if preset.end_filter:
-        var ends = fix_bad_ends(r, a, preset.bw, preset.min_chain_score * 2)
-        as1 = ends[0]
-        cnt1 = ends[1]
-    filter_bad_seeds(as1, cnt1, a, 10, 40, preset.max_gap >> 1, 10)
-    filter_bad_seeds_alt(as1, cnt1, a, 30, preset.max_gap >> 1)
-    var ordered = step_over_unordered(as1, cnt1, a)
-    comptime if LONG_TRACE:
-        if ordered != cnt1:
-            trace(String(t"step_over_unordered\tregion={r.id}\tanchors={cnt1}\tkept_through={ordered}"))
-    cnt1 = ordered
-    var start = adjust_minier(a[as1])
-    var rs = start[0]
-    var qs = start[1]
-    var end = adjust_minier(a[as1 + cnt1 - 1])
-    var re = end[0]
-    var qe = end[1]
-
-    # How far the end extensions may reach.
-    var rs0 = Int(a[r.as_].reference_end()) + 1 - Int(a[r.as_].span())
+def _extend_bounds(
+    preset: LongPreset, r: Region, a: List[Packed], ref_len: Int, qlen: Int, rs: Int, qs: Int, re: Int, qe: Int
+) -> Tuple[Int, Int, Int, Int, Int, Int, Int, Int]:
+    """Computes `(rs0, qs0, rs1, qs1, re0, qe0, re1, qe1)` bounding how far the end extensions may reach."""
+    var rs0 = max(Int(a[r.as_].reference_end()) + 1 - Int(a[r.as_].span()), 0)
     var qs0 = Int(a[r.as_].query_end()) + 1 - Int(a[r.as_].span())
-    if rs0 < 0:
-        rs0 = 0
     var rs1 = 0
     var qs1 = 0
     var l = 0
@@ -643,11 +601,9 @@ def align1(
         qs0 = min(qs0, qs1)
         if l * preset.match_score > preset.gap_open:
             l += (l * preset.match_score - preset.gap_open) // preset.gap_extend
-        l = min(l, preset.max_gap)
-        l = min(l, rs)
+        l = min(min(l, preset.max_gap), rs)
         rs1 = max(rs1, rs - l)
-        rs0 = min(rs0, rs1)
-        rs0 = min(rs0, rs)
+        rs0 = min(min(rs0, rs1), rs)
     else:
         rs0 = rs
         qs0 = qs
@@ -674,53 +630,89 @@ def align1(
         qe0 = max(qe0, qe1)
         if l * preset.match_score > preset.gap_open:
             l += (l * preset.match_score - preset.gap_open) // preset.gap_extend
-        l = min(l, preset.max_gap)
-        l = min(l, ref_len - re)
+        l = min(min(l, preset.max_gap), ref_len - re)
         re1 = min(re1, re + l)
         re0 = max(re0, re1)
     else:
         re0 = re
         qe0 = qe
-    # Every letter of the reference this region's alignment reads lies in [rs0, re0).
-    check_codes("reference", reference[rs0:re0], rs0)
+    return (rs0, qs0, rs1, qs1, re0, qe0, re1, qe1)
 
-    if qs > 0 and rs > 0:
-        # The left extension, both pieces reversed, gaps as late as the score allows (early once turned back).
-        # Unequal spans can put qs0 past qs: the piece is then empty, as the C's negative length leaves KSW2 nothing.
-        var qrev_len = max(qs - qs0, 0)
-        qrev.resize(unsafe_uninit_length=qrev_len)
-        var qrev_ptr = qrev.unsafe_ptr()
-        for off in range(qrev_len):
-            qrev_ptr[unsafe_offset=off] = qseq_all[qs - 1 - off]
-        var trev_len = max(rs - rs0, 0)
-        trev.resize(unsafe_uninit_length=trev_len)
-        var trev_ptr = trev.unsafe_ptr()
-        for off in range(trev_len):
-            trev_ptr[unsafe_offset=off] = reference[rs - 1 - off]
-        align_pair(
-            preset,
-            Span(qrev),
-            Span(trev),
-            mat,
-            bw,
-            preset.end_bonus,
-            preset.zdrop_inv if r.split_inv else preset.zdrop,
-            KSW_EZ_EXTZ_ONLY | KSW_EZ_RIGHT | KSW_EZ_REV_CIGAR,
-            buf,
-            ez,
-        )
-        trace_fill("mm_align1:left", r.id, qs0, qs, rs0, rs, bw, -1, ez)
-        if len(ez.cigar) > 0:
-            append_cigar(r, ez.cigar)
-            r.dp_score += ez.max
-        rs1 = rs - (ez.mqe_t + 1 if ez.reach_end else ez.max_t + 1)
-        qs1 = qs - (qs - qs0 if ez.reach_end else ez.max_q + 1)
-    else:
-        rs1 = rs
-        qs1 = qs
-    re1 = rs
-    qe1 = qs
 
+def _align_left_end(
+    mut buf: KswBuffers,
+    mut ez: KswResult,
+    preset: LongPreset,
+    reference: Span[UInt8, _],
+    qseq_all: Span[UInt8, _],
+    mat: List[Int8],
+    bw: Int,
+    rs: Int,
+    qs: Int,
+    rs0: Int,
+    qs0: Int,
+    mut r: Region,
+    mut qrev: List[UInt8],
+    mut trev: List[UInt8],
+) -> Tuple[Int, Int]:
+    """Extends the left end of a chain with both pieces reversed, returning `(rs1, qs1)`."""
+    if qs <= 0 or rs <= 0:
+        return (rs, qs)
+    # The left extension, both pieces reversed, gaps as late as the score allows (early once turned back).
+    # Unequal spans can put qs0 past qs: the piece is then empty, as the C's negative length leaves KSW2 nothing.
+    var qrev_len = max(qs - qs0, 0)
+    qrev.resize(unsafe_uninit_length=qrev_len)
+    var qrev_ptr = qrev.unsafe_ptr()
+    for off in range(qrev_len):
+        qrev_ptr[unsafe_offset=off] = qseq_all[qs - 1 - off]
+    var trev_len = max(rs - rs0, 0)
+    trev.resize(unsafe_uninit_length=trev_len)
+    var trev_ptr = trev.unsafe_ptr()
+    for off in range(trev_len):
+        trev_ptr[unsafe_offset=off] = reference[rs - 1 - off]
+    align_pair(
+        preset,
+        Span(qrev),
+        Span(trev),
+        mat,
+        bw,
+        preset.end_bonus,
+        preset.zdrop_inv if r.split_inv else preset.zdrop,
+        KSW_EZ_EXTZ_ONLY | KSW_EZ_RIGHT | KSW_EZ_REV_CIGAR,
+        buf,
+        ez,
+    )
+    trace_fill("mm_align1:left", r.id, qs0, qs, rs0, rs, bw, -1, ez)
+    if len(ez.cigar) > 0:
+        append_cigar(r, ez.cigar)
+        r.dp_score += ez.max
+    var rs1 = rs - (ez.mqe_t + 1 if ez.reach_end else ez.max_t + 1)
+    var qs1 = qs - (qs - qs0 if ez.reach_end else ez.max_q + 1)
+    return (rs1, qs1)
+
+
+def _fill_anchors(
+    mut buf: KswBuffers,
+    mut ez: KswResult,
+    preset: LongPreset,
+    reference: Span[UInt8, _],
+    qseq_all: Span[UInt8, _],
+    qlen: Int,
+    mat: List[Int8],
+    bw_long: Int,
+    as1: Int,
+    cnt1: Int,
+    mut r: Region,
+    mut a: List[Packed],
+    mut rs: Int,
+    mut qs: Int,
+    mut re: Int,
+    mut qe: Int,
+    mut r2: Region,
+) -> Tuple[Bool, Int, Int]:
+    """Fills stretches between anchors, splitting the region on Z-drop. Returns `(dropped, re1, qe1)`."""
+    var re1 = rs
+    var qe1 = qs
     var dropped = False
     for k in range(1, cnt1):
         var flags = a[as1 + k].y
@@ -763,32 +755,112 @@ def align1(
                     if zdrop_code == 2:
                         r2.split_inv = True
                     comptime if LONG_TRACE:
-                        trace(String(t"mm_split_reg\tregion={r.id}\tat_anchor={j + 1}\tinversion={zdrop_code == 2}"))
+                        trace(String(t"mm_split_reg	region={r.id}	at_anchor={j + 1}	inversion={zdrop_code == 2}"))
                 break
             r.dp_score += ez.score
             rs = re
             qs = qe
+    return (dropped, re1, qe1)
 
+
+def _align_right_end(
+    mut buf: KswBuffers,
+    mut ez: KswResult,
+    preset: LongPreset,
+    reference: Span[UInt8, _],
+    qseq_all: Span[UInt8, _],
+    mat: List[Int8],
+    bw: Int,
+    re: Int,
+    qe: Int,
+    re0: Int,
+    qe0: Int,
+    mut r: Region,
+) -> Tuple[Int, Int]:
+    """Extends the right end of a chain, returning `(re1, qe1)`."""
+    align_pair(
+        preset,
+        qseq_all[qe:qe0],
+        reference[re:re0],
+        mat,
+        bw,
+        preset.end_bonus,
+        preset.zdrop,
+        KSW_EZ_EXTZ_ONLY,
+        buf,
+        ez,
+    )
+    trace_fill("mm_align1:right", r.id, qe, qe0, re, re0, bw, -1, ez)
+    if len(ez.cigar) > 0:
+        append_cigar(r, ez.cigar)
+        r.dp_score += ez.max
+    var re1 = re + (ez.mqe_t + 1 if ez.reach_end else ez.max_t + 1)
+    var qe1 = qe + (qe0 - qe if ez.reach_end else ez.max_q + 1)
+    return (re1, qe1)
+
+
+def align1(
+    mut buf: KswBuffers,
+    mut ez: KswResult,
+    preset: LongPreset,
+    reference: Span[UInt8, _],
+    qseq0: Span[UInt8, _],
+    qlen: Int,
+    mut r: Region,
+    mut a: List[Packed],
+    mat: List[Int8],
+    mut qrev: List[UInt8],
+    mut trev: List[UInt8],
+) raises AlignmentError -> Region:
+    """`mm_align1`, not spliced: the region aligned, and the region split off it where a fill Z-dropped (no
+    anchors when none)."""
+    if r.cnt == 0:
+        return Region()
+    var rev = a[r.as_].reverse()
+    # The query strand that matches: the forward strand, or its reverse complement after it.
+    var qseq_all = qseq0[qlen:] if rev else qseq0[:qlen]
+    var bw = Int(Float64(preset.bw) * 1.5 + 1.0)
+    var bw_long = max(Int(Float64(preset.bw_long) * 1.5 + 1.0), bw)
+    var as1 = r.as_
+    var cnt1 = r.cnt
+    if preset.end_filter:
+        var ends = fix_bad_ends(r, a, preset.bw, preset.min_chain_score * 2)
+        as1 = ends[0]
+        cnt1 = ends[1]
+    filter_bad_seeds(as1, cnt1, a, 10, 40, preset.max_gap >> 1, 10)
+    filter_bad_seeds_alt(as1, cnt1, a, 30, preset.max_gap >> 1)
+    var ordered = step_over_unordered(as1, cnt1, a)
+    comptime if LONG_TRACE:
+        if ordered != cnt1:
+            trace(String(t"step_over_unordered	region={r.id}	anchors={cnt1}	kept_through={ordered}"))
+    cnt1 = ordered
+    var start = adjust_minier(a[as1])
+    var rs = start[0]
+    var qs = start[1]
+    var end = adjust_minier(a[as1 + cnt1 - 1])
+    var re = end[0]
+    var qe = end[1]
+    var bounds = _extend_bounds(preset, r, a, len(reference), qlen, rs, qs, re, qe)
+    var rs0 = bounds[0]
+    var qs0 = bounds[1]
+    var re0 = bounds[4]
+    var qe0 = bounds[5]
+    # Every letter of the reference this region's alignment reads lies in [rs0, re0).
+    check_codes("reference", reference[rs0:re0], rs0)
+    var left = _align_left_end(buf, ez, preset, reference, qseq_all, mat, bw, rs, qs, rs0, qs0, r, qrev, trev)
+    var rs1 = left[0]
+    var qs1 = left[1]
+    var r2 = Region()
+    var fill = _fill_anchors(
+        buf, ez, preset, reference, qseq_all, qlen, mat, bw_long, as1, cnt1, r, a, rs, qs, re, qe, r2
+    )
+    var dropped = fill[0]
+    var re1 = fill[1]
+    var qe1 = fill[2]
     if not dropped and qe < qe0 and re < re0:
-        align_pair(
-            preset,
-            qseq_all[qe:qe0],
-            reference[re:re0],
-            mat,
-            bw,
-            preset.end_bonus,
-            preset.zdrop,
-            KSW_EZ_EXTZ_ONLY,
-            buf,
-            ez,
-        )
-        trace_fill("mm_align1:right", r.id, qe, qe0, re, re0, bw, -1, ez)
-        if len(ez.cigar) > 0:
-            append_cigar(r, ez.cigar)
-            r.dp_score += ez.max
-        re1 = re + (ez.mqe_t + 1 if ez.reach_end else ez.max_t + 1)
-        qe1 = qe + (qe0 - qe if ez.reach_end else ez.max_q + 1)
-
+        var right = _align_right_end(buf, ez, preset, reference, qseq_all, mat, bw, re, qe, re0, qe0, r)
+        re1 = right[0]
+        qe1 = right[1]
     r.rs = rs1
     r.re = re1
     if not rev:
