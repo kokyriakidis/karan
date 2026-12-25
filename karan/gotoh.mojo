@@ -672,8 +672,9 @@ struct RowPath(Movable):
         """The gapped rows of the path over rows `from_row + 1 ... to_row`; a global path's first starts with
         the insertions before its first row."""
         var letters = alphabet.as_bytes()
-        var top = List[UInt8]()
-        var bottom = List[UInt8]()
+        var cap = len(first) + len(second)
+        var top = List[UInt8](capacity=cap)
+        var bottom = List[UInt8](capacity=cap)
         if mode == AlignmentMode.GLOBAL:
             for column in range(Int(self.columns[0])):
                 top.append(GAP_BYTE)
@@ -842,17 +843,23 @@ def vector_sweep_bands[
     var substitute = lookup.lanes[width, dtype]()
     var lanes = GapLanes[dtype, width].symmetric(open, extend)
     var strip = strip_rows[dtype, width, 1]()
+    if rows == 0:
+        return
     var row_letters = first[area.row_from : area.row_to]
+    var first_height = min(strip, rows)
+    var first_letters = row_letters[rows - first_height : rows] if backward else row_letters[0:first_height]
+    var sweep = AntiDiagonals[dtype, width](
+        first_letters, second[area.column_from : area.column_to], 0, backward, backward
+    )
     for strip_start in range(0, rows, strip):
         var height = min(strip, rows - strip_start)
         var strip_end = strip_start + height
-        # Read backward, a strip's rows are the letters before the ones the strips above took.
-        var letters = row_letters[rows - strip_end : rows - strip_start] if backward else row_letters[
-            strip_start:strip_end
-        ]
-        var sweep = AntiDiagonals[dtype, width](
-            letters, second[area.column_from : area.column_to], 0, backward, backward
-        )
+        if strip_start > 0:
+            # Read backward, a strip's rows are the letters before the ones the strips above took.
+            var letters = row_letters[rows - strip_end : rows - strip_start] if backward else row_letters[
+                strip_start:strip_end
+            ]
+            sweep.reset_strip(letters, 0, backward)
         var cells = sweep.cells()
         # The strip's corner, and the two cells beside it, its diagonal one.
         cells.two_back[unsafe_offset=0] = Value(left_border(strip_start) if strip_start > 0 else 0)

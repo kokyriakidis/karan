@@ -517,6 +517,35 @@ struct LaneCosts(ImplicitlyCopyable, TrivialRegisterPassable):
         return 0
 
 
+@always_inline
+def _ksw2_ordered_costs(costs: LaneCosts) -> LaneCosts:
+    """Returns `costs` with each direction's gap pieces ordered by cheaper first letter, matching `ksw_ties`."""
+    var ordered = costs
+    if ordered.pieces == 2:
+        if (
+            ordered.deletion_opening2 + ordered.deletion_extension2
+            < ordered.deletion_opening + ordered.deletion_extension
+        ):
+            swap(ordered.deletion_opening, ordered.deletion_opening2)
+            swap(ordered.deletion_extension, ordered.deletion_extension2)
+        if (
+            ordered.insertion_opening2 + ordered.insertion_extension2
+            < ordered.insertion_opening + ordered.insertion_extension
+        ):
+            swap(ordered.insertion_opening, ordered.insertion_opening2)
+            swap(ordered.insertion_extension, ordered.insertion_extension2)
+    return ordered
+
+
+@always_inline
+def _ksw2_max_opening(costs: LaneCosts) -> Int:
+    """Largest gap-open-only penalty across all active gap pieces (for KSW2 uint8 saturation guard)."""
+    var max_open = max(costs.deletion_opening, costs.insertion_opening)
+    if costs.pieces == 2:
+        max_open = max(max_open, max(costs.deletion_opening2, costs.insertion_opening2))
+    return max_open
+
+
 struct LaneSpace[value: DType](Movable):
     """A worker's memory for its groups, kept from group to group: the letters side by side, a row of
     each layer, the group's pairs, and the pairs its first bands did not prove."""
@@ -838,7 +867,7 @@ def extended_bit(layer: Int) -> UInt8:
 
 
 def band_costs[
-    R: Texts, Q: Texts, value: DType
+    R: Texts, Q: Texts, value: DType, ksw2: Bool = False
 ](
     references: R,
     queries: Q,
@@ -901,15 +930,15 @@ def band_costs[
     space.group_has_sentinel = row_sent or col_sent
     if costs.letters > 0:
         if costs.pieces == 2:
-            return pieced_band_costs[value, 2, True](space, low, high, costs, every)
-        return pieced_band_costs[value, 1, True](space, low, high, costs, every)
+            return pieced_band_costs[value, 2, True, ksw2](space, low, high, costs, every)
+        return pieced_band_costs[value, 1, True, ksw2](space, low, high, costs, every)
     if costs.pieces == 2:
-        return pieced_band_costs[value, 2](space, low, high, costs, every)
-    return pieced_band_costs[value, 1](space, low, high, costs, every)
+        return pieced_band_costs[value, 2, False, ksw2](space, low, high, costs, every)
+    return pieced_band_costs[value, 1, False, ksw2](space, low, high, costs, every)
 
 
 def pieced_band_costs[
-    value: DType, pieces: Int, tabled: Bool = False
+    value: DType, pieces: Int, tabled: Bool = False, ksw2: Bool = False
 ](mut space: LaneSpace[value], low: Int, high: Int, costs: LaneCosts, every: Int) -> SIMD[value, lanes_of[value]()]:
     """`band_costs` at `pieces` gap pieces, each pair's cost from `costs.table` with `tabled`, the letters
     already side by side."""
@@ -929,21 +958,21 @@ def pieced_band_costs[
         var diagonals = space.found_diagonals
         ends_reached[value](space, low, high, 0, found, diagonals)
         space.found_diagonals = diagonals
-        swept[value, pieces, False, True, tabled](space, low, high, costs, 0, space.rows, found)
+        swept[value, pieces, False, True, tabled, ksw2](space, low, high, costs, 0, space.rows, found)
         return found
     for lane in range(len(space.members)):
         var column = Int(space.column_ends[lane])
         if space.row_ends[lane] == 0 and column >= low and column <= high:
             found[lane] = space.scores[column][lane]
     if every <= 0:
-        swept[value, pieces, False, False, tabled](space, low, high, costs, 0, space.rows, found)
+        swept[value, pieces, False, False, tabled, ksw2](space, low, high, costs, 0, space.rows, found)
         return found
     space.saved.clear()
     saved_row[value, pieces](space, low, high, 0)
     var row = 0
     while row < space.rows:
         var next = min(row + every, space.rows)
-        swept[value, pieces, False, False, tabled](space, low, high, costs, row, next, found)
+        swept[value, pieces, False, False, tabled, ksw2](space, low, high, costs, row, next, found)
         if space.stopped:
             # Every lane done: its walk, if any, stays in the rows kept so far.
             break
@@ -1026,7 +1055,9 @@ def restored_row[
             space.deletions2[column] = Lanes(FAR)
 
 
-def band_flags[value: DType](mut space: LaneSpace[value], low: Int, high: Int, costs: LaneCosts, start: Int, end: Int):
+def band_flags[
+    value: DType, ksw2: Bool = False
+](mut space: LaneSpace[value], low: Int, high: Int, costs: LaneCosts, start: Int, end: Int):
     """Sweeps rows `start + 1 ..= end` again, from the row `band_costs` kept at `start`, keeping each cell's
     flag in `space.flags`, a row after another from `start + 1` (see `swept`)."""
     var found = SIMD[value, lanes_of[value]()](0)
@@ -1036,18 +1067,18 @@ def band_flags[value: DType](mut space: LaneSpace[value], low: Int, high: Int, c
         else:
             restored_row[value, 2](space, low, high, start, start // space.every, end - start)
         if costs.letters > 0:
-            swept[value, 2, True, False, True](space, low, high, costs, start, end, found)
+            swept[value, 2, True, False, True, ksw2](space, low, high, costs, start, end, found)
         else:
-            swept[value, 2, True](space, low, high, costs, start, end, found)
+            swept[value, 2, True, False, False, ksw2](space, low, high, costs, start, end, found)
     else:
         if start == 0:
             first_row[value, 1](space, low, high, costs)
         else:
             restored_row[value, 1](space, low, high, start, start // space.every, end - start)
         if costs.letters > 0:
-            swept[value, 1, True, False, True](space, low, high, costs, start, end, found)
+            swept[value, 1, True, False, True, ksw2](space, low, high, costs, start, end, found)
         else:
-            swept[value, 1, True](space, low, high, costs, start, end, found)
+            swept[value, 1, True, False, False, ksw2](space, low, high, costs, start, end, found)
 
 
 def ends_reached[
@@ -1117,6 +1148,10 @@ struct _SweptCosts[value: DType](TrivialRegisterPassable):
     var delete_extend2: SIMD[Self.value, lanes_of[Self.value]()]
     var insert_open2: SIMD[Self.value, lanes_of[Self.value]()]
     var insert_extend2: SIMD[Self.value, lanes_of[Self.value]()]
+    var delete_open_only: SIMD[Self.value, lanes_of[Self.value]()]
+    var insert_open_only: SIMD[Self.value, lanes_of[Self.value]()]
+    var delete_open_only2: SIMD[Self.value, lanes_of[Self.value]()]
+    var insert_open_only2: SIMD[Self.value, lanes_of[Self.value]()]
 
     @staticmethod
     @always_inline
@@ -1132,6 +1167,10 @@ struct _SweptCosts[value: DType](TrivialRegisterPassable):
             Lanes(held[Self.value](costs.deletion_extension2)),
             Lanes(held[Self.value](costs.insertion_opening2 + costs.insertion_extension2)),
             Lanes(held[Self.value](costs.insertion_extension2)),
+            Lanes(held[Self.value](costs.deletion_opening)),
+            Lanes(held[Self.value](costs.insertion_opening)),
+            Lanes(held[Self.value](costs.deletion_opening2)),
+            Lanes(held[Self.value](costs.insertion_opening2)),
         )
 
 
@@ -1172,7 +1211,7 @@ def _swept_init_left[
 
 @always_inline
 def _record_cell_flag[
-    value: DType, pieces: Int
+    value: DType, pieces: Int, ksw2: Bool = False
 ](
     score: SIMD[value, lanes_of[value]()],
     equal: SIMD[DType.bool, lanes_of[value]()],
@@ -1189,9 +1228,31 @@ def _record_cell_flag[
     insertion2: SIMD[value, lanes_of[value]()],
     opened_insertion2: SIMD[value, lanes_of[value]()],
     extended_insertion2: SIMD[value, lanes_of[value]()],
+    swept_costs: _SweptCosts[value],
 ) -> SIMD[DType.uint8, lanes_of[value]()]:
     """Encodes a cell's winning backtrace source and gap-extension bits in tie priority order."""
     comptime Flags = SIMD[DType.uint8, lanes_of[value]()]
+    comptime if ksw2:
+        # KSW2 priority: ALIGNED (0) > D1 (1) > I1 (2) > D2 (3) > I2 (4).
+        var flag = Flags(UInt8(ALIGNED))
+        comptime if pieces == 2:
+            flag = insertion2.eq(score).select(Flags(UInt8(SECOND_PIECE_INSERTION)), flag)
+            flag = deletion2.eq(score).select(Flags(UInt8(SECOND_PIECE_DELETION)), flag)
+        flag = insertion.eq(score).select(Flags(UInt8(SECOND_GAP)), flag)
+        flag = deletion.eq(score).select(Flags(UInt8(FIRST_GAP)), flag)
+        flag = substituted.eq(score).select(Flags(UInt8(ALIGNED)), flag)
+        flag |= deletion.lt(added(score, swept_costs.delete_open_only)).select(Flags(extended_bit(FIRST_GAP)), Flags(0))
+        flag |= insertion.lt(added(score, swept_costs.insert_open_only)).select(
+            Flags(extended_bit(SECOND_GAP)), Flags(0)
+        )
+        comptime if pieces == 2:
+            flag |= deletion2.lt(added(score, swept_costs.delete_open_only2)).select(
+                Flags(extended_bit(SECOND_PIECE_DELETION)), Flags(0)
+            )
+            flag |= insertion2.lt(added(score, swept_costs.insert_open_only2)).select(
+                Flags(extended_bit(SECOND_PIECE_INSERTION)), Flags(0)
+            )
+        return flag
     # The lowest priority first, each source as cheap as the cell taking over from the last.
     var flag = insertion.eq(score).select(Flags(UInt8(SECOND_GAP)), Flags(UInt8(ALIGNED)))
     comptime if pieces == 2:
@@ -1234,7 +1295,7 @@ def _record_row_ends[
 
 @always_inline
 def _swept_columns[
-    value: DType, pieces: Int, record: Bool, tabled: Bool
+    value: DType, pieces: Int, record: Bool, tabled: Bool, ksw2: Bool = False
 ](
     first: Int,
     last: Int,
@@ -1288,7 +1349,7 @@ def _swept_columns[
             score = min(score, min(deletion2, insertion2))
             deletions2[unsafe_offset=column] = deletion2
         comptime if record:
-            row_flags[unsafe_offset=column] = _record_cell_flag[value, pieces](
+            row_flags[unsafe_offset=column] = _record_cell_flag[value, pieces, ksw2](
                 score,
                 equal,
                 substituted,
@@ -1304,6 +1365,7 @@ def _swept_columns[
                 insertion2,
                 opened_insertion2,
                 extended_insertion2,
+                swept_costs,
             )
         deletions[unsafe_offset=column] = deletion
         scores[unsafe_offset=column] = score
@@ -1315,7 +1377,7 @@ def _swept_columns[
 
 
 def swept[
-    value: DType, pieces: Int, record: Bool, free: Bool = False, tabled: Bool = False
+    value: DType, pieces: Int, record: Bool, free: Bool = False, tabled: Bool = False, ksw2: Bool = False
 ](
     mut space: LaneSpace[value],
     low: Int,
@@ -1365,7 +1427,7 @@ def swept[
             space.start_rows, costs, row, first, scores, deletions, deletions2
         )
         var row_flags = flags.unsafe_offset((row - start - 1) * span - row - low)
-        var least = _swept_columns[value, pieces, record, tabled](
+        var least = _swept_columns[value, pieces, record, tabled, ksw2](
             first,
             last,
             letter,
@@ -2157,6 +2219,55 @@ def walked[value: DType](space: LaneSpace[value], mut walk: Walk, start: Int, lo
     walk.layer = layer
 
 
+def _walk_ksw2[value: DType](space: LaneSpace[value], mut walk: Walk, start: Int, low: Int, high: Int):
+    """Takes `walk` up through KSW2 flags `band_flags[value, True]` kept over rows `start + 1` on, following
+    `ksw_ties._step_back`'s exact state machine."""
+    comptime WIDTH = lanes_of[value]()
+    var span = high - low + 1
+    var flags = space.flags.unsafe_ptr().unsafe_bitcast[UInt8]().unsafe_offset(walk.lane)
+    var row = walk.row
+    var column = walk.column
+    var layer = walk.layer
+    var out = walk.moves.unsafe_ptr()
+    var written = len(walk.moves)
+    var cell = ((row - start - 1) * span + column - row - low) * WIDTH
+    while row > start and column > 0:
+        var flag = flags[unsafe_offset=cell]
+        if layer == ALIGNED:
+            layer = Int(flag & SOURCE_MASK)
+        elif (flag & extended_bit(layer)) == 0:
+            layer = ALIGNED
+        if layer == ALIGNED:
+            layer = Int(flag & SOURCE_MASK)
+        if layer == ALIGNED:
+            out[unsafe_offset=written] = UInt8(ALIGNED)
+            row -= 1
+            column -= 1
+            cell -= span * WIDTH
+        elif layer == FIRST_GAP or layer == SECOND_PIECE_DELETION:
+            out[unsafe_offset=written] = UInt8(FIRST_GAP)
+            row -= 1
+            cell -= (span - 1) * WIDTH
+        else:
+            out[unsafe_offset=written] = UInt8(SECOND_GAP)
+            column -= 1
+            cell -= WIDTH
+        written += 1
+    if row == 0 or column == 0:
+        for _ in range(row):
+            out[unsafe_offset=written] = UInt8(FIRST_GAP)
+            written += 1
+        for _ in range(column):
+            out[unsafe_offset=written] = UInt8(SECOND_GAP)
+            written += 1
+        row = 0
+        column = 0
+    walk.moves.resize(unsafe_uninit_length=written)
+    walk.row = row
+    walk.column = column
+    walk.layer = layer
+
+
 @always_inline
 def stretch_rows[value: DType](rows: Int, pieces: Int) -> Int:
     """The rows between the ones a traceback keeps (see `band_costs`' `every`): the square root of a kept
@@ -2185,7 +2296,7 @@ def traced_bytes[value: DType](rows: Int, span: Int, every: Int, pieces: Int) ->
 
 
 def traced_group[
-    T: Texts, value: DType
+    T: Texts, value: DType, ksw2: Bool = False
 ](
     mut space: LaneSpace[value],
     mut walks: List[Walk],
@@ -2210,10 +2321,13 @@ def traced_group[
         for slot in range(len(walks)):
             needed = needed or walks[slot].row > start
         if needed:
-            band_flags[value](space, low, high, costs, start, min(start + every, space.rows))
+            band_flags[value, ksw2](space, low, high, costs, start, min(start + every, space.rows))
             for slot in range(len(walks)):
                 if walks[slot].row > start:
-                    walked[value](space, walks[slot], start, low, high)
+                    comptime if ksw2:
+                        _walk_ksw2[value](space, walks[slot], start, low, high)
+                    else:
+                        walked[value](space, walks[slot], start, low, high)
         start -= every
     for slot in range(len(walks)):
         ref walk = walks[slot]
@@ -2242,6 +2356,7 @@ def lane_alignments[
     costs_out: MutPointer[Optional[Int], _],
     moves_out: MutPointer[List[UInt8], _],
     settled: MutPointer[Bool, _],
+    ksw2: Bool = False,
 ) -> Int:
     """`lane_distances` for alignments: every pair `settled` does not mark that a byte's lanes hold, its
     global cost within `reference_band` into `costs_out` and its path's moves, right to left as
@@ -2256,20 +2371,23 @@ def lane_alignments[
     var before = 0
     for index in range(pairs):
         before += Int(settled[unsafe_offset=index])
-    if costs.fits_bytes():
+    var lane_costs = _ksw2_ordered_costs(costs) if ksw2 else costs
+    var sweep_left = False if ksw2 else left
+    if lane_costs.fits_bytes() and (not ksw2 or _ksw2_max_opening(lane_costs) < far_of[DType.uint8]()):
         lane_alignment_stage[T, DType.uint8](
             pairs,
             references,
             queries,
-            costs,
+            lane_costs,
             reference_band,
             max_cost,
-            left,
+            sweep_left,
             workers,
             budget,
             costs_out,
             moves_out,
             settled,
+            ksw2,
         )
     var after = 0
     for index in range(pairs):
@@ -2296,6 +2414,7 @@ def _align_first_group[
     costs_out: MutPointer[Optional[Int], _],
     moves_out: MutPointer[List[UInt8], _],
     settled: MutPointer[Bool, _],
+    ksw2: Bool = False,
 ):
     """Sweeps and traces one first-pass alignment group."""
     comptime WIDTH = lanes_of[value]()
@@ -2320,6 +2439,7 @@ def _align_first_group[
         return
     var found = band_costs[T, T, value](references, queries, space, low, high, costs, left, every)
     var check_sentinels = space.group_has_sentinel
+    var ksw2_limit = far_of[value]() - _ksw2_max_opening(costs)
     walks.clear()
     for lane in range(len(space.members)):
         var index = space.members[lane]
@@ -2339,12 +2459,20 @@ def _align_first_group[
             space.retries,
         )
         if verdict == PROVEN and cost <= max_cost:
-            walks.append(walk_of(lane, index, cost, references, queries))
+            if not ksw2 or cost < ksw2_limit:
+                walks.append(walk_of(lane, index, cost, references, queries))
         elif verdict == PROVEN or verdict == REFUSED:
             costs_out[unsafe_offset=index] = None
             settled[unsafe_offset=index] = True
     if len(walks) > 0:
-        traced_group[T, value](space, walks, low, high, costs, references, queries, left, costs_out, moves_out, settled)
+        if ksw2:
+            traced_group[T, value, True](
+                space, walks, low, high, costs, references, queries, left, costs_out, moves_out, settled
+            )
+        else:
+            traced_group[T, value, False](
+                space, walks, low, high, costs, references, queries, left, costs_out, moves_out, settled
+            )
 
 
 @always_inline
@@ -2365,6 +2493,7 @@ def _align_retry_group[
     costs_out: MutPointer[Optional[Int], _],
     moves_out: MutPointer[List[UInt8], _],
     settled: MutPointer[Bool, _],
+    ksw2: Bool = False,
 ):
     """Sweeps and traces one retry alignment group over its proven wider band."""
     var low, high = _fill_retry_group[value](space.members, retry_ptr, group, unproven)
@@ -2376,6 +2505,7 @@ def _align_retry_group[
         return
     var found = band_costs[T, T, value](references, queries, space, low, high, costs, left, every)
     var check_sentinels = space.group_has_sentinel
+    var ksw2_limit = far_of[value]() - _ksw2_max_opening(costs)
     walks.clear()
     for lane in range(len(space.members)):
         # The band holds the first one, so its cost is no dearer, and under a byte's 255.
@@ -2384,12 +2514,20 @@ def _align_retry_group[
             continue
         var cost = Int(found[lane])
         if cost <= max_cost:
-            walks.append(walk_of(lane, index, cost, references, queries))
+            if not ksw2 or cost < ksw2_limit:
+                walks.append(walk_of(lane, index, cost, references, queries))
         else:
             costs_out[unsafe_offset=index] = None
             settled[unsafe_offset=index] = True
     if len(walks) > 0:
-        traced_group[T, value](space, walks, low, high, costs, references, queries, left, costs_out, moves_out, settled)
+        if ksw2:
+            traced_group[T, value, True](
+                space, walks, low, high, costs, references, queries, left, costs_out, moves_out, settled
+            )
+        else:
+            traced_group[T, value, False](
+                space, walks, low, high, costs, references, queries, left, costs_out, moves_out, settled
+            )
 
 
 def _run_align_first_pass[
@@ -2408,6 +2546,7 @@ def _run_align_first_pass[
     costs_out: MutPointer[Optional[Int], _],
     moves_out: MutPointer[List[UInt8], _],
     settled: MutPointer[Bool, _],
+    ksw2: Bool = False,
 ) -> List[Int]:
     """Runs the first narrow-band alignment pass across workers and returns gathered retry tuples."""
     comptime WIDTH = lanes_of[value]()
@@ -2436,6 +2575,7 @@ def _run_align_first_pass[
         imm settled,
         imm retry_slots,
         imm moves_out,
+        imm ksw2,
     }:
         """Takes groups until none is left, settling and tracing every pair its band proves."""
         var space = LaneSpace[value]()
@@ -2463,6 +2603,7 @@ def _run_align_first_pass[
                     costs_out,
                     moves_out,
                     settled,
+                    ksw2,
                 )
 
     if first_workers == 1:
@@ -2486,6 +2627,7 @@ def _run_align_second_pass[
     costs_out: MutPointer[Optional[Int], _],
     moves_out: MutPointer[List[UInt8], _],
     settled: MutPointer[Bool, _],
+    ksw2: Bool = False,
 ):
     """Runs the wide-band retry alignment pass across workers."""
     comptime WIDTH = lanes_of[value]()
@@ -2512,6 +2654,7 @@ def _run_align_second_pass[
         imm unproven,
         imm retry_ptr,
         imm moves_out,
+        imm ksw2,
     }:
         """Takes groups of unproven pairs until none is left, settling and tracing each."""
         var space = LaneSpace[value]()
@@ -2537,6 +2680,7 @@ def _run_align_second_pass[
                     costs_out,
                     moves_out,
                     settled,
+                    ksw2,
                 )
 
     if second_workers == 1:
@@ -2560,6 +2704,7 @@ def lane_alignment_stage[
     costs_out: MutPointer[Optional[Int], _],
     moves_out: MutPointer[List[UInt8], _],
     settled: MutPointer[Bool, _],
+    ksw2: Bool = False,
 ):
     """`lane_alignments` in lanes of `value`, as `lane_stage` runs `lane_distances`'s, each band's flags
     kept and every pair it proves traced before the next group takes them; a band proves a pair only when
@@ -2568,8 +2713,9 @@ def lane_alignment_stage[
         return
     # The lanes' diagonals are the query's position less the reference's; reversed, a band leaving the
     # pair whole leaves it whole again.
+    var sweep_left = False if ksw2 else left
     var lane_band = Band(-reference_band.high, -reference_band.low)
-    var band = Band() if left else lane_band
+    var band = Band() if sweep_left else lane_band
     var order = dealt[T, T, value](
         pairs,
         references,
@@ -2577,20 +2723,23 @@ def lane_alignment_stage[
         costs,
         workers,
         settled,
-        lane_band if left else Band(),
+        lane_band if sweep_left else Band(),
         True,
         MAX_ALIGNMENT_LANE_LENGTH,
     )
     var placed = len(order)
     if placed == 0:
         return
+    var lane_costs = _ksw2_ordered_costs(costs) if ksw2 else costs
+    if ksw2 and _ksw2_max_opening(lane_costs) >= far_of[value]():
+        return
     var retries = _run_align_first_pass[T, value](
         references,
         queries,
-        costs,
+        lane_costs,
         band,
         max_cost,
-        left,
+        sweep_left,
         budget,
         placed,
         order.unsafe_ptr().as_imm(),
@@ -2598,11 +2747,23 @@ def lane_alignment_stage[
         costs_out,
         moves_out,
         settled,
+        ksw2,
     )
     if len(retries) < 4:
         return
     _run_align_second_pass[T, value](
-        references, queries, costs, max_cost, left, budget, retries, workers, costs_out, moves_out, settled
+        references,
+        queries,
+        lane_costs,
+        max_cost,
+        sweep_left,
+        budget,
+        retries,
+        workers,
+        costs_out,
+        moves_out,
+        settled,
+        ksw2,
     )
 
 
@@ -2896,6 +3057,7 @@ def lane_free_alignments[
     moves_out: MutPointer[List[UInt8], _],
     spans_out: MutPointer[Int, _],
     settled: MutPointer[Bool, _],
+    ksw2: Bool = False,
 ):
     """Every pair's alignment with `mode`'s free ends, no band, in lanes, as `gap_affine.free_ends_alignment`
     finds it one pair at a time: its cost into `costs_out`, None past `max_cost`; the span it aligns into
@@ -2911,8 +3073,9 @@ def lane_free_alignments[
     cost. A pair whose end lies on the first row or column, a path running along it, is left."""
     if pairs == 0:
         return
+    var find_right = right and not ksw2
     var framed: FramedSpans
-    if right:
+    if find_right:
         # The rule's frame: both sequences reversed, the free letters swapped end for end.
         var frame_mode = Mode(
             Mode.ENDS,
@@ -2954,7 +3117,7 @@ def lane_free_alignments[
 
     # The span's global alignment, at the same cost, the tie rule its own way, sliced in place without copying.
     var span_settled = List[Bool](length=pairs, fill=True)
-    _prepare_frame_spans(pairs, references, queries, right, framed, span_settled)
+    _prepare_frame_spans(pairs, references, queries, find_right, framed, span_settled)
     var span_costs = List[Optional[Int]](length=pairs, fill=None)
     var span_view = framed.spans.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
     _ = lane_alignments(
@@ -2964,11 +3127,12 @@ def lane_free_alignments[
         costs,
         Band(),
         max_cost,
-        not right,
+        not find_right,
         workers,
         budget,
         span_costs.unsafe_ptr(),
         moves_out,
         span_settled.unsafe_ptr(),
+        ksw2,
     )
     _commit_free_alignments(pairs, framed, span_settled, span_costs, costs_out, spans_out, settled)

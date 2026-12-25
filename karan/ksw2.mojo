@@ -254,8 +254,10 @@ def _ksw_init_buffers[
     var qr_n = (qlen_ + 1) * L
     _resize(buf.sfqr, sf_n + qr_n + W, UInt8(0))
     var sf = buf.sfqr.unsafe_ptr()
-    unsafe_memset(sf, 0, sf_n + qr_n + W)
-    unsafe_memcpy(dest=sf, src=target.unsafe_ptr(), count=tlen)
+    if tlen > 0:
+        unsafe_memcpy(dest=sf, src=target.unsafe_ptr(), count=tlen)
+    if sf_n > tlen:
+        unsafe_memset(sf.unsafe_offset(tlen), UInt8(0), sf_n - tlen)
     var qr = sf.unsafe_offset(sf_n)
     # The query back to front, 64 letters at a time.
     var qp = query.unsafe_ptr()
@@ -266,6 +268,7 @@ def _ksw_init_buffers[
     while k < qlen:
         qr[unsafe_offset=qlen - 1 - k] = qp[unsafe_offset=k]
         k += 1
+    unsafe_memset(qr.unsafe_offset(qlen), UInt8(0), qr_n + W - qlen)
     if not approx_max:
         _resize(buf.h, tlen_ * L + 16, Int32(0))
         var h = buf.h.unsafe_ptr()
@@ -491,6 +494,19 @@ def _ksw_core_loop[
 
 
 @always_inline
+def _reduce_half[
+    H: Int
+](vals: SIMD[DType.int32, 2 * H], idxs: SIMD[DType.int32, 2 * H]) -> Tuple[SIMD[DType.int32, H], SIMD[DType.int32, H]]:
+    """Halves `vals`/`idxs` lane-wise, keeping the greater score or the earlier index on a tie."""
+    var lo = vals.slice[H, offset=0]()
+    var hi = vals.slice[H, offset=H]()
+    var lo_at = idxs.slice[H, offset=0]()
+    var hi_at = idxs.slice[H, offset=H]()
+    var take = hi.gt(lo) | (hi.eq(lo) & hi_at.lt(lo_at))
+    return (take.select(hi, lo), take.select(hi_at, lo_at))
+
+
+@always_inline
 def _ksw_exact_max(
     r: Int,
     st0: Int,
@@ -520,7 +536,7 @@ def _ksw_exact_max(
         # takes the lanes in order, a later one only when strictly greater. The same here sixteen at a time:
         # each of the sixteen lanes keeps its first maximum, the lanes of one residue mod 4 then give their
         # class's maximum at its first position.
-        comptime M = 16
+        comptime M = max(4, 2 * simd_width_of[DType.int32]())
         var lanes = SIMD[DType.int32, M]()
         comptime for k in range(M):
             lanes[k] = Int32(k)
@@ -537,21 +553,28 @@ def _ksw_exact_max(
             best = gt.select(hv, best)
             at_best = gt.select(lanes + Int32(tk), at_best)
             tk += M
-        # Lanes 8 apart, then 4 apart, are of one class: the greater of each pair, at the earlier position on a tie.
-        var lo8 = best.slice[8, offset=0]()
-        var hi8 = best.slice[8, offset=8]()
-        var lo8_at = at_best.slice[8, offset=0]()
-        var hi8_at = at_best.slice[8, offset=8]()
-        var take8 = hi8.gt(lo8) | (hi8.eq(lo8) & hi8_at.lt(lo8_at))
-        var best8 = take8.select(hi8, lo8)
-        var at8 = take8.select(hi8_at, lo8_at)
-        var lo4 = best8.slice[4, offset=0]()
-        var hi4 = best8.slice[4, offset=4]()
-        var lo4_at = at8.slice[4, offset=0]()
-        var hi4_at = at8.slice[4, offset=4]()
-        var take4 = hi4.gt(lo4) | (hi4.eq(lo4) & hi4_at.lt(lo4_at))
-        var class_best = take4.select(hi4, lo4)
-        var class_at = take4.select(hi4_at, lo4_at)
+        # Lanes of the same residue mod 4 reduce to their class maximum at its earliest position.
+        var class_best: SIMD[DType.int32, 4]
+        var class_at: SIMD[DType.int32, 4]
+        comptime if M == 32:
+            var r16 = _reduce_half[16](rebind[SIMD[DType.int32, 32]](best), rebind[SIMD[DType.int32, 32]](at_best))
+            var r8 = _reduce_half[8](r16[0], r16[1])
+            var r4 = _reduce_half[4](r8[0], r8[1])
+            class_best = r4[0]
+            class_at = r4[1]
+        elif M == 16:
+            var r8 = _reduce_half[8](rebind[SIMD[DType.int32, 16]](best), rebind[SIMD[DType.int32, 16]](at_best))
+            var r4 = _reduce_half[4](r8[0], r8[1])
+            class_best = r4[0]
+            class_at = r4[1]
+        elif M == 8:
+            var r4 = _reduce_half[4](rebind[SIMD[DType.int32, 8]](best), rebind[SIMD[DType.int32, 8]](at_best))
+            class_best = r4[0]
+            class_at = r4[1]
+        else:
+            comptime assert M == 4, "M must be a power of two in {4, 8, 16, 32}"
+            class_best = rebind[SIMD[DType.int32, 4]](best)
+            class_at = rebind[SIMD[DType.int32, 4]](at_best)
         # The rest of the whole fours, after every position above.
         var lanes4 = lanes.slice[4, offset=0]()
         while tk < en1:

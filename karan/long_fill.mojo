@@ -691,6 +691,30 @@ def _align_left_end(
     return (rs1, qs1)
 
 
+def _is_exact_acgt_match(a: Span[UInt8, _], b: Span[UInt8, _]) -> Bool:
+    """True when `a` and `b` are equal byte-for-byte and every byte is a concrete base (< 4)."""
+    var n = len(a)
+    if n != len(b):
+        return False
+    var pa = a.unsafe_ptr()
+    var pb = b.unsafe_ptr()
+    comptime W = simd_width_of[DType.uint8]()
+    var four = SIMD[DType.uint8, W](4)
+    var i = 0
+    while i + W <= n:
+        var va = pa.unsafe_offset(i).unsafe_load[width=W]()
+        var vb = pb.unsafe_offset(i).unsafe_load[width=W]()
+        if (va.ne(vb) | va.ge(four)).reduce_or():
+            return False
+        i += W
+    while i < n:
+        var ca = pa[unsafe_offset=i]
+        if ca != pb[unsafe_offset=i] or ca >= 4:
+            return False
+        i += 1
+    return True
+
+
 def _fill_anchors(
     mut buf: KswBuffers,
     mut ez: KswResult,
@@ -728,6 +752,41 @@ def _fill_anchors(
             var bw1 = max(qe - qs, re - rs) if long_join else bw_long
             var qpiece = qseq_all[qs:qe]
             var tpiece = reference[rs:re]
+            var span_len = qe - qs
+            if (
+                span_len == re - rs
+                and span_len > 0
+                and preset.match_score > 0
+                and preset.mismatch >= 0
+                and preset.gap_open >= 0
+                and preset.gap_extend > 0
+                and preset.long_gap_open >= 0
+                and preset.long_gap_extend >= 0
+                and preset.zdrop >= 0
+                and not (preset.max_sw_mat > 0 and span_len * span_len > preset.max_sw_mat)
+                and _is_exact_acgt_match(qpiece, tpiece)
+            ):
+                var match_score = span_len * preset.match_score
+                var run = (UInt32(span_len) << 4) | UInt32(CIGAR_MATCH)
+                if len(r.cigar) > 0 and (r.cigar[len(r.cigar) - 1] & 0xF) == UInt32(CIGAR_MATCH):
+                    r.cigar[len(r.cigar) - 1] += UInt32(span_len) << 4
+                else:
+                    r.cigar.append(run)
+                r.has_p = True
+                r.dp_score += match_score
+                comptime if LONG_TRACE:
+                    ez.reset()
+                    ez.score = match_score
+                    ez.max = match_score
+                    ez.max_q = span_len - 1
+                    ez.max_t = span_len - 1
+                    ez.reach_end = True
+                    ez.zdropped = False
+                    ez.cigar.append(run)
+                    trace_fill("mm_align1:fill", r.id, qs, qe, rs, re, bw1, 0, ez)
+                rs = re
+                qs = qe
+                continue
             # First with the approximate maximum; again exactly where the CIGAR drops.
             align_pair(preset, qpiece, tpiece, mat, bw1, -1, preset.zdrop, KSW_EZ_APPROX_MAX, buf, ez)
             var zdrop_code = test_zdrop(preset, qpiece, tpiece, ez.cigar, mat)
@@ -755,7 +814,7 @@ def _fill_anchors(
                     if zdrop_code == 2:
                         r2.split_inv = True
                     comptime if LONG_TRACE:
-                        trace(String(t"mm_split_reg	region={r.id}	at_anchor={j + 1}	inversion={zdrop_code == 2}"))
+                        trace(String(t"mm_split_reg\tregion={r.id}\tat_anchor={j + 1}\tinversion={zdrop_code == 2}"))
                 break
             r.dp_score += ez.score
             rs = re
@@ -832,7 +891,7 @@ def align1(
     var ordered = step_over_unordered(as1, cnt1, a)
     comptime if LONG_TRACE:
         if ordered != cnt1:
-            trace(String(t"step_over_unordered	region={r.id}	anchors={cnt1}	kept_through={ordered}"))
+            trace(String(t"step_over_unordered\tregion={r.id}\tanchors={cnt1}\tkept_through={ordered}"))
     cnt1 = ordered
     var start = adjust_minier(a[as1])
     var rs = start[0]

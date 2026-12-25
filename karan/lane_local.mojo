@@ -6,6 +6,7 @@ query) per lane, sweeping the whole matrix a row at a time as SWIPE does (Rognes
 from std.atomic import Atomic
 from std.bit import count_leading_zeros
 from std.math import ceildiv
+from std.sys import llvm_intrinsic
 
 from .common import next_share, short_workers, spread
 from .lanes import BLOCK, TABLE_ENTRIES, Texts, lanes_of, pair_has_sentinel, side_by_side
@@ -114,8 +115,9 @@ def lane_local_scores[
 ) -> Int:
     """Every pair `settled` does not mark, its best local alignment's score into `scores_out` and `settled`
     set, many pairs at once, a pair a lane, both sequences swept whole, as Smith and Waterman's recurrence
-    with Gotoh's gaps runs, as SWIPE scores a database (Rognes, 2011): first in 16 bits, every pair whose
-    scores they hold, then the rest in 32. The pairs settled are counted.
+    with Gotoh's gaps runs, as SWIPE scores a database (Rognes, 2011): first in unsigned saturating 8 bits
+    when eligible (falling through early if group 0 mostly saturates), then in 16 bits, then the rest in 32.
+    The pairs settled are counted.
 
     A lane past its own letters reads `pads`, a byte for the references and one for the queries that
     match no letter and not each other, so a cell past them scores no more than the cell it came from and
@@ -126,21 +128,70 @@ def lane_local_scores[
     that."""
     if not costs.pads_lose() or pairs == 0:
         return 0
+    var byte_settled = 0
+    if _u8_eligible(costs, letters):
+        var all_settled: Bool
+        byte_settled, all_settled = _local_stage_u8(
+            pairs, references, queries, costs, pads, workers, scores_out, settled
+        )
+        if all_settled:
+            return byte_settled
     var narrow = local_stage[R, Q, DType.int16](
         pairs, references, queries, costs, pads, workers, scores_out, settled, letters, table
     )
     var wide = local_stage[R, Q, DType.int32](
         pairs, references, queries, costs, pads, workers, scores_out, settled, letters, table
     )
-    return narrow + wide
+    return byte_settled + narrow + wide
 
 
 def local_width[value: DType]() -> Int:
-    """A local score's lanes a group: 32 in 16 bits and 16 in 32, several registers' worth where the CPU's
-    are narrower: on the M2's 128 bits a step of 32 lanes, four registers' work with none waiting on
-    another, scored 20,000 references against a read in 83 ms where one register's 8 took 160, and 20,000
-    pairs under a table in 108 where they took 230."""
+    """A local score's lanes a group: 64 in unsigned 8 bits, 32 in 16 bits, and 16 in 32, several
+    registers' worth where the CPU's are narrower: on the M2's 128 bits a step of 32 lanes, four registers'
+    work with none waiting on another, scored 20,000 references against a read in 83 ms where one register's
+    8 took 160, and 20,000 pairs under a table in 108 where they took 230."""
+    comptime if value == DType.uint8:
+        return max(lanes_of[DType.uint8](), 64)
     return max(lanes_of[value](), 32 if value == DType.int16 else 16)
+
+
+@always_inline
+def _uadd_sat[width: Int](left: SIMD[DType.uint8, width], right: SIMD[DType.uint8, width]) -> SIMD[DType.uint8, width]:
+    return llvm_intrinsic["llvm.uadd.sat", SIMD[DType.uint8, width]](left, right)
+
+
+@always_inline
+def _usub_sat[width: Int](left: SIMD[DType.uint8, width], right: SIMD[DType.uint8, width]) -> SIMD[DType.uint8, width]:
+    return llvm_intrinsic["llvm.usub.sat", SIMD[DType.uint8, width]](left, right)
+
+
+def _u8_eligible(costs: LocalCosts, letters: Int) -> Bool:
+    """Whether `costs` fit unsigned 8-bit saturating SWIPE: uniform scoring, hit in [1, 127], and all
+    mismatch and gap open/extend magnitudes in [0, 255]."""
+    if letters != 0:
+        return False
+    if costs.hit < 1 or costs.hit > 127:
+        return False
+    if costs.mismatch > 0 or -costs.mismatch > 255:
+        return False
+    if costs.deletion_open > 0 or -costs.deletion_open > 255:
+        return False
+    if costs.deletion_extend > 0 or -costs.deletion_extend > 255:
+        return False
+    if costs.insertion_open > 0 or -costs.insertion_open > 255:
+        return False
+    if costs.insertion_extend > 0 or -costs.insertion_extend > 255:
+        return False
+    if costs.pieces == 2:
+        if costs.deletion_open2 > 0 or -costs.deletion_open2 > 255:
+            return False
+        if costs.deletion_extend2 > 0 or -costs.deletion_extend2 > 255:
+            return False
+        if costs.insertion_open2 > 0 or -costs.insertion_open2 > 255:
+            return False
+        if costs.insertion_extend2 > 0 or -costs.insertion_extend2 > 255:
+            return False
+    return True
 
 
 def _order_local_pairs[R: Texts](references: R, eligible: List[Int], workers: Int) -> List[Int]:
@@ -204,6 +255,241 @@ def _order_local_pairs[R: Texts](references: R, eligible: List[Int], workers: In
     for key in keys:
         order.append(key & ((1 << 32) - 1))
     return order^
+
+
+@always_inline
+def _score_local_group_u8[
+    R: Texts, Q: Texts
+](
+    group: Int,
+    held_pairs: Int,
+    order_ptr: MutPointer[Int, _],
+    references: R,
+    queries: Q,
+    mut space: LocalSpace[DType.uint8],
+    costs: LocalCosts,
+    pads: Tuple[UInt8, UInt8],
+    scores_out: MutPointer[Int32, _],
+    settled: MutPointer[Bool, _],
+) -> Tuple[Int, Int]:
+    """Score one 64-lane unsigned byte group, returning `(settled_count, sentinel_skipped_count)`."""
+    comptime WIDTH = local_width[DType.uint8]()
+    space.members.clear()
+    for slot in range(group * WIDTH, min(held_pairs, (group + 1) * WIDTH)):
+        space.members.append(order_ptr[unsafe_offset=slot])
+    var best: SIMD[DType.uint8, WIDTH]
+    if costs.pieces == 2:
+        best = _local_band_scores_u8[R, Q, 2](references, queries, space, costs, pads)
+    else:
+        best = _local_band_scores_u8[R, Q, 1](references, queries, space, costs, pads)
+    var settled_count = 0
+    var skipped = 0
+    var check_sentinels = space.group_has_sentinel
+    for lane in range(len(space.members)):
+        var member = space.members[lane]
+        if check_sentinels and pair_has_sentinel(references, queries, member):
+            skipped += 1
+            continue
+        if best[lane] < UInt8(255):
+            scores_out[unsafe_offset=member] = Int32(best[lane])
+            settled[unsafe_offset=member] = True
+            settled_count += 1
+    return (settled_count, skipped)
+
+
+def _local_stage_u8[
+    R: Texts, Q: Texts
+](
+    pairs: Int,
+    references: R,
+    queries: Q,
+    costs: LocalCosts,
+    pads: Tuple[UInt8, UInt8],
+    workers: Int,
+    scores_out: MutPointer[Int32, _],
+    settled: MutPointer[Bool, _],
+) -> Tuple[Int, Bool]:
+    """Run unsigned saturating 8-bit SWIPE over all unsettled pairs, using an adaptive first-group gate
+    when saturation is possible. Returns `(settled_count, all_eligible_settled)`."""
+    comptime WIDTH = local_width[DType.uint8]()
+    comptime LOCAL_CELLS_PER_WORKER: Int64 = 16_000_000
+    var eligible = List[Int](capacity=pairs)
+    var total_cells: Int64 = 0
+    var max_ref = 0
+    var max_qry = 0
+    for index in range(pairs):
+        if not settled[unsafe_offset=index]:
+            var rlen = references.length(index)
+            var qlen = queries.length(index)
+            eligible.append(index)
+            total_cells += Int64(rlen) * Int64(qlen)
+            max_ref = max(max_ref, rlen)
+            max_qry = max(max_qry, qlen)
+    var held_pairs = len(eligible)
+    if held_pairs == 0:
+        return (0, True)
+    var order = _order_local_pairs(references, eligible, workers)
+    var order_ptr = order.unsafe_ptr()
+    var groups = ceildiv(held_pairs, WIDTH)
+    var space0 = LocalSpace[DType.uint8]()
+    var first_group = 0
+    var g0_settled = 0
+    if Int64(min(max_ref, max_qry)) * Int64(costs.hit) >= 255:
+        var g0_skipped: Int
+        g0_settled, g0_skipped = _score_local_group_u8(
+            0, held_pairs, order_ptr, references, queries, space0, costs, pads, scores_out, settled
+        )
+        var checked_in_g0 = len(space0.members) - g0_skipped
+        if g0_settled * 2 < checked_in_g0:
+            return (g0_settled, False)
+        first_group = 1
+        if groups == 1:
+            return (g0_settled, g0_settled == held_pairs)
+    var rem_groups = groups - first_group
+    var cell_workers = Int(total_cells // LOCAL_CELLS_PER_WORKER)
+    var group_workers = max(min(short_workers(workers), min(rem_groups, cell_workers)), 1)
+    if group_workers == 1:
+        var extra_settled = 0
+        for group in range(first_group, groups):
+            var s, _ = _score_local_group_u8(
+                group, held_pairs, order_ptr, references, queries, space0, costs, pads, scores_out, settled
+            )
+            extra_settled += s
+        var total_settled = g0_settled + extra_settled
+        return (total_settled, total_settled == held_pairs)
+    var taken = Atomic[Int64](0)
+    var settled_by_worker = List[Int](length=group_workers, fill=0)
+    var settled_ptr = settled_by_worker.unsafe_ptr()
+
+    def sweep(
+        worker: Int,
+    ) {
+        mut taken,
+        imm references,
+        imm queries,
+        imm costs,
+        imm pads,
+        imm first_group,
+        imm rem_groups,
+        imm group_workers,
+        imm held_pairs,
+        imm order_ptr,
+        imm scores_out,
+        imm settled,
+        imm settled_ptr,
+    }:
+        var space = LocalSpace[DType.uint8]()
+        var last_share = 0
+        var worker_settled = 0
+        while True:
+            var share = next_share(taken, rem_groups, group_workers, last_share)
+            if share[0] >= rem_groups:
+                settled_ptr[unsafe_offset=worker] = worker_settled
+                return
+            for offset in range(share[0], share[1]):
+                var s, _ = _score_local_group_u8(
+                    first_group + offset,
+                    held_pairs,
+                    order_ptr,
+                    references,
+                    queries,
+                    space,
+                    costs,
+                    pads,
+                    scores_out,
+                    settled,
+                )
+                worker_settled += s
+
+    spread(sweep, group_workers, group_workers)
+    var total_settled = g0_settled
+    for worker in range(group_workers):
+        total_settled += settled_by_worker[worker]
+    return (total_settled, total_settled == held_pairs)
+
+
+def _local_band_scores_u8[
+    R: Texts, Q: Texts, pieces: Int
+](
+    references: R,
+    queries: Q,
+    mut space: LocalSpace[DType.uint8],
+    costs: LocalCosts,
+    pads: Tuple[UInt8, UInt8],
+) -> SIMD[
+    DType.uint8, local_width[DType.uint8]()
+]:
+    """Unsigned saturating 8-bit SWIPE sweep over `space.members`; any lane with `best < 255` is exact."""
+    comptime WIDTH = local_width[DType.uint8]()
+    comptime Lanes = SIMD[DType.uint8, WIDTH]
+    comptime two = pieces == 2
+    var rows = 0
+    var columns = 0
+    for lane in range(len(space.members)):
+        rows = max(rows, references.length(space.members[lane]))
+        columns = max(columns, queries.length(space.members[lane]))
+    space.row_letters.resize(unsafe_uninit_length=ceildiv(max(rows, 1), BLOCK) * BLOCK * WIDTH)
+    space.column_letters.resize(unsafe_uninit_length=ceildiv(max(columns, 1), BLOCK) * BLOCK * WIDTH)
+    var row_sent = side_by_side[R, WIDTH](
+        references, space.members, rows, space.staging, space.row_letters.unsafe_ptr(), False, Int(pads[0])
+    )
+    var col_sent = side_by_side[Q, WIDTH](
+        queries, space.members, columns, space.staging, space.column_letters.unsafe_ptr(), False, Int(pads[1])
+    )
+    space.group_has_sentinel = row_sent or col_sent
+    var zero = Lanes(0)
+    space.score_row.resize(unsafe_uninit_length=columns + 1)
+    space.deletion_row.resize(unsafe_uninit_length=columns + 1)
+    var scores = space.score_row.unsafe_ptr()
+    var deletions = space.deletion_row.unsafe_ptr()
+    for column in range(columns + 1):
+        scores[unsafe_offset=column] = zero
+        deletions[unsafe_offset=column] = zero
+    comptime if two:
+        space.deletion2_row.resize(unsafe_uninit_length=columns + 1)
+        var deletions2_init = space.deletion2_row.unsafe_ptr()
+        for column in range(columns + 1):
+            deletions2_init[unsafe_offset=column] = zero
+    var deletions2 = space.deletion2_row.unsafe_ptr()
+    var hit = Lanes(UInt8(costs.hit))
+    var mismatch_cost = Lanes(UInt8(-costs.mismatch))
+    var del_open = Lanes(UInt8(-costs.deletion_open))
+    var del_extend = Lanes(UInt8(-costs.deletion_extend))
+    var ins_open = Lanes(UInt8(-costs.insertion_open))
+    var ins_extend = Lanes(UInt8(-costs.insertion_extend))
+    var del_open2 = Lanes(UInt8(-costs.deletion_open2))
+    var del_extend2 = Lanes(UInt8(-costs.deletion_extend2))
+    var ins_open2 = Lanes(UInt8(-costs.insertion_open2))
+    var ins_extend2 = Lanes(UInt8(-costs.insertion_extend2))
+    var best = zero
+    var row_source = space.row_letters.unsafe_ptr()
+    var column_source = space.column_letters.unsafe_ptr()
+    for row in range(1, rows + 1):
+        var letter = row_source.unsafe_offset((row - 1) * WIDTH).unsafe_load[width=WIDTH]()
+        var diagonal = zero
+        var left = zero
+        var insertion = zero
+        var insertion2 = zero
+        for column in range(1, columns + 1):
+            var other = column_source.unsafe_offset((column - 1) * WIDTH).unsafe_load[width=WIDTH]()
+            var above = scores[unsafe_offset=column]
+            var deletion = max(_usub_sat(above, del_open), _usub_sat(deletions[unsafe_offset=column], del_extend))
+            insertion = max(_usub_sat(left, ins_open), _usub_sat(insertion, ins_extend))
+            var paired = letter.eq(other).select(_uadd_sat(diagonal, hit), _usub_sat(diagonal, mismatch_cost))
+            var score = max(max(paired, deletion), insertion)
+            comptime if two:
+                var deletion2 = max(
+                    _usub_sat(above, del_open2), _usub_sat(deletions2[unsafe_offset=column], del_extend2)
+                )
+                insertion2 = max(_usub_sat(left, ins_open2), _usub_sat(insertion2, ins_extend2))
+                deletions2[unsafe_offset=column] = deletion2
+                score = max(score, max(deletion2, insertion2))
+            deletions[unsafe_offset=column] = deletion
+            scores[unsafe_offset=column] = score
+            best = max(best, score)
+            diagonal = above
+            left = score
+    return best
 
 
 @always_inline
@@ -411,8 +697,11 @@ def local_band_scores[
     var alphabet = SIMD[DType.uint8, WIDTH](UInt8(letters))
     for row in range(1, rows + 1):
         var letter = row_source.unsafe_offset((row - 1) * WIDTH).unsafe_load[width=WIDTH]()
-        var row_entries = letter * UInt8(letters)
-        var row_padded = letter.ge(alphabet)
+        var row_entries = SIMD[DType.uint8, WIDTH](0)
+        var row_padded = SIMD[DType.bool, WIDTH](fill=False)
+        comptime if tabled:
+            row_entries = letter * UInt8(letters)
+            row_padded = letter.ge(alphabet)
         var diagonal = Lanes(0)
         var left = Lanes(0)
         var insertion = none

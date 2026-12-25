@@ -977,6 +977,7 @@ def alignments_in_lanes[
             found,
             paths,
             settled,
+            ties == Ties.KSW2,
         )
     else:
         lane_free_alignments(
@@ -993,6 +994,7 @@ def alignments_in_lanes[
             paths,
             spans,
             settled,
+            ties == Ties.KSW2,
         )
     return penalties
 
@@ -1039,10 +1041,11 @@ def spelled_from_lanes(
     eqx: Bool,
     limit: Int,
     mut space: SearchSpace,
+    ksw2_traced: Bool = False,
 ) -> Optional[Alignment]:
-    """Spells a lane-settled pair's alignment and, when `ties == Ties.KSW2`, rewrites its CIGAR under KSW2's tie
-    rule. Shared by Mojo batches and the C API."""
-    if ties != Ties.KSW2:
+    """Spells a lane-settled pair's alignment and, when `ties == Ties.KSW2` and the lanes did not trace KSW2
+    directly (`ksw2_traced`), rewrites its CIGAR under KSW2's tie rule. Shared by Mojo batches and the C API."""
+    if ties != Ties.KSW2 or ksw2_traced:
         return alignment_from_lanes(reference, query, cost, moves^, span, penalties, eqx, limit)
     var first_start = span[unsafe_offset=0]
     var first_end = span[unsafe_offset=1]

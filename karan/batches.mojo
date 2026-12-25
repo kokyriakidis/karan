@@ -304,6 +304,7 @@ def _align_pair(
             eqx,
             limit,
             space,
+            ties == Ties.KSW2,
         )
         if spelled:
             results_ptr[unsafe_offset=index] = spelled^
@@ -457,7 +458,7 @@ def _laned_alignments(
         mode,
         band,
         max_cost,
-        Ties.LEFT if ties == Ties.KSW2 else ties,
+        ties,
         workers,
         limit,
         laned_ptr,
@@ -536,45 +537,24 @@ def capped_alignments(
     var failed = List[Bool](length=pairs, fill=False)
     var reference_texts = StringTexts.of(references)
     var query_texts = StringTexts.of(queries)
-    # A global alignment by `KSW2`'s ties skips the lanes and their buffers: its own search walks them, where the
-    # lanes' `LEFT` path written again by KSW2's rule (`ksw_rewrite`) took 4 to 21 times as long on 100 to 768 bp
-    # pairs at 1 to 15%. Other modes write their span again either way, and the lanes find it faster.
-    if ties == Ties.KSW2 and mode.is_global():
-        _direct_alignments(
-            pairs,
-            references,
-            queries,
-            reference_texts,
-            query_texts,
-            results,
-            failed,
-            costs,
-            mode,
-            band,
-            max_cost,
-            ties,
-            eqx,
-            limit,
-            workers,
-        )
-    else:
-        _laned_alignments(
-            pairs,
-            references,
-            queries,
-            reference_texts,
-            query_texts,
-            results,
-            failed,
-            costs,
-            mode,
-            band,
-            max_cost,
-            ties,
-            eqx,
-            limit,
-            workers,
-        )
+    # The lanes trace `Ties.KSW2` natively in 64-lane uint8 DP (falling back for pairs near byte saturation).
+    _laned_alignments(
+        pairs,
+        references,
+        queries,
+        reference_texts,
+        query_texts,
+        results,
+        failed,
+        costs,
+        mode,
+        band,
+        max_cost,
+        ties,
+        eqx,
+        limit,
+        workers,
+    )
     _finalize_alignments(
         pairs, references, queries, results, failed, costs, mode, band, max_cost, ties, eqx, limit, raise_outside
     )
