@@ -1,10 +1,10 @@
 # Eval Swarm Report
 
-Generated: 2026-12-25T20:46:13+00:00
+Generated: 2026-12-25T21:21:21+00:00
 
 ## Summary
 
-- **accepted**: 9
+- **accepted**: 16
 
 ## Tasks
 
@@ -19,6 +19,13 @@ Generated: 2026-12-25T20:46:13+00:00
 | wave4-bitpar-seeded | accepted | perf-memory-gate | bitpar-seeded-worker | pass | Dynamic mid-round bound tightening in edit_search + SIMD prefix/suffix in seeded |
 | wave4-lanes-pack | accepted | perf-memory-gate | lanes-pack-worker | pass | Direct-transpose interior fast path in lanes.side_by_side |
 | wave3-sentinels | accepted | adversarial-redteam | sentinel-fix-worker | pass | Refuse 0xFE/0xFF sentinels on SIMD-lane distance and local-score fast paths |
+| r2-1 | accepted | work-calibrated-thresholds | w6-lanes-threads | pass | Work-calibrated thread dispatch in lanes, batches, lane_local |
+| r2-2 | accepted | work-calibrated-thresholds | w6-gotoh-scoring | pass | Work-calibrated thread dispatch in gotoh and scoring |
+| r2-3 | accepted | workspace-reuse | w6-bitpar-reuse | pass | Bit-parallel Profile/Frontier reuse, InlineArray table, edit_search cleanup |
+| r2-4 | accepted | workspace-reuse | w7-seeded-reuse | pass | SeededSpace reuse and single-pass O(1)-insert Fenwick rank compression |
+| r2-5 | accepted | workspace-reuse | w7-long-reuse | pass | LongAligner/ChainSpace reuse and InlineArray radix sort |
+| r2-6 | accepted | decompose-large-fn | w7-core-decomp | pass | Decompose wavefront.advance, diagonal.grow_to, differences.run and audit memory |
+| r2-7 | accepted | adversarial-coverage | w8-validation | pass | Workspace-reuse torture tests and thread-threshold determinism tests |
 
 ### wave2-seeded: Fix seeded.mojo correctness bugs, decompose, add red-team tests
 - Summary: Fixed all seeded.mojo correctness/contract bugs (penalties_of, refuse_sentinels, negative max_gap_wfa, restrictive band fallback, mismatch < D+I check, pre-DP _exact_match filtering, early _min_gap_cost pruning) and decomposed _chain_anchors into _collect_verified_anchors/_fenwick_chain/_merge_chain plus _align_infix_overhang. Expanded test_seeded.mojo (9/9 pass, 0 warnings, 1 Mb seeded global 2.759 ms) and added tests/test_redteam.mojo (7/7 pass, 0 warnings, incl. oracle parity & Metal GPU parity). Red-team probe uncovered real sentinel-check bypass bugs outside owned files: karan/batches.mojo:177 distances_in_lanes and karan/search.mojo:30 local_scores_by_lane do not reject 0xFE/0xFF (affects short distances() and search() global/local).
@@ -55,3 +62,114 @@ Generated: 2026-12-25T20:46:13+00:00
 ### wave3-sentinels: Refuse 0xFE/0xFF sentinels on SIMD-lane distance and local-score fast paths
 - Summary: Guarded SIMD-lane fast paths against 0xFE/0xFF sentinels in karan/batches.mojo (unsettle_sentinels in capped_distances_texts and capped_alignments, preserving input-order UNKNOWN_SYMBOL errors) and karan/search.mojo (_holds_sentinel in local_scores_by_lane with zero import cycle). Hardened tests/test_redteam.mojo sentinel assertions across all APIs (distance, align, score, local_scores, distances short/affine/tail/max_cost/order/long, alignments short edit/affine/long, search global/local/tail, align_seeded short/long). With coordinator approval, updated tests/test_alignment.mojo:4361 (test_device_symbols_stay_in_their_tables) to assert GPU Myers == 298 (DP-verified; unit_distance only supports <=32 symbols) and assert host distances raises on 0xFE or 0xFF. Verified with board.py verify wave3-sentinels: PASS (0 warnings; test_redteam 7/7 passed, test_alignment 106/106 passed).
 - Review (eval-reviewer, accepted): verify.ok=true (test_redteam 7/7, test_alignment 106/106, 0 warnings). Closed 0xFE/0xFF sentinel bypasses in batches.mojo and search.mojo with zero new import cycles (search->lanes already existed). Zero deprecated Mojo syntax.
+
+### r2-1: Work-calibrated thread dispatch in lanes, batches, lane_local
+- Summary: Work-calibrated thread dispatch across karan/lanes.mojo, karan/batches.mojo, karan/lane_local.mojo plus O(n) descending-bucket widest_first, early int16-stage skip, and bounded _lane_share chunking in lane_stage. M5 Pro median-of-3 vs build/eval/r2_baseline.json: batch_unit_dist_20k_18t 2.234->0.993 ms (2.25x), batch_unit_dist_200k_1t 28.848->25.827 ms (1.12x), batch_unit_dist_200k_18t 10.747->6.373 ms (1.69x), batch_infix_aln_4k_18t 12.908->9.182 ms (1.41x), batch_affine_aln_20k_18t 5.822->5.809 ms (1.00x), batch_local_20k_18t 4.581->4.684 ms (0.98x), search_local_4k_18t 7.100->7.216 ms (0.98x), peak RSS 58.03->52.30 MB (-5.73 MB). test_alignment 106/106, test_determinism 8/8, test_redteam 7/7, and board.py verify r2-1 (full bash tests/run.sh) PASS with 0 warnings.
+- Review (eval-reviewer, accepted): verify.ok=true. Work-calibrated thread dispatch and inline single-worker fast paths in lanes/batches/lane_local. O(n) descending-bucket widest_first safe (proof clamps bucket to BUCKETS-1=23). dealt empty return handled by both callers (if placed == 0: return). Early int16-stage skips preserve exactness.
+
+### r2-2: Work-calibrated thread dispatch in gotoh and scoring
+- Summary: Calibrated thread dispatch in gotoh.mojo and scoring.mojo plus skipped guaranteed-unused swept_score in global_on_host. gotoh.mojo: split _split_level_parallel into 2*n_split independent half-sweep tasks using reused O(M) cut buffers with largest-first atomic dispatch; added _solve_outright_into for scratch buffer reuse in serial and parallel leaf solves; added PARALLEL_SPLIT_CELLS=750k, SPLIT_CELLS_PER_WORKER=500k, PARALLEL_LEAF_CELLS=300k, LEAF_CELLS_PER_WORKER=150k. scoring.mojo: capped write_share, check_share, spell_share, and translate_share to max(min(workers, pairs // 4096), 1) while keeping full workers for lane_alignments and score_worker; skipped swept_score in global_on_host when unconditional band overhead (rows+cols+1)*24 + 16*(rows+2) > cells_bytes(stored_cells). Verified zero warnings via bash tests/run.sh (all suites pass; board verify r2-2 PASS). bench_suite.py vs r2_baseline.json (rounds=3): scoring_linear_8k_18t 19.730->5.565ms (3.55x), scoring_linear_8k_1t 24.054->13.492ms (1.78x), scoring_linear_3k_18t 2.573->1.334ms (1.93x), scoring_linear_3k_1t 2.895->2.174ms (1.33x), peak_rss_mb 58.03->52.44MB.
+- Review (eval-reviewer, accepted): verify.ok=true. Disjoint 2*n_split half-sweep cut buffers in gotoh._split_level_parallel with MutUntrackedOrigin pointers valid across spread; _solve_outright_into reuses scratch cleanly. scoring.mojo min_overhead=(rows+cols+1)*24+16*(rows+2) strictly <= both whole_band_bytes and stretched_band_bytes. Capped pairs//4096 shares clean.
+
+### r2-3: Bit-parallel Profile/Frontier reuse, InlineArray table, edit_search cleanup
+- Summary: Reused Profile bit-plane capacity in build_planes (explicit zeroing of row accumulators, padding slices, column_symbols[0]); switched symbol_codes/recode_symbols lookup table from heap List[Int16] to stack Array[Int16, 256] (InlineArray was renamed to Array in Mojo 1.3.0, size_of=512); added default __init__, SIMD reset(columns, words, free_top), fill_horizontal to Frontier and stored reusable frontier inside EditSpace (passed to full_distance/swept_whole) and edit_search (passed through last_row_scores/banded_last_row); extracted LastRow, sweep_last_word, and scan_right_edge bringing banded_last_row from 156 to 117 LOC. Checked TODO.md:192 mid-round bound (score+max(rows_left,cols_left)): unsound as a lower bound for unit-cost infix/prefix (diagonal matches cost 0), and sound suffix upper bound score+(rows-row) did not improve unit_infix_30k_4k_1t so was omitted. Verified: 7/7 test suites (162/162, 0 warnings), test-wfa 10x305/305, board.py verify PASS; peak_rss_mb 52.05 vs 58.03 (-5.98 MB), edit_reuse_10k_50x 32.833 vs 32.970 ms, unit_global_10k_1t 0.153 vs 0.152 ms, unit_infix_30k_4k_1t 0.638 vs 0.614 ms.
+- Review (eval-reviewer, accepted): verify.ok=true. Profile.build_planes reuses capacity after Profile.load clears planes; padding, row accumulators, and column_symbols[0] explicitly zeroed; extended=False early return safe. Frontier.reset SIMD-fills all 4 edge arrays. Stack Array[Int16, 256] lookup clean. Clean decomposition in edit_search.
+
+### r2-4: SeededSpace reuse and single-pass O(1)-insert Fenwick rank compression
+- Summary: SeededSpace reuse, single-pass sorted/unique check, packed Int rank compression (O(1) Fenwick insert), _merge_chain rev_idx reuse; seeded_global_1mb_1t 1.115->0.936ms (1.19x), seeded_reuse_1mb_10x 10.754->9.077ms (1.18x); test_seeded 9/9 + ASSERT=all 9/9, test_redteam 7/7, test_determinism 8/8 (0 warnings).
+- Review (eval-reviewer, accepted): verify.ok=true. SeededSpace added to SearchSpace with 0 import cycles. Single-pass sorted/unique check returns early only with no duplicate (r,q). Packed Int rank compression guards 64-bit, n<2^31, and re/qe<2^31 with safe fallback. All reused buffers resized to exact lengths and zero/0xFF filled (byte count n*size_of[Int]() via UInt8 bitcast).
+
+### r2-5: LongAligner/ChainSpace reuse and InlineArray radix sort
+- Summary: Stack Array[Int, 256] in radix_sort_128x, ChainSpace/chain_dp_into/chain_rmq_into, LongAligner scratch reuse across align/chains/align1/align1_inv; long_align_batch_18t 4.281->3.916ms (1.09x); test_long 14/14, test_ksw2 10/10, test_ksw_ties 8/8, fuzz-long 200 1 pass (0 warnings).
+- Review (eval-reviewer, accepted): verify.ok=true. Stack Array[Int, 256] in _rs_sort. Empirically verified Mojo 1.3.0 unsafe_memset takes element count: all clears in chaining.mojo fill full arrays. Presence tracks num_levels everywhere outside reset. RangeMin.reset fills all 2*size entries. Non-aliasing chain_seeds swaps and LongAligner._clear_scratch() before validation clean.
+
+### r2-6: Decompose wavefront.advance, diagonal.grow_to, differences.run and audit memory
+- Summary: Decomposed wavefront.advance (183->52 LOC), wavefront.step (146->110 LOC), diagonal.grow_to (143->54 LOC), and differences.run (127->105 LOC) into @always_inline helpers; every function in all 3 files is <=110 LOC. Avoided redundant full-row UNREACHED fill in BackReach.build before copy_from (filling only new margins). 0 build warnings; bash tests/run.sh PASS (test_alignment 106/106, test_determinism 8/8, test_redteam 7/7); test-wfa 10x305/305 PASS. 5-round bench vs r2_wave6: batch_affine_aln_20k 1t 46.911ms (1.01x), 18t 5.603ms (1.05x); batch_infix_aln_4k 1t 33.705ms (1.00x), 18t 8.593ms (1.01x); unit_infix_30k_4k 0.618ms (1.00x); unit_global_10k 0.155ms (0.97x).
+- Review (eval-reviewer, accepted): verify.ok=true. Clean @always_inline decomposition of wavefront.advance/step, diagonal.grow_to, and differences.run (all functions <=110 LOC across all 3 files; 0 functions >120 LOC across all 46 karan/*.mojo modules). BackReach.build margin-only UNREACHED clears exact around copy_from. Exact priority/border parity preserved.
+
+### r2-7: Workspace-reuse torture tests and thread-threshold determinism tests
+- Summary: Added 7 Round 2 validation tests across tests/test_seeded.mojo (+1: test_seeded_space_reuse_torture), tests/test_redteam.mojo (+2: test_edit_space_reuse_torture, test_long_aligner_reuse_torture), and tests/test_determinism.mojo (+4: test_long_aligner_synthetic_batch_1t_vs_18t, test_batch_threshold_crossing_determinism, test_scores_dna_local_placement_determinism, test_linear_path_3k_8k_thread_determinism). Formatted with mojo format -l 120. Verified tests/run.sh (0 warnings, 169/169 passed across 7 suites in 28s), -D ASSERT=all -Werror (0 warnings, 169/169 passed across 7 suites in 51s: test_alignment 106/106, test_determinism 12/12, test_ksw2 10/10, test_ksw_ties 8/8, test_long 14/14, test_redteam 9/9, test_seeded 10/10), and board.py verify r2-7 PASS. All /tmp/k_* artifacts removed.
+- Review (eval-reviewer, accepted): verify.ok=true. 7 new Round 2 torture and thread-threshold determinism tests (169/169 PASS incl. -D ASSERT=all -Werror, 0 warnings). Only pre-existing GPU-absence skips remain. All /tmp artifacts cleaned.
+
+## Round 2 (Waves 6–9)
+
+### Accepted Tasks (`r2-1` .. `r2-7`)
+
+All 7 Round 2 tasks passed `board.py verify`, code review (pointer/lifetime/bounds, workspace-reuse clearing, exactness/tie-breaking, Mojo 1.3.0 syntax), and were accepted on the swarm board (16/16 total accepted across Rounds 1–2):
+
+- **r2-1** (`karan/lanes.mojo`, `karan/batches.mojo`, `karan/lane_local.mojo`): Work-calibrated thread dispatch thresholds, inline single-worker fast paths, O(n) descending-bucket `widest_first` (verified `proof` clamps buckets to `BUCKETS - 1 = 23`), empty `dealt` early return (handled by both callers), early 16-bit pass skips when 8-bit lanes settle all pairs, bounded `_lane_share` chunking.
+- **r2-2** (`karan/gotoh.mojo`, `karan/scoring.mojo`): Disjoint `2 * n_split` half-sweep task dispatch with reused O(M) cut buffers and `_solve_outright_into` scratch reuse; calibrated `PARALLEL_SPLIT_CELLS=750k`, `PARALLEL_LEAF_CELLS=300k`; `scoring.mojo` caps `write_share`/`check_share`/`spell_share`/`translate_share` to `pairs // 4096`; `global_on_host` skips guaranteed-unused `swept_score` when `min_overhead > cells_bytes(stored_cells)` (verified strictly `<= whole_band_bytes` and `<= stretched_band_bytes`).
+- **r2-3** (`karan/bit_parallel.mojo`, `karan/edit_distance.mojo`, `karan/edit_search.mojo`): `Profile.build_planes` capacity reuse with explicit padding, row accumulator, and `column_symbols[0]` zeroing; stack `Array[Int16, 256]` lookup table; `Frontier` default init + SIMD `reset` reused inside `EditSpace` and `edit_search`; decomposed `banded_last_row` via `LastRow`, `sweep_last_word`, and `scan_right_edge`.
+- **r2-4** (`karan/search_space.mojo`, `karan/seeded.mojo`): `SeededSpace` added to `SearchSpace` (0 cycles); single-pass sorted/unique check in `_collect_verified_anchors`; packed `Int` rank compression (guarded for 64-bit, `n < 2^31`, `re/qe < 2^31` with fallback) and `SeededSpace` reuse across `_fenwick_dp` and `_merge_chain`.
+- **r2-5** (`karan/chaining.mojo`, `karan/long_align.mojo`, `karan/long_fill.mojo`): Stack `Array[Int, 256]` radix buckets; `ChainSpace`/`chain_dp_into`/`chain_rmq_into` and `LongAligner` scratch reuse (with `_clear_scratch()` before validation/early returns and non-aliasing `swap(a, packed)` on `long_join`); empirically confirmed Mojo 1.3.0 `unsafe_memset` takes **element count** so every clear in `chaining.mojo` covers its full buffer.
+- **r2-6** (`karan/wavefront.mojo`, `karan/diagonal.mojo`, `karan/differences.mojo`): `@always_inline` decomposition of `wavefront.advance`, `wavefront.step`, `diagonal.grow_to`, and `differences.run` (all functions `<= 110 LOC` in these 3 files); `BackReach.build` clears only new margins around `copy_from`.
+- **r2-7** (`tests/test_seeded.mojo`, `tests/test_redteam.mojo`, `tests/test_determinism.mojo`): Added 7 workspace-reuse torture and thread-threshold determinism tests (only pre-existing GPU-absence skips remain).
+
+### M5 Pro Benchmark Comparison (ms, lower is better)
+
+`*` denotes metrics added in `r2_baseline.json` (cumulative speedup shown vs `r2_baseline`). `baseline` = Round 1 pre-wave baseline (3 rounds), `r2_baseline` = post-Round-1 baseline with expanded suite (3 rounds), `r2_wave6` = Wave 6 (3 rounds), `r2_wave7` = Wave 7 (5 rounds), `r2_final` = post-Wave-8 final (3 rounds).
+
+| Metric | `baseline` | `r2_baseline` | `r2_wave6` | `r2_wave7` | `r2_final` | R2 (`r2_base→w7`) | Cum. (`base→final`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `unit_global_10k_1t` | 0.169 | 0.152 | 0.151 | 0.154 | 0.148 | 0.99x | 1.14x |
+| `unit_infix_30k_4k_1t` | 0.659 | 0.614 | 0.619 | 0.623 | 0.618 | 0.99x | 1.07x |
+| `batch_unit_dist_20k_1t` | 3.079 | 2.718 | 2.561 | 2.578 | 2.591 | 1.05x | 1.19x |
+| `batch_unit_dist_20k_18t` | 2.420 | 2.234 | 0.952 | 0.938 | 0.945 | 2.38x | 2.56x |
+| `batch_affine_aln_20k_1t` | 48.161 | 47.496 | 47.568 | 46.634 | 47.518 | 1.02x | 1.01x |
+| `batch_affine_aln_20k_18t` | 8.290 | 5.822 | 5.859 | 5.734 | 5.604 | 1.02x | 1.48x |
+| `batch_infix_aln_4k_1t` | 33.655 | 33.781 | 33.849 | 33.520 | 33.865 | 1.01x | 0.99x |
+| `batch_infix_aln_4k_18t` | 12.633 | 12.908 | 8.709 | 8.682 | 8.658 | 1.49x | 1.46x |
+| `scoring_global_3k_1t` | 0.690 | 0.805 | 0.791 | 0.821 | 0.805 | 0.98x | 0.86x |
+| `scoring_local_3k_1t` | 2.862 | 2.891 | 2.885 | 2.877 | 2.884 | 1.00x | 0.99x |
+| `scoring_linear_3k_1t` | 2.866 | 2.895 | 2.115 | 2.071 | 2.040 | 1.40x | 1.40x |
+| `scoring_linear_3k_18t` | 2.968 | 2.573 | 1.249 | 1.245 | 1.254 | 2.07x | 2.37x |
+| `search_local_4k_1t` | 60.325 | 60.495 | 60.239 | 60.243 | 60.391 | 1.00x | 1.00x |
+| `search_local_4k_18t` | 7.264 | 7.100 | 7.205 | 7.215 | 7.302 | 0.98x | 0.99x |
+| `seeded_global_1mb_1t` | 1.412 | 1.108 | 1.115 | 0.886 | 0.903 | 1.25x | 1.56x |
+| `seeded_reuse_1mb_10x` | — | 10.852 | 10.754 | 8.751 | 8.808 | 1.24x | 1.23x* |
+| `edit_reuse_10k_50x` | — | 32.970 | 32.841 | 32.731 | 32.880 | 1.01x | 1.00x* |
+| `scoring_linear_8k_1t` | — | 24.054 | 12.672 | 12.614 | 12.824 | 1.91x | 1.88x* |
+| `scoring_linear_8k_18t` | — | 19.730 | 5.351 | 5.566 | 5.636 | 3.54x | 3.50x* |
+| `batch_local_20k_1t` | — | 48.224 | 48.111 | 47.987 | 48.166 | 1.00x | 1.00x* |
+| `batch_local_20k_18t` | — | 4.581 | 4.698 | 4.632 | 4.772 | 0.99x | 0.96x* |
+| `long_align_batch_1t` | — | 38.403 | 38.133 | 37.858 | 37.935 | 1.01x | 1.01x* |
+| `long_align_batch_18t` | — | 4.126 | 4.281 | 4.207 | 3.992 | 0.98x | 1.03x* |
+| `batch_unit_dist_200k_1t` | — | 28.848 | 25.479 | 25.281 | 25.673 | 1.14x | 1.12x* |
+| `batch_unit_dist_200k_18t` | — | 10.747 | 6.461 | 6.447 | 6.801 | 1.67x | 1.58x* |
+| **`peak_rss_mb`** | 36.00 | 58.03 | 52.36 | 52.98 | 51.59 | -5.05 MB | +15.59 MB |
+
+**Biggest Round 2 wins (`r2_baseline` → `r2_wave7` / `r2_final`):**
+- `scoring_linear_8k_18t`: 19.730 → 5.566 ms (**3.54x**, `r2_final` 5.636 ms)
+- `batch_unit_dist_20k_18t`: 2.234 → 0.938 ms (**2.38x**, cumulative **2.56x** vs 2.420 ms)
+- `scoring_linear_3k_18t`: 2.573 → 1.245 ms (**2.07x**, cumulative **2.37x** vs 2.968 ms)
+- `scoring_linear_8k_1t`: 24.054 → 12.614 ms (**1.91x**)
+- `batch_unit_dist_200k_18t`: 10.747 → 6.447 ms (**1.67x**)
+- `batch_infix_aln_4k_18t`: 12.908 → 8.682 ms (**1.49x**, cumulative **1.46x** vs 12.633 ms)
+- `scoring_linear_3k_1t`: 2.895 → 2.071 ms (**1.40x**, cumulative **1.40x** vs 2.866 ms)
+- `seeded_global_1mb_1t`: 1.108 → 0.886 ms (**1.25x**, cumulative **1.56x** vs 1.412 ms)
+- `seeded_reuse_1mb_10x`: 10.852 → 8.751 ms (**1.24x**)
+- Peak RSS down from **58.03 MB** (`r2_baseline`) to **51.59 MB** (`r2_final`, **-6.44 MB**).
+
+### Verification Summary
+
+- **Module DAG**: 46 modules in `karan/*.mojo`, **0 import cycles**.
+- **Function size**: **0 functions > 120 LOC** across all 46 `karan/*.mojo` modules.
+- **Mojo 1.3.0 syntax**: 0 deprecated syntax hits in added lines (`4bd79e6..HEAD`).
+- **Tests**: 7/7 suites, **169/169 passed** (0 warnings), including `-D ASSERT=all -Werror` (per `r2-7` verification & `board.py verify` gates).
+- **No blocking defects found** in any Round 2 task.
+
+### Remaining Round 3 Opportunities
+
+1. **Functions nearest 120 LOC** (none exceed 120 LOC today; watch/decompose if they grow):
+   - `karan/seeds.mojo:431-544` (`build`, 114 LOC)
+   - `karan/probes.mojo:497-609` (`json`, 113 LOC)
+   - `karan/bit_parallel.mojo:1043-1151` (`build_planes`, 109 LOC)
+   - `karan/differences.mojo:317-421` (`run`, 105 LOC)
+   - `karan/ksw2_gpu.mojo:858-961` (`_launch`, 104 LOC)
+   - `karan/long_fill.mojo:101-200` (`fix_cigar`, 100 LOC)
+   - `karan/vector_score.mojo:380-477` (`run`, 98 LOC)
+2. **Flat / minor-regression metrics worth targeted investigation**:
+   - `scoring_global_3k_1t`: 0.690 ms (`baseline`) vs 0.805 ms (`r2_final`, +17% vs Round 1 baseline, flat vs `r2_baseline` 0.805 ms) — check `certified_alignment`/`optimal_band` overhead vs Round 1 `wave4`.
+   - `edit_reuse_10k_50x`: 32.970 → 32.880 ms (flat) — dominated by sweep compute rather than `Frontier` allocation; next win requires SIMD/algorithmic work rather than buffer reuse.
+   - `search_local_4k_18t` (7.100 → 7.302 ms) and `batch_local_20k_18t` (4.581 → 4.772 ms) — essentially flat; investigate `local_stage` cell packing / `LOCAL_CELLS_PER_WORKER` tuning.
+   - Peak RSS baseline grew 36.00 → 58.03 MB when expanded Round 2 benchmarks were added to `benchmarks/wave_bench.mojo` (then improved to 51.59 MB in `r2_final`); verify working-set peak for `scoring_linear_8k` / `batch_unit_dist_200k` / `long_align_batch`.

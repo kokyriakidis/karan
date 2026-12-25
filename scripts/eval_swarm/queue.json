@@ -377,10 +377,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w6-lanes-threads",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T21:03:11+00:00",
+      "updated_at": "2026-12-25T21:21:05+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T21:03:05+00:00",
@@ -395,7 +395,14 @@
         ]
       },
       "summary": "Work-calibrated thread dispatch across karan/lanes.mojo, karan/batches.mojo, karan/lane_local.mojo plus O(n) descending-bucket widest_first, early int16-stage skip, and bounded _lane_share chunking in lane_stage. M5 Pro median-of-3 vs build/eval/r2_baseline.json: batch_unit_dist_20k_18t 2.234->0.993 ms (2.25x), batch_unit_dist_200k_1t 28.848->25.827 ms (1.12x), batch_unit_dist_200k_18t 10.747->6.373 ms (1.69x), batch_infix_aln_4k_18t 12.908->9.182 ms (1.41x), batch_affine_aln_20k_18t 5.822->5.809 ms (1.00x), batch_local_20k_18t 4.581->4.684 ms (0.98x), search_local_4k_18t 7.100->7.216 ms (0.98x), peak RSS 58.03->52.30 MB (-5.73 MB). test_alignment 106/106, test_determinism 8/8, test_redteam 7/7, and board.py verify r2-1 (full bash tests/run.sh) PASS with 0 warnings.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "verify.ok=true. Work-calibrated thread dispatch and inline single-worker fast paths in lanes/batches/lane_local. O(n) descending-bucket widest_first safe (proof clamps bucket to BUCKETS-1=23). dealt empty return handled by both callers (if placed == 0: return). Early int16-stage skips preserve exactness.",
+          "at": "2026-12-25T21:21:05+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T21:03:11+00:00"
     },
     {
@@ -410,10 +417,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w6-gotoh-scoring",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T21:01:58+00:00",
+      "updated_at": "2026-12-25T21:21:05+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T21:01:52+00:00",
@@ -428,7 +435,14 @@
         ]
       },
       "summary": "Calibrated thread dispatch in gotoh.mojo and scoring.mojo plus skipped guaranteed-unused swept_score in global_on_host. gotoh.mojo: split _split_level_parallel into 2*n_split independent half-sweep tasks using reused O(M) cut buffers with largest-first atomic dispatch; added _solve_outright_into for scratch buffer reuse in serial and parallel leaf solves; added PARALLEL_SPLIT_CELLS=750k, SPLIT_CELLS_PER_WORKER=500k, PARALLEL_LEAF_CELLS=300k, LEAF_CELLS_PER_WORKER=150k. scoring.mojo: capped write_share, check_share, spell_share, and translate_share to max(min(workers, pairs // 4096), 1) while keeping full workers for lane_alignments and score_worker; skipped swept_score in global_on_host when unconditional band overhead (rows+cols+1)*24 + 16*(rows+2) > cells_bytes(stored_cells). Verified zero warnings via bash tests/run.sh (all suites pass; board verify r2-2 PASS). bench_suite.py vs r2_baseline.json (rounds=3): scoring_linear_8k_18t 19.730->5.565ms (3.55x), scoring_linear_8k_1t 24.054->13.492ms (1.78x), scoring_linear_3k_18t 2.573->1.334ms (1.93x), scoring_linear_3k_1t 2.895->2.174ms (1.33x), peak_rss_mb 58.03->52.44MB.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "verify.ok=true. Disjoint 2*n_split half-sweep cut buffers in gotoh._split_level_parallel with MutUntrackedOrigin pointers valid across spread; _solve_outright_into reuses scratch cleanly. scoring.mojo min_overhead=(rows+cols+1)*24+16*(rows+2) strictly <= both whole_band_bytes and stretched_band_bytes. Capped pairs//4096 shares clean.",
+          "at": "2026-12-25T21:21:05+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T21:01:58+00:00"
     },
     {
@@ -444,10 +458,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w6-bitpar-reuse",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T21:03:35+00:00",
+      "updated_at": "2026-12-25T21:21:05+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T21:03:28+00:00",
@@ -462,7 +476,14 @@
         ]
       },
       "summary": "Reused Profile bit-plane capacity in build_planes (explicit zeroing of row accumulators, padding slices, column_symbols[0]); switched symbol_codes/recode_symbols lookup table from heap List[Int16] to stack Array[Int16, 256] (InlineArray was renamed to Array in Mojo 1.3.0, size_of=512); added default __init__, SIMD reset(columns, words, free_top), fill_horizontal to Frontier and stored reusable frontier inside EditSpace (passed to full_distance/swept_whole) and edit_search (passed through last_row_scores/banded_last_row); extracted LastRow, sweep_last_word, and scan_right_edge bringing banded_last_row from 156 to 117 LOC. Checked TODO.md:192 mid-round bound (score+max(rows_left,cols_left)): unsound as a lower bound for unit-cost infix/prefix (diagonal matches cost 0), and sound suffix upper bound score+(rows-row) did not improve unit_infix_30k_4k_1t so was omitted. Verified: 7/7 test suites (162/162, 0 warnings), test-wfa 10x305/305, board.py verify PASS; peak_rss_mb 52.05 vs 58.03 (-5.98 MB), edit_reuse_10k_50x 32.833 vs 32.970 ms, unit_global_10k_1t 0.153 vs 0.152 ms, unit_infix_30k_4k_1t 0.638 vs 0.614 ms.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "verify.ok=true. Profile.build_planes reuses capacity after Profile.load clears planes; padding, row accumulators, and column_symbols[0] explicitly zeroed; extended=False early return safe. Frontier.reset SIMD-fills all 4 edge arrays. Stack Array[Int16, 256] lookup clean. Clean decomposition in edit_search.",
+          "at": "2026-12-25T21:21:05+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T21:03:35+00:00"
     },
     {
@@ -477,10 +498,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_seeded"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w7-seeded-reuse",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T21:11:12+00:00",
+      "updated_at": "2026-12-25T21:21:05+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T21:11:12+00:00",
@@ -495,7 +516,14 @@
         ]
       },
       "summary": "SeededSpace reuse, single-pass sorted/unique check, packed Int rank compression (O(1) Fenwick insert), _merge_chain rev_idx reuse; seeded_global_1mb_1t 1.115->0.936ms (1.19x), seeded_reuse_1mb_10x 10.754->9.077ms (1.18x); test_seeded 9/9 + ASSERT=all 9/9, test_redteam 7/7, test_determinism 8/8 (0 warnings).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "verify.ok=true. SeededSpace added to SearchSpace with 0 import cycles. Single-pass sorted/unique check returns early only with no duplicate (r,q). Packed Int rank compression guards 64-bit, n<2^31, and re/qe<2^31 with safe fallback. All reused buffers resized to exact lengths and zero/0xFF filled (byte count n*size_of[Int]() via UInt8 bitcast).",
+          "at": "2026-12-25T21:21:05+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T21:11:12+00:00"
     },
     {
@@ -511,10 +539,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_long"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w7-long-reuse",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T21:11:19+00:00",
+      "updated_at": "2026-12-25T21:21:05+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T21:11:19+00:00",
@@ -529,7 +557,14 @@
         ]
       },
       "summary": "Stack Array[Int, 256] in radix_sort_128x, ChainSpace/chain_dp_into/chain_rmq_into, LongAligner scratch reuse across align/chains/align1/align1_inv; long_align_batch_18t 4.281->3.916ms (1.09x); test_long 14/14, test_ksw2 10/10, test_ksw_ties 8/8, fuzz-long 200 1 pass (0 warnings).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "verify.ok=true. Stack Array[Int, 256] in _rs_sort. Empirically verified Mojo 1.3.0 unsafe_memset takes element count: all clears in chaining.mojo fill full arrays. Presence tracks num_levels everywhere outside reset. RangeMin.reset fills all 2*size entries. Non-aliasing chain_seeds swaps and LongAligner._clear_scratch() before validation clean.",
+          "at": "2026-12-25T21:21:05+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T21:11:19+00:00"
     },
     {
@@ -545,10 +580,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w7-core-decomp",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T21:11:30+00:00",
+      "updated_at": "2026-12-25T21:21:05+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T21:11:18+00:00",
@@ -563,7 +598,14 @@
         ]
       },
       "summary": "Decomposed wavefront.advance (183->52 LOC), wavefront.step (146->110 LOC), diagonal.grow_to (143->54 LOC), and differences.run (127->105 LOC) into @always_inline helpers; every function in all 3 files is <=110 LOC. Avoided redundant full-row UNREACHED fill in BackReach.build before copy_from (filling only new margins). 0 build warnings; bash tests/run.sh PASS (test_alignment 106/106, test_determinism 8/8, test_redteam 7/7); test-wfa 10x305/305 PASS. 5-round bench vs r2_wave6: batch_affine_aln_20k 1t 46.911ms (1.01x), 18t 5.603ms (1.05x); batch_infix_aln_4k 1t 33.705ms (1.00x), 18t 8.593ms (1.01x); unit_infix_30k_4k 0.618ms (1.00x); unit_global_10k 0.155ms (0.97x).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "verify.ok=true. Clean @always_inline decomposition of wavefront.advance/step, diagonal.grow_to, and differences.run (all functions <=110 LOC across all 3 files; 0 functions >120 LOC across all 46 karan/*.mojo modules). BackReach.build margin-only UNREACHED clears exact around copy_from. Exact priority/border parity preserved.",
+          "at": "2026-12-25T21:21:05+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T21:11:30+00:00"
     },
     {
@@ -579,10 +621,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w8-validation",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T21:17:53+00:00",
+      "updated_at": "2026-12-25T21:21:05+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-25T21:17:48+00:00",
@@ -597,7 +639,14 @@
         ]
       },
       "summary": "Added 7 Round 2 validation tests across tests/test_seeded.mojo (+1: test_seeded_space_reuse_torture), tests/test_redteam.mojo (+2: test_edit_space_reuse_torture, test_long_aligner_reuse_torture), and tests/test_determinism.mojo (+4: test_long_aligner_synthetic_batch_1t_vs_18t, test_batch_threshold_crossing_determinism, test_scores_dna_local_placement_determinism, test_linear_path_3k_8k_thread_determinism). Formatted with mojo format -l 120. Verified tests/run.sh (0 warnings, 169/169 passed across 7 suites in 28s), -D ASSERT=all -Werror (0 warnings, 169/169 passed across 7 suites in 51s: test_alignment 106/106, test_determinism 12/12, test_ksw2 10/10, test_ksw_ties 8/8, test_long 14/14, test_redteam 9/9, test_seeded 10/10), and board.py verify r2-7 PASS. All /tmp/k_* artifacts removed.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "verify.ok=true. 7 new Round 2 torture and thread-threshold determinism tests (169/169 PASS incl. -D ASSERT=all -Werror, 0 warnings). Only pre-existing GPU-absence skips remain. All /tmp artifacts cleaned.",
+          "at": "2026-12-25T21:21:05+00:00"
+        }
+      ],
       "submitted_at": "2026-12-25T21:17:53+00:00"
     }
   ]
