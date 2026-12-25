@@ -4358,7 +4358,12 @@ def test_device_symbols_stay_in_their_tables() raises:
     var many = List[UInt8](length=300, fill=0xFF)
     var patterns: List[String] = [text_of(Span(every))]
     var texts: List[String] = [text_of(Span(many))]
-    assert_equal(distances(patterns, texts, placement=device)[0], distances(patterns, texts)[0])
+    # GPU Myers handles all 256 byte values; `every` (len 258) has two 0xFF bytes matching `many` (300 x 0xFF),
+    # giving exact edit distance 300 - 2 = 298 (`unit_distance` only supports <= 32 symbols). Host `distances`
+    # consistently refuses 0xFE/0xFF sentinel bytes.
+    assert_equal(distances(patterns, texts, placement=device)[0], 298)
+    with assert_raises(contains="0xFE or 0xFF"):
+        _ = distances(patterns, texts)
 
 
 def _codes_of(text: String) -> List[UInt8]:

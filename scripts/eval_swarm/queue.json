@@ -114,13 +114,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_determinism"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "gotoh-refactor-worker",
       "created_at": "2026-12-25T20:16:14+00:00",
-      "updated_at": "2026-12-25T20:16:14+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T20:33:37+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T20:33:37+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9648.406 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 8612.490 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nTotal wall time: 13s (2 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Decomposed gotoh.linear_path (396->151 LOC) into _largest_first_indices, _split_frame, _split_single_parallel, _split_level_parallel, _solve_leaves_parallel; 0 warnings, byte-identical.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T20:33:37+00:00"
     },
     {
       "id": "wave3-api-lanes",
@@ -134,13 +147,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_ksw2 test_ksw_ties test_determinism"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "api-lanes-worker",
       "created_at": "2026-12-25T20:16:14+00:00",
-      "updated_at": "2026-12-25T20:16:14+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T20:33:51+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T20:33:51+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_ksw2 test_ksw_ties test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9764.097 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 504.059 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 4673.470 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_determinism  [ 8670.428 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nTotal wall time: 14s (4 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Decomposed api.search (235->47 LOC) into _score_references and _align_kept_hits; extracted _initial_stop, _clamp_band, _retry_buckets, _fill_retry_group in lanes.mojo; 0 warnings, byte-identical.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T20:33:51+00:00"
     },
     {
       "id": "wave4-scoring",
@@ -215,13 +241,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_redteam test_alignment"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "sentinel-fix-worker",
       "created_at": "2026-12-25T20:25:53+00:00",
-      "updated_at": "2026-12-25T20:25:53+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T20:33:08+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T20:32:58+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_redteam test_alignment",
+            "returncode": 0,
+            "stdout_tail": "ok    test_redteam  [ 76.562 ] 7 tests run: 7 passed , 0 failed , 0 skipped \nok    test_alignment  [ 9530.135 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nTotal wall time: 40s (2 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Guarded SIMD-lane fast paths against 0xFE/0xFF sentinels in karan/batches.mojo (unsettle_sentinels in capped_distances_texts and capped_alignments, preserving input-order UNKNOWN_SYMBOL errors) and karan/search.mojo (_holds_sentinel in local_scores_by_lane with zero import cycle). Hardened tests/test_redteam.mojo sentinel assertions across all APIs (distance, align, score, local_scores, distances short/affine/tail/max_cost/order/long, alignments short edit/affine/long, search global/local/tail, align_seeded short/long). With coordinator approval, updated tests/test_alignment.mojo:4361 (test_device_symbols_stay_in_their_tables) to assert GPU Myers == 298 (DP-verified; unit_distance only supports <=32 symbols) and assert host distances raises on 0xFE or 0xFF. Verified with board.py verify wave3-sentinels: PASS (0 warnings; test_redteam 7/7 passed, test_alignment 106/106 passed).",
+      "review_history": [],
+      "submitted_at": "2026-12-25T20:33:08+00:00"
     }
   ]
 }

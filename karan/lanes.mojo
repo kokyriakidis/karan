@@ -1197,6 +1197,42 @@ def dealt[
     return order^
 
 
+@always_inline
+def _initial_stop[value: DType](max_cost: Int) -> Int:
+    """The cost at which a lane stops: a byte's 255, or 16 bits' `max_cost + 1` when `max_cost` fits."""
+    return far_of[value]() if value == DType.uint8 or max_cost >= far_of[value]() - 1 else max_cost + 1
+
+
+@always_inline
+def _clamp_band(low: Int, high: Int, band: Band) -> Tuple[Int, Int]:
+    """Clamps diagonal bounds `low ..= high` to `band`."""
+    return (max(low, band.low), min(high, band.high))
+
+
+def _retry_buckets(workers: Int) -> List[List[List[Int]]]:
+    """Allocates one empty retry-bucket table per worker for the first pass."""
+    var all_retries = List[List[List[Int]]](capacity=workers)
+    for _ in range(workers):
+        all_retries.append(List[List[Int]]())
+    return all_retries^
+
+
+@always_inline
+def _fill_retry_group[
+    value: DType
+](mut members: List[Int], retry_ptr: ImmPointer[Int, _], group: Int, unproven: Int) -> Tuple[Int, Int]:
+    """Loads retry group `group`'s pair indices into `members` and returns the union diagonal span."""
+    comptime WIDTH = lanes_of[value]()
+    members.clear()
+    var low = 0
+    var high = 0
+    for slot in range(group * WIDTH, min(unproven, (group + 1) * WIDTH)):
+        members.append(retry_ptr[unsafe_offset=4 * slot])
+        low = min(low, retry_ptr[unsafe_offset=4 * slot + 2])
+        high = max(high, retry_ptr[unsafe_offset=4 * slot + 3])
+    return (low, high)
+
+
 def widest_first(all_retries: List[List[List[Int]]], workers: Int) -> List[Int]:
     """Every worker's unproven pairs, four numbers a pair (see `proof`), sorted widest band first:
     similar band widths still pack into the same SIMD groups (minimal wasted diagonals), while the
@@ -1262,9 +1298,7 @@ def lane_stage[
     var groups = ceildiv(placed, WIDTH)
     var taken = Atomic[Int64](0)
     var first_workers = min(short_workers(workers), groups)
-    var all_retries = List[List[List[Int]]](capacity=first_workers)
-    for _ in range(first_workers):
-        all_retries.append(List[List[Int]]())
+    var all_retries = _retry_buckets(first_workers)
     var retry_slots = all_retries.unsafe_ptr()
 
     def first_pass(
@@ -1291,7 +1325,7 @@ def lane_stage[
         var space = LaneSpace[value]()
         space.lowest_end = lowest_end
         # A byte is done at its 255; 16 bits at the cap's next cost, if there is a cap they hold.
-        space.stop = far_of[value]() if value == DType.uint8 or max_cost >= far_of[value]() - 1 else max_cost + 1
+        space.stop = _initial_stop[value](max_cost)
         var last_share = 0
         while True:
             var share = next_share(taken, groups, first_workers, last_share)
@@ -1316,8 +1350,7 @@ def lane_stage[
                     for lane in range(len(space.members)):
                         low = min(low, -references.length(space.members[lane]))
                         high = max(high, queries.length(space.members[lane]))
-                low = max(low, band.low)
-                high = min(high, band.high)
+                low, high = _clamp_band(low, high, band)
                 # A band holding none of the group's diagonals leaves its pairs to their own searches.
                 if low > high:
                     continue
@@ -1355,7 +1388,7 @@ def lane_stage[
     var unproven = len(retries) // 4
     if unproven == 0:
         return
-    var retry_ptr = retries.unsafe_ptr()
+    var retry_ptr = retries.unsafe_ptr().as_imm()
     var retry_groups = ceildiv(unproven, WIDTH)
     var retaken = Atomic[Int64](0)
     var second_workers = min(short_workers(workers), retry_groups)
@@ -1383,23 +1416,16 @@ def lane_stage[
         var space = LaneSpace[value]()
         space.lowest_end = lowest_end
         # A byte is done at its 255; 16 bits at the cap's next cost, if there is a cap they hold.
-        space.stop = far_of[value]() if value == DType.uint8 or max_cost >= far_of[value]() - 1 else max_cost + 1
+        space.stop = _initial_stop[value](max_cost)
         var last_share = 0
         while True:
             var share = next_share(retaken, retry_groups, second_workers, last_share)
             if share[0] >= retry_groups:
                 return
             for group in range(share[0], share[1]):
-                space.members.clear()
-                var low = 0
-                var high = 0
-                for slot in range(group * WIDTH, min(unproven, (group + 1) * WIDTH)):
-                    space.members.append(retry_ptr[unsafe_offset=4 * slot])
-                    low = min(low, retry_ptr[unsafe_offset=4 * slot + 2])
-                    high = max(high, retry_ptr[unsafe_offset=4 * slot + 3])
+                var low, high = _fill_retry_group[value](space.members, retry_ptr, group, unproven)
                 # Within the band as the first pass is: the diagonal the group started from may lie outside it.
-                low = max(low, band.low)
-                high = min(high, band.high)
+                low, high = _clamp_band(low, high, band)
                 var found = band_costs(references, queries, space, low, high, costs, False, 0, mode)
                 for lane in range(len(space.members)):
                     var slot = group * WIDTH + lane
@@ -1718,9 +1744,7 @@ def lane_alignment_stage[
     var groups = ceildiv(placed, WIDTH)
     var taken = Atomic[Int64](0)
     var first_workers = min(short_workers(workers), groups)
-    var all_retries = List[List[List[Int]]](capacity=first_workers)
-    for _ in range(first_workers):
-        all_retries.append(List[List[Int]]())
+    var all_retries = _retry_buckets(first_workers)
     var retry_slots = all_retries.unsafe_ptr()
 
     def first_pass(
@@ -1746,7 +1770,7 @@ def lane_alignment_stage[
         """Takes groups until none is left, settling and tracing every pair its band proves."""
         var space = LaneSpace[value]()
         # A byte is done at its 255; 16 bits at the cap's next cost, if there is a cap they hold.
-        space.stop = far_of[value]() if value == DType.uint8 or max_cost >= far_of[value]() - 1 else max_cost + 1
+        space.stop = _initial_stop[value](max_cost)
         var walks = List[Walk]()
         var last_share = 0
         while True:
@@ -1766,8 +1790,7 @@ def lane_alignment_stage[
                     low = min(low, min(0, end) - 1)
                     high = max(high, max(0, end) + 1)
                     rows = max(rows, references.length(index))
-                low = max(low, band.low)
-                high = min(high, band.high)
+                low, high = _clamp_band(low, high, band)
                 # A band holding none of the group's diagonals leaves its pairs to their own searches, which
                 # find no alignment inside it.
                 if low > high:
@@ -1810,7 +1833,7 @@ def lane_alignment_stage[
     var unproven = len(retries) // 4
     if unproven == 0:
         return
-    var retry_ptr = retries.unsafe_ptr()
+    var retry_ptr = retries.unsafe_ptr().as_imm()
     var retry_groups = ceildiv(unproven, WIDTH)
     var retaken = Atomic[Int64](0)
     var second_workers = min(short_workers(workers), retry_groups)
@@ -1836,7 +1859,7 @@ def lane_alignment_stage[
         """Takes groups of unproven pairs until none is left, settling and tracing each."""
         var space = LaneSpace[value]()
         # A byte is done at its 255; 16 bits at the cap's next cost, if there is a cap they hold.
-        space.stop = far_of[value]() if value == DType.uint8 or max_cost >= far_of[value]() - 1 else max_cost + 1
+        space.stop = _initial_stop[value](max_cost)
         var walks = List[Walk]()
         var last_share = 0
         while True:
@@ -1844,15 +1867,9 @@ def lane_alignment_stage[
             if share[0] >= retry_groups:
                 return
             for group in range(share[0], share[1]):
-                space.members.clear()
-                var low = 0
-                var high = 0
+                var low, high = _fill_retry_group[value](space.members, retry_ptr, group, unproven)
                 var rows = 0
-                for slot in range(group * WIDTH, min(unproven, (group + 1) * WIDTH)):
-                    var index = retry_ptr[unsafe_offset=4 * slot]
-                    space.members.append(index)
-                    low = min(low, retry_ptr[unsafe_offset=4 * slot + 2])
-                    high = max(high, retry_ptr[unsafe_offset=4 * slot + 3])
+                for index in space.members:
                     rows = max(rows, references.length(index))
                 var every = stretch_rows[value](rows, costs.pieces)
                 if traced_bytes[value](rows, high - low + 1, every, costs.pieces) > budget:

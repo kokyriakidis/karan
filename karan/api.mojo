@@ -919,36 +919,19 @@ def alignments(
     )
 
 
-def search(
+def _score_references(
     references: List[String],
     query: String,
-    costs: Costs = Costs.edit(),
-    mode: Mode = Mode.GLOBAL,
-    *,
-    best: Optional[Int] = None,
-    max_cost: Optional[Int] = None,
-    aligned: Bool = False,
-    ties: Ties = Ties.KSW2,
-    threads: Optional[Int] = None,
-) raises AlignmentError -> List[Hit]:
-    """The query against every reference, a database search: each reference's `Hit`, its score, the
-    best first, ties by the references' order; with `best` that many alone, with `max_cost` (a mode
-    with no reward) those within it alone, and with `aligned` each kept hit's alignment too.
-
-    A local alignment scores a group of references at once, one to a SIMD lane, as SWIPE does (see
-    `local_scores_by_lane`); a mode with no reward takes `distances`, under the cap when there is one;
-    any other mode each pair's `score`. Every kept hit is then aligned on its own, when asked for, by
-    `align`."""
+    ref_texts: StringTexts,
+    query_texts: SpanTexts,
+    costs: Costs,
+    mode: Mode,
+    max_cost: Optional[Int],
+    workers: Int,
+) raises AlignmentError -> List[Int]:
+    """Every reference's score against `query`, `Int.min` for a reference past `max_cost`."""
     var count = len(references)
-    if best and best.value() < 0:
-        raise AlignmentError(ErrorKind.INVALID_ARGUMENT, String("a best of ", best.value(), " hits"))
-    if max_cost and mode.is_scored():
-        # Every mode with a reward alike: a local alignment's lanes would drop the cap without a word.
-        raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "a mode with a match score takes no cost cap")
-    var workers = thread_count(threads.or_else(1), count)
     var scores = List[Int](length=count, fill=Int.min)
-    var ref_texts = StringTexts.of(references)
-    var query_texts = SpanTexts.of(query.as_bytes())
     if mode.kind == Mode.SMITH_WATERMAN and mode.match_score > 0:
         _ = penalties_of(costs)
         var laned = local_scores_by_lane(query, references, costs, mode.match_score, workers)
@@ -1061,20 +1044,25 @@ def search(
         for index in range(count):
             if failed[index]:
                 scores[index] = score(references[index], query, costs, mode)
-    # The best first, ties by the references' order; a reference past the cap is no hit.
-    var order = List[Int](capacity=count)
-    for index in range(count):
-        if scores[index] != Int.min:
-            order.append(index)
+    return scores^
 
-    def ahead(left: Int, right: Int) {imm scores} -> Bool:
-        """Whether reference `left` ranks before `right`: the higher score, then the earlier reference."""
-        if scores[left] != scores[right]:
-            return scores[left] > scores[right]
-        return left < right
 
-    sort(order, ahead)
-    var kept = min(len(order), best.or_else(len(order)))
+def _align_kept_hits(
+    references: List[String],
+    query: String,
+    ref_texts: StringTexts,
+    query_texts: SpanTexts,
+    scores: List[Int],
+    order: List[Int],
+    kept: Int,
+    costs: Costs,
+    mode: Mode,
+    aligned: Bool,
+    ties: Ties,
+    workers: Int,
+) raises AlignmentError -> List[Hit]:
+    """Builds the first `kept` hits in `order`, aligning each when `aligned` and re-raising any failure
+    in rank order."""
     var hits = List[Hit](capacity=kept)
     if not aligned or kept == 0:
         for rank in range(kept):
@@ -1154,6 +1142,55 @@ def search(
             alns[rank] = align(references[index], query, costs, mode, ties=ties)
         hits.append(Hit(index, scores[index], Optional[Alignment](alns[rank].take())))
     return hits^
+
+
+def search(
+    references: List[String],
+    query: String,
+    costs: Costs = Costs.edit(),
+    mode: Mode = Mode.GLOBAL,
+    *,
+    best: Optional[Int] = None,
+    max_cost: Optional[Int] = None,
+    aligned: Bool = False,
+    ties: Ties = Ties.KSW2,
+    threads: Optional[Int] = None,
+) raises AlignmentError -> List[Hit]:
+    """The query against every reference, a database search: each reference's `Hit`, its score, the
+    best first, ties by the references' order; with `best` that many alone, with `max_cost` (a mode
+    with no reward) those within it alone, and with `aligned` each kept hit's alignment too.
+
+    A local alignment scores a group of references at once, one to a SIMD lane, as SWIPE does (see
+    `local_scores_by_lane`); a mode with no reward takes `distances`, under the cap when there is one;
+    any other mode each pair's `score`. Every kept hit is then aligned on its own, when asked for, by
+    `align`."""
+    var count = len(references)
+    if best and best.value() < 0:
+        raise AlignmentError(ErrorKind.INVALID_ARGUMENT, String("a best of ", best.value(), " hits"))
+    if max_cost and mode.is_scored():
+        # Every mode with a reward alike: a local alignment's lanes would drop the cap without a word.
+        raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "a mode with a match score takes no cost cap")
+    var workers = thread_count(threads.or_else(1), count)
+    var ref_texts = StringTexts.of(references)
+    var query_texts = SpanTexts.of(query.as_bytes())
+    var scores = _score_references(references, query, ref_texts, query_texts, costs, mode, max_cost, workers)
+    # The best first, ties by the references' order; a reference past the cap is no hit.
+    var order = List[Int](capacity=count)
+    for index in range(count):
+        if scores[index] != Int.min:
+            order.append(index)
+
+    def ahead(left: Int, right: Int) {imm scores} -> Bool:
+        """Whether reference `left` ranks before `right`: the higher score, then the earlier reference."""
+        if scores[left] != scores[right]:
+            return scores[left] > scores[right]
+        return left < right
+
+    sort(order, ahead)
+    var kept = min(len(order), best.or_else(len(order)))
+    return _align_kept_hits(
+        references, query, ref_texts, query_texts, scores, order, kept, costs, mode, aligned, ties, workers
+    )
 
 
 # endregion Batches

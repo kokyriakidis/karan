@@ -471,7 +471,9 @@ def test_sentinel_bytes_refused_everywhere() raises:
         var long_ok = "ACGT" * 200
         var long_bad = long_ok + bad_str
         var long_bad_refs: List[String] = [long_ok, long_bad]
+        var long_ok_refs: List[String] = [long_ok, long_ok]
         var long_ok_qrys: List[String] = [long_ok, long_ok]
+        var long_bad_qrys: List[String] = [long_ok, long_bad]
         caught = False
         var msg = String()
         try:
@@ -482,8 +484,17 @@ def test_sentinel_bytes_refused_everywhere() raises:
         assert_true(caught, "expected UNKNOWN_SYMBOL for distances(long ref)")
         assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
 
-        # KNOWN BUG (batches.mojo:177 distances_in_lanes bypasses refuse_sentinels for short SIMD-lane batches):
-        # Record whether short distances() rejects sentinels; if it raises, validate error message.
+        caught = False
+        msg = String()
+        try:
+            _ = distances(long_ok_refs, long_bad_qrys)
+        except e:
+            caught = True
+            msg = String(e)
+        assert_true(caught, "expected UNKNOWN_SYMBOL for distances(long qry)")
+        assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
+
+        # distances (short SIMD-lane batches, edit & affine, ref & qry, including max_cost and >32B tail)
         caught = False
         msg = String()
         try:
@@ -491,10 +502,8 @@ def test_sentinel_bytes_refused_everywhere() raises:
         except e:
             caught = True
             msg = String(e)
-        if caught:
-            assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
-        else:
-            print("    KNOWN BUG: distances(short ref) did not refuse sentinel", Int(sv))
+        assert_true(caught, "expected UNKNOWN_SYMBOL for distances(short ref)")
+        assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
 
         caught = False
         msg = String()
@@ -503,19 +512,77 @@ def test_sentinel_bytes_refused_everywhere() raises:
         except e:
             caught = True
             msg = String(e)
-        if caught:
-            assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
-        else:
-            print("    KNOWN BUG: distances(short qry) did not refuse sentinel", Int(sv))
+        assert_true(caught, "expected UNKNOWN_SYMBOL for distances(short qry)")
+        assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
 
-        # alignments (batch)
+        caught = False
+        msg = String()
+        try:
+            _ = distances(bad_refs, ok_qrys, Costs.affine(4, 6, 2))
+        except e:
+            caught = True
+            msg = String(e)
+        assert_true(caught, "expected UNKNOWN_SYMBOL for distances(short affine ref)")
+        assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
+
+        caught = False
+        msg = String()
+        try:
+            _ = distances(ok_refs, bad_qrys, Costs.affine(4, 6, 2))
+        except e:
+            caught = True
+            msg = String(e)
+        assert_true(caught, "expected UNKNOWN_SYMBOL for distances(short affine qry)")
+        assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
+
+        # Sentinel past the first 32-byte SIMD chunk (still short enough for SIMD lanes)
+        var mid_ok = "ACGT" * 16
+        var mid_bad = "ACGT" * 10 + bad_str + "ACGT" * 5
+        var mid_bad_refs: List[String] = [mid_ok, mid_bad]
+        var mid_ok_qrys: List[String] = [mid_ok, mid_ok]
+        caught = False
+        msg = String()
+        try:
+            _ = distances(mid_bad_refs, mid_ok_qrys, max_cost=0)
+        except e:
+            caught = True
+            msg = String(e)
+        assert_true(caught, "expected UNKNOWN_SYMBOL for distances(short tail ref, max_cost=0)")
+        assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
+
+        # Exact input-order error semantics when a sentinel pair shares a batch with an out-of-band pair
+        var band_refs: List[String] = [ok_str, "AAAA", bad_str]
+        var band_qrys: List[String] = [ok_str, "AAAAAAAAAA", ok_str]
+        caught = False
+        msg = String()
+        try:
+            _ = distances(band_refs, band_qrys, band=Band(0, 0))
+        except e:
+            caught = True
+            msg = String(e)
+        assert_true(caught, "expected band error before later sentinel")
+        assert_true(String(ErrorKind.OUTSIDE_BAND.phrase()) in msg or "band" in msg, msg)
+
+        var band_refs_first: List[String] = [bad_str, "AAAA"]
+        var band_qrys_first: List[String] = [ok_str, "AAAAAAAAAA"]
+        caught = False
+        msg = String()
+        try:
+            _ = distances(band_refs_first, band_qrys_first, band=Band(0, 0))
+        except e:
+            caught = True
+            msg = String(e)
+        assert_true(caught, "expected UNKNOWN_SYMBOL before later band error")
+        assert_true(String(ErrorKind.UNKNOWN_SYMBOL.phrase()) in msg or "0xFE" in msg, msg)
+
+        # alignments (batch, short edit + short affine SIMD lanes + long affine, ref & qry)
         caught = False
         try:
             _ = alignments(bad_refs, ok_qrys)
         except e:
             caught = True
             kind = e.kind
-        _assert_unknown_symbol(caught, kind, "alignments(ref)")
+        _assert_unknown_symbol(caught, kind, "alignments(short edit ref)")
 
         caught = False
         try:
@@ -523,20 +590,48 @@ def test_sentinel_bytes_refused_everywhere() raises:
         except e:
             caught = True
             kind = e.kind
-        _assert_unknown_symbol(caught, kind, "alignments(qry)")
+        _assert_unknown_symbol(caught, kind, "alignments(short edit qry)")
 
-        # KNOWN BUG (batches.mojo:177 distances_in_lanes & search.mojo:30 local_scores_by_lane bypass refuse_sentinels):
-        # Validate UNKNOWN_SYMBOL when raised; report clearly until fixed in follow-up wave.
+        caught = False
+        try:
+            _ = alignments(bad_refs, ok_qrys, Costs.affine(4, 6, 2))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "alignments(short affine ref)")
+
+        caught = False
+        try:
+            _ = alignments(ok_refs, bad_qrys, Costs.affine(4, 6, 2))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "alignments(short affine qry)")
+
+        caught = False
+        try:
+            _ = alignments(long_bad_refs, long_ok_qrys, Costs.affine(4, 6, 2))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "alignments(long affine ref)")
+
+        caught = False
+        try:
+            _ = alignments(long_ok_refs, long_bad_qrys, Costs.affine(4, 6, 2))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "alignments(long affine qry)")
+
+        # search (global & local SIMD-lane fast paths, ref & qry, plus >32B tail)
         caught = False
         try:
             _ = search(bad_refs, ok_str, Costs.edit(), Mode.GLOBAL)
         except e:
             caught = True
             kind = e.kind
-        if caught:
-            _assert_unknown_symbol(caught, kind, "search(global ref)")
-        else:
-            print("    KNOWN BUG: search(global ref) did not refuse sentinel", Int(sv))
+        _assert_unknown_symbol(caught, kind, "search(global ref)")
 
         caught = False
         try:
@@ -544,10 +639,7 @@ def test_sentinel_bytes_refused_everywhere() raises:
         except e:
             caught = True
             kind = e.kind
-        if caught:
-            _assert_unknown_symbol(caught, kind, "search(global qry)")
-        else:
-            print("    KNOWN BUG: search(global qry) did not refuse sentinel", Int(sv))
+        _assert_unknown_symbol(caught, kind, "search(global qry)")
 
         caught = False
         try:
@@ -555,10 +647,7 @@ def test_sentinel_bytes_refused_everywhere() raises:
         except e:
             caught = True
             kind = e.kind
-        if caught:
-            _assert_unknown_symbol(caught, kind, "search(local ref)")
-        else:
-            print("    KNOWN BUG: search(local ref) did not refuse sentinel", Int(sv))
+        _assert_unknown_symbol(caught, kind, "search(local ref)")
 
         caught = False
         try:
@@ -566,10 +655,60 @@ def test_sentinel_bytes_refused_everywhere() raises:
         except e:
             caught = True
             kind = e.kind
-        if caught:
-            _assert_unknown_symbol(caught, kind, "search(local qry)")
-        else:
-            print("    KNOWN BUG: search(local qry) did not refuse sentinel", Int(sv))
+        _assert_unknown_symbol(caught, kind, "search(local qry)")
+
+        caught = False
+        try:
+            _ = search(mid_bad_refs, mid_ok, Costs.affine(4, 6, 2), Mode.local(2))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "search(local tail ref)")
+
+        caught = False
+        try:
+            _ = search(ok_refs, mid_bad, Costs.affine(4, 6, 2), Mode.local(2))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "search(local tail qry)")
+
+        # align_seeded (short and long, ref and qry)
+        var aligner = Aligner()
+        var no_seeds = List[Seed]()
+        caught = False
+        try:
+            _ = aligner.align_seeded(Span(bad_bytes), Span(ok_bytes), Span(no_seeds))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "align_seeded(short ref)")
+
+        caught = False
+        try:
+            _ = aligner.align_seeded(Span(ok_bytes), Span(bad_bytes), Span(no_seeds))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "align_seeded(short qry)")
+
+        var seeded_long_ok = "ACGT" * 300
+        var seeded_long_bad = "ACGT" * 299 + bad_str
+        caught = False
+        try:
+            _ = aligner.align_seeded(seeded_long_bad.as_bytes(), seeded_long_ok.as_bytes(), Span(no_seeds))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "align_seeded(long ref)")
+
+        caught = False
+        try:
+            _ = aligner.align_seeded(seeded_long_ok.as_bytes(), seeded_long_bad.as_bytes(), Span(no_seeds))
+        except e:
+            caught = True
+            kind = e.kind
+        _assert_unknown_symbol(caught, kind, "align_seeded(long qry)")
 
 
 def test_ties_parity_with_oracle() raises:

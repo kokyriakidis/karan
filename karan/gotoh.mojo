@@ -914,6 +914,309 @@ def sweep_half[
         last_deletes[column] = rolling.deletes[layout.index(area.height(), column)]
 
 
+def _largest_first_indices[include_border: Bool](frames: ImmSpan[Frame, _]) -> List[Int]:
+    """Indices into `frames` ordered by descending area so wide work starts first."""
+    var count = len(frames)
+    var keys = List[Int](capacity=count)
+    comptime MAX_W = (1 << 30) - 1
+    for idx in range(count):
+        var area = frames[idx].area
+        var cells = (area.height() + 1) * (area.width() + 1) if include_border else area.height() * area.width()
+        var cost = min(cells, MAX_W)
+        keys.append(((MAX_W - cost) << 32) | idx)
+    sort(keys)
+    var order = List[Int](capacity=count)
+    for key in keys:
+        order.append(key & ((1 << 32) - 1))
+    return order^
+
+
+def _split_frame(
+    first: ImmSpan[Scalar[SymbolDType], _],
+    second: ImmSpan[Scalar[SymbolDType], _],
+    frame: Frame,
+    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
+    alphabet_size: Int,
+    lookup: SubstitutionLookup,
+    gaps: AffineGapCosts,
+    reward: Int,
+    substitution: Int,
+    dearest: Int,
+    mut rolling: RollingBands,
+    forward_scores: MutSpan[Int32, _],
+    forward_deletes: MutSpan[Int32, _],
+    reverse_scores: MutSpan[Int32, _],
+    reverse_deletes: MutSpan[Int32, _],
+) -> Tuple[Frame, Frame]:
+    """Splits `frame` at its middle row, sweeping both halves toward the cut and returning `(upper, lower)`."""
+    var area = frame.area
+    var width = area.width()
+    var middle = area.middle()
+    # Both halves by the lower, the taller: its lanes are not idle, and its fit holds for both.
+    var half_rows = area.row_to - middle
+    var in_lanes = half_rows >= VECTOR_SWEEP_ROWS
+    if not in_lanes and len(rolling.scores) < 2 * (width + 1):
+        rolling = RollingBands(width)
+    var deficit = straight_deficit(substitution, -Int(gaps.open), -Int(gaps.extend), half_rows, width)
+    var fits_16 = fits_16_bits[False](reward, dearest, deficit, half_rows, width)
+    var upper = Rectangle(area.row_from, middle, area.column_from, area.column_to)
+    var lower = Rectangle(middle, area.row_to, area.column_from, area.column_to)
+    sweep_half[SweepHalf.FORWARD](
+        first,
+        second,
+        upper,
+        frame.top,
+        substitutions,
+        alphabet_size,
+        lookup,
+        gaps,
+        in_lanes,
+        fits_16,
+        rolling,
+        forward_scores,
+        forward_deletes,
+    )
+    sweep_half[SweepHalf.REVERSE](
+        first,
+        second,
+        lower,
+        frame.bottom,
+        substitutions,
+        alphabet_size,
+        lookup,
+        gaps,
+        in_lanes,
+        fits_16,
+        rolling,
+        reverse_scores,
+        reverse_deletes,
+    )
+    var cut = best_cut(forward_scores, forward_deletes, reverse_scores, reverse_deletes, width, gaps)
+    return frame.halves(cut)
+
+
+def _split_single_parallel(
+    first: ImmSpan[Scalar[SymbolDType], _],
+    second: ImmSpan[Scalar[SymbolDType], _],
+    frame: Frame,
+    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
+    alphabet_size: Int,
+    lookup: SubstitutionLookup,
+    gaps: AffineGapCosts,
+    reward: Int,
+    substitution: Int,
+    dearest: Int,
+    forward_scores: MutSpan[Int32, _],
+    forward_deletes: MutSpan[Int32, _],
+    reverse_scores: MutSpan[Int32, _],
+    reverse_deletes: MutSpan[Int32, _],
+) -> Tuple[Frame, Frame]:
+    """Splits a single large `frame` by running its forward and reverse half-sweeps on two threads."""
+    var area = frame.area
+    var width = area.width()
+    var middle = area.middle()
+    var half_rows = area.row_to - middle
+    var in_lanes = half_rows >= VECTOR_SWEEP_ROWS
+    var deficit = straight_deficit(substitution, -Int(gaps.open), -Int(gaps.extend), half_rows, width)
+    var fits_16 = fits_16_bits[False](reward, dearest, deficit, half_rows, width)
+    var upper = Rectangle(area.row_from, middle, area.column_from, area.column_to)
+    var lower = Rectangle(middle, area.row_to, area.column_from, area.column_to)
+    var fwd_s_ptr = forward_scores.unsafe_ptr()
+    var fwd_d_ptr = forward_deletes.unsafe_ptr()
+    var rev_s_ptr = reverse_scores.unsafe_ptr()
+    var rev_d_ptr = reverse_deletes.unsafe_ptr()
+    var width_plus = width + 1
+
+    def run_half(
+        side: Int,
+    ) {
+        imm first,
+        imm second,
+        imm upper,
+        imm lower,
+        imm frame,
+        imm substitutions,
+        imm alphabet_size,
+        imm lookup,
+        imm gaps,
+        imm in_lanes,
+        imm fits_16,
+        imm fwd_s_ptr,
+        imm fwd_d_ptr,
+        imm rev_s_ptr,
+        imm rev_d_ptr,
+        imm width_plus,
+    }:
+        var local_rolling = RollingBands(0 if in_lanes else width_plus - 1)
+        if side == 0:
+            sweep_half[SweepHalf.FORWARD](
+                first,
+                second,
+                upper,
+                frame.top,
+                substitutions,
+                alphabet_size,
+                lookup,
+                gaps,
+                in_lanes,
+                fits_16,
+                local_rolling,
+                Span(unsafe_ptr=fwd_s_ptr, length=width_plus),
+                Span(unsafe_ptr=fwd_d_ptr, length=width_plus),
+            )
+        else:
+            sweep_half[SweepHalf.REVERSE](
+                first,
+                second,
+                lower,
+                frame.bottom,
+                substitutions,
+                alphabet_size,
+                lookup,
+                gaps,
+                in_lanes,
+                fits_16,
+                local_rolling,
+                Span(unsafe_ptr=rev_s_ptr, length=width_plus),
+                Span(unsafe_ptr=rev_d_ptr, length=width_plus),
+            )
+
+    spread(run_half, 2, 2)
+    var cut = best_cut(forward_scores, forward_deletes, reverse_scores, reverse_deletes, width, gaps)
+    return frame.halves(cut)
+
+
+def _split_level_parallel(
+    first: ImmSpan[Scalar[SymbolDType], _],
+    second: ImmSpan[Scalar[SymbolDType], _],
+    splitting: ImmSpan[Frame, _],
+    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
+    alphabet_size: Int,
+    lookup: SubstitutionLookup,
+    gaps: AffineGapCosts,
+    reward: Int,
+    substitution: Int,
+    dearest: Int,
+    threads: Int,
+) -> List[Frame]:
+    """Splits all frames in `splitting` across `threads`, scheduling largest frames first."""
+    var n_split = len(splitting)
+    var next_level = List[Frame](length=2 * n_split, fill=Frame(Rectangle(0, 0, 0, 0), GapRun.OPENS, GapRun.OPENS))
+    # Largest frame first so wide splits do not straggle at the end of a level.
+    var order = _largest_first_indices[False](splitting)
+    var split_ptr = splitting.unsafe_ptr()
+    var next_ptr = next_level.unsafe_ptr()
+    var order_ptr = order.unsafe_ptr()
+    var workers = min(threads, n_split)
+    var taken = Atomic[Int64](0)
+
+    def split_worker(
+        slot: Int,
+    ) {
+        mut taken,
+        imm first,
+        imm second,
+        imm substitutions,
+        imm alphabet_size,
+        imm lookup,
+        imm gaps,
+        imm reward,
+        imm substitution,
+        imm dearest,
+        imm n_split,
+        imm workers,
+        imm split_ptr,
+        imm next_ptr,
+        imm order_ptr,
+    }:
+        var fwd_s = List[Int32]()
+        var fwd_d = List[Int32]()
+        var rev_s = List[Int32]()
+        var rev_d = List[Int32]()
+        var rolling = RollingBands(0)
+        var last = 0
+        while True:
+            var share = next_share(taken, n_split, workers, last)
+            if share[0] >= n_split:
+                return
+            for pos in range(share[0], share[1]):
+                var idx = order_ptr[unsafe_offset=pos]
+                var frame = split_ptr[unsafe_offset=idx]
+                var width_plus = frame.area.width() + 1
+                if len(fwd_s) < width_plus:
+                    fwd_s.resize(unsafe_uninit_length=width_plus)
+                    fwd_d.resize(unsafe_uninit_length=width_plus)
+                    rev_s.resize(unsafe_uninit_length=width_plus)
+                    rev_d.resize(unsafe_uninit_length=width_plus)
+                var halves = _split_frame(
+                    first,
+                    second,
+                    frame,
+                    substitutions,
+                    alphabet_size,
+                    lookup,
+                    gaps,
+                    reward,
+                    substitution,
+                    dearest,
+                    rolling,
+                    fwd_s,
+                    fwd_d,
+                    rev_s,
+                    rev_d,
+                )
+                next_ptr[unsafe_offset=2 * idx] = halves[0]
+                next_ptr[unsafe_offset=2 * idx + 1] = halves[1]
+
+    spread(split_worker, workers, workers)
+    return next_level^
+
+
+def _solve_leaves_parallel(
+    first: ImmSpan[Scalar[SymbolDType], _],
+    second: ImmSpan[Scalar[SymbolDType], _],
+    leaves: ImmSpan[Frame, _],
+    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
+    alphabet_size: Int,
+    gaps: AffineGapCosts,
+    view: PathView,
+    threads: Int,
+):
+    """Solves all leaf frames in `leaves` across `threads`, scheduling largest leaves first."""
+    var n_leaves = len(leaves)
+    var order = _largest_first_indices[True](leaves)
+    var leaf_ptr = leaves.unsafe_ptr()
+    var order_ptr = order.unsafe_ptr()
+    var workers = min(threads, n_leaves)
+    var taken = Atomic[Int64](0)
+
+    def leaf_worker(
+        slot: Int,
+    ) {
+        mut taken,
+        imm first,
+        imm second,
+        imm substitutions,
+        imm alphabet_size,
+        imm gaps,
+        imm view,
+        imm n_leaves,
+        imm workers,
+        imm leaf_ptr,
+        imm order_ptr,
+    }:
+        var last = 0
+        while True:
+            var share = next_share(taken, n_leaves, workers, last)
+            if share[0] >= n_leaves:
+                return
+            for pos in range(share[0], share[1]):
+                var frame = leaf_ptr[unsafe_offset=order_ptr[unsafe_offset=pos]]
+                solve_outright(first, second, frame, substitutions, alphabet_size, gaps, view)
+
+    spread(leaf_worker, workers, workers)
+
+
 def linear_path(
     first: ImmSpan[Scalar[SymbolDType], _],
     second: ImmSpan[Scalar[SymbolDType], _],
@@ -939,62 +1242,39 @@ def linear_path(
     var substitution = -min(extremes[1], 0)
     var dearest = max(substitution, -Int(gaps.open))
 
+    # A split's two last rows, each half's scores and deletion layer; no frame is wider than the window.
+    var forward_scores = List[Int32](unsafe_uninit_length=window.width() + 1)
+    var forward_deletes = List[Int32](unsafe_uninit_length=window.width() + 1)
+    var reverse_scores = List[Int32](unsafe_uninit_length=window.width() + 1)
+    var reverse_deletes = List[Int32](unsafe_uninit_length=window.width() + 1)
+
     if threads <= 1:
-        # A split's two last rows, each half's scores and deletion layer; no frame is wider than the window.
-        var forward_scores = List[Int32](unsafe_uninit_length=window.width() + 1)
-        var forward_deletes = List[Int32](unsafe_uninit_length=window.width() + 1)
-        var reverse_scores = List[Int32](unsafe_uninit_length=window.width() + 1)
-        var reverse_deletes = List[Int32](unsafe_uninit_length=window.width() + 1)
         var rolling = RollingBands(window.width())
         var pending: List[Frame] = [Frame(window, GapRun.OPENS, GapRun.OPENS)]
         while len(pending) > 0:
             var frame = pending.pop()
-            var area = frame.area
-            if area.height() == 0:
+            if frame.area.height() == 0:
                 continue
             if frame.solved_outright(leaf_cells):
                 solve_outright(first, second, frame, substitutions, alphabet_size, gaps, view)
                 continue
-            var middle = area.middle()
-            # Both halves by the lower, the taller: its lanes are not idle, and its fit holds for both.
-            var in_lanes = area.row_to - middle >= VECTOR_SWEEP_ROWS
-            var half_rows = area.row_to - middle
-            var deficit = straight_deficit(substitution, -Int(gaps.open), -Int(gaps.extend), half_rows, area.width())
-            var fits_16 = fits_16_bits[False](reward, dearest, deficit, half_rows, area.width())
-            var upper = Rectangle(area.row_from, middle, area.column_from, area.column_to)
-            var lower = Rectangle(middle, area.row_to, area.column_from, area.column_to)
-            sweep_half[SweepHalf.FORWARD](
+            var halves = _split_frame(
                 first,
                 second,
-                upper,
-                frame.top,
+                frame,
                 substitutions,
                 alphabet_size,
                 lookup,
                 gaps,
-                in_lanes,
-                fits_16,
+                reward,
+                substitution,
+                dearest,
                 rolling,
                 forward_scores,
                 forward_deletes,
-            )
-            sweep_half[SweepHalf.REVERSE](
-                first,
-                second,
-                lower,
-                frame.bottom,
-                substitutions,
-                alphabet_size,
-                lookup,
-                gaps,
-                in_lanes,
-                fits_16,
-                rolling,
                 reverse_scores,
                 reverse_deletes,
             )
-            var cut = best_cut(forward_scores, forward_deletes, reverse_scores, reverse_deletes, area.width(), gaps)
-            var halves = frame.halves(cut)
             # The lower half pushed first, so the upper is solved first and the rows fill in order.
             pending.append(halves[1])
             pending.append(halves[0])
@@ -1003,12 +1283,7 @@ def linear_path(
     # Parallel breadth-first Hirschberg: every level's splits produce the exact same cuts as DFS.
     var level: List[Frame] = [Frame(window, GapRun.OPENS, GapRun.OPENS)]
     var leaves = List[Frame]()
-    var forward_scores = List[Int32](unsafe_uninit_length=window.width() + 1)
-    var forward_deletes = List[Int32](unsafe_uninit_length=window.width() + 1)
-    var reverse_scores = List[Int32](unsafe_uninit_length=window.width() + 1)
-    var reverse_deletes = List[Int32](unsafe_uninit_length=window.width() + 1)
     var serial_rolling = RollingBands(0)
-    var serial_rolling_width = -1
 
     while len(level) > 0:
         var splitting = List[Frame](capacity=len(level))
@@ -1026,239 +1301,61 @@ def linear_path(
         if n_split == 0:
             break
         if n_split == 1 and level_cells >= 65536:
-            var frame = splitting[0]
-            var area = frame.area
-            var middle = area.middle()
-            var in_lanes = area.row_to - middle >= VECTOR_SWEEP_ROWS
-            var half_rows = area.row_to - middle
-            var deficit = straight_deficit(substitution, -Int(gaps.open), -Int(gaps.extend), half_rows, area.width())
-            var fits_16 = fits_16_bits[False](reward, dearest, deficit, half_rows, area.width())
-            var upper = Rectangle(area.row_from, middle, area.column_from, area.column_to)
-            var lower = Rectangle(middle, area.row_to, area.column_from, area.column_to)
-            var fwd_s_ptr = forward_scores.unsafe_ptr()
-            var fwd_d_ptr = forward_deletes.unsafe_ptr()
-            var rev_s_ptr = reverse_scores.unsafe_ptr()
-            var rev_d_ptr = reverse_deletes.unsafe_ptr()
-            var width_plus = area.width() + 1
-
-            def run_half(
-                side: Int,
-            ) {
-                imm first,
-                imm second,
-                imm upper,
-                imm lower,
-                imm frame,
-                imm substitutions,
-                imm alphabet_size,
-                imm lookup,
-                imm gaps,
-                imm in_lanes,
-                imm fits_16,
-                imm fwd_s_ptr,
-                imm fwd_d_ptr,
-                imm rev_s_ptr,
-                imm rev_d_ptr,
-                imm width_plus,
-            }:
-                var local_rolling = RollingBands(0 if in_lanes else width_plus - 1)
-                if side == 0:
-                    sweep_half[SweepHalf.FORWARD](
-                        first,
-                        second,
-                        upper,
-                        frame.top,
-                        substitutions,
-                        alphabet_size,
-                        lookup,
-                        gaps,
-                        in_lanes,
-                        fits_16,
-                        local_rolling,
-                        Span(unsafe_ptr=fwd_s_ptr, length=width_plus),
-                        Span(unsafe_ptr=fwd_d_ptr, length=width_plus),
-                    )
-                else:
-                    sweep_half[SweepHalf.REVERSE](
-                        first,
-                        second,
-                        lower,
-                        frame.bottom,
-                        substitutions,
-                        alphabet_size,
-                        lookup,
-                        gaps,
-                        in_lanes,
-                        fits_16,
-                        local_rolling,
-                        Span(unsafe_ptr=rev_s_ptr, length=width_plus),
-                        Span(unsafe_ptr=rev_d_ptr, length=width_plus),
-                    )
-
-            spread(run_half, 2, 2)
-            var cut = best_cut(forward_scores, forward_deletes, reverse_scores, reverse_deletes, area.width(), gaps)
-            var halves = frame.halves(cut)
-            level = [halves[0], halves[1]]
-            continue
-        if n_split >= 2 and level_cells >= 65536:
-            var next_level = List[Frame](
-                length=2 * n_split, fill=Frame(Rectangle(0, 0, 0, 0), GapRun.OPENS, GapRun.OPENS)
-            )
-            # Largest frame first so wide splits do not straggle at the end of a level.
-            var keys = List[Int](capacity=n_split)
-            comptime MAX_W = (1 << 30) - 1
-            for idx in range(n_split):
-                var area = splitting[idx].area
-                var cost = min(area.height() * area.width(), MAX_W)
-                keys.append(((MAX_W - cost) << 32) | idx)
-            sort(keys)
-            var order = List[Int](capacity=n_split)
-            for key in keys:
-                order.append(key & ((1 << 32) - 1))
-            var split_ptr = splitting.unsafe_ptr()
-            var next_ptr = next_level.unsafe_ptr()
-            var order_ptr = order.unsafe_ptr()
-            var workers = min(threads, n_split)
-            var taken = Atomic[Int64](0)
-
-            def split_worker(
-                slot: Int,
-            ) {
-                mut taken,
-                imm first,
-                imm second,
-                imm substitutions,
-                imm alphabet_size,
-                imm lookup,
-                imm gaps,
-                imm reward,
-                imm substitution,
-                imm dearest,
-                imm n_split,
-                imm workers,
-                imm split_ptr,
-                imm next_ptr,
-                imm order_ptr,
-            }:
-                var fwd_s = List[Int32]()
-                var fwd_d = List[Int32]()
-                var rev_s = List[Int32]()
-                var rev_d = List[Int32]()
-                var rolling = RollingBands(0)
-                var rolling_w = -1
-                var last = 0
-                while True:
-                    var share = next_share(taken, n_split, workers, last)
-                    if share[0] >= n_split:
-                        return
-                    for pos in range(share[0], share[1]):
-                        var idx = order_ptr[unsafe_offset=pos]
-                        var frame = split_ptr[unsafe_offset=idx]
-                        var area = frame.area
-                        var w = area.width()
-                        if len(fwd_s) < w + 1:
-                            fwd_s.resize(unsafe_uninit_length=w + 1)
-                            fwd_d.resize(unsafe_uninit_length=w + 1)
-                            rev_s.resize(unsafe_uninit_length=w + 1)
-                            rev_d.resize(unsafe_uninit_length=w + 1)
-                        var middle = area.middle()
-                        var in_lanes = area.row_to - middle >= VECTOR_SWEEP_ROWS
-                        if not in_lanes and rolling_w < w:
-                            rolling = RollingBands(w)
-                            rolling_w = w
-                        var half_rows = area.row_to - middle
-                        var deficit = straight_deficit(substitution, -Int(gaps.open), -Int(gaps.extend), half_rows, w)
-                        var fits_16 = fits_16_bits[False](reward, dearest, deficit, half_rows, w)
-                        var upper = Rectangle(area.row_from, middle, area.column_from, area.column_to)
-                        var lower = Rectangle(middle, area.row_to, area.column_from, area.column_to)
-                        sweep_half[SweepHalf.FORWARD](
-                            first,
-                            second,
-                            upper,
-                            frame.top,
-                            substitutions,
-                            alphabet_size,
-                            lookup,
-                            gaps,
-                            in_lanes,
-                            fits_16,
-                            rolling,
-                            fwd_s,
-                            fwd_d,
-                        )
-                        sweep_half[SweepHalf.REVERSE](
-                            first,
-                            second,
-                            lower,
-                            frame.bottom,
-                            substitutions,
-                            alphabet_size,
-                            lookup,
-                            gaps,
-                            in_lanes,
-                            fits_16,
-                            rolling,
-                            rev_s,
-                            rev_d,
-                        )
-                        var cut = best_cut(fwd_s, fwd_d, rev_s, rev_d, w, gaps)
-                        var halves = frame.halves(cut)
-                        next_ptr[unsafe_offset=2 * idx] = halves[0]
-                        next_ptr[unsafe_offset=2 * idx + 1] = halves[1]
-
-            spread(split_worker, workers, workers)
-            level = next_level^
-            continue
-
-        # Small level: split serially to avoid thread launch overhead.
-        var next_level = List[Frame](capacity=2 * n_split)
-        for frame in splitting:
-            var area = frame.area
-            var middle = area.middle()
-            var in_lanes = area.row_to - middle >= VECTOR_SWEEP_ROWS
-            if not in_lanes and serial_rolling_width < area.width():
-                serial_rolling = RollingBands(area.width())
-                serial_rolling_width = area.width()
-            var half_rows = area.row_to - middle
-            var deficit = straight_deficit(substitution, -Int(gaps.open), -Int(gaps.extend), half_rows, area.width())
-            var fits_16 = fits_16_bits[False](reward, dearest, deficit, half_rows, area.width())
-            var upper = Rectangle(area.row_from, middle, area.column_from, area.column_to)
-            var lower = Rectangle(middle, area.row_to, area.column_from, area.column_to)
-            sweep_half[SweepHalf.FORWARD](
+            var halves = _split_single_parallel(
                 first,
                 second,
-                upper,
-                frame.top,
+                splitting[0],
                 substitutions,
                 alphabet_size,
                 lookup,
                 gaps,
-                in_lanes,
-                fits_16,
-                serial_rolling,
+                reward,
+                substitution,
+                dearest,
                 forward_scores,
                 forward_deletes,
-            )
-            sweep_half[SweepHalf.REVERSE](
-                first,
-                second,
-                lower,
-                frame.bottom,
-                substitutions,
-                alphabet_size,
-                lookup,
-                gaps,
-                in_lanes,
-                fits_16,
-                serial_rolling,
                 reverse_scores,
                 reverse_deletes,
             )
-            var cut = best_cut(forward_scores, forward_deletes, reverse_scores, reverse_deletes, area.width(), gaps)
-            var halves = frame.halves(cut)
-            next_level.append(halves[0])
-            next_level.append(halves[1])
-        level = next_level^
+            level = [halves[0], halves[1]]
+        elif n_split >= 2 and level_cells >= 65536:
+            level = _split_level_parallel(
+                first,
+                second,
+                splitting,
+                substitutions,
+                alphabet_size,
+                lookup,
+                gaps,
+                reward,
+                substitution,
+                dearest,
+                threads,
+            )
+        else:
+            # Small level: split serially to avoid thread launch overhead.
+            var next_level = List[Frame](capacity=2 * n_split)
+            for frame in splitting:
+                var halves = _split_frame(
+                    first,
+                    second,
+                    frame,
+                    substitutions,
+                    alphabet_size,
+                    lookup,
+                    gaps,
+                    reward,
+                    substitution,
+                    dearest,
+                    serial_rolling,
+                    forward_scores,
+                    forward_deletes,
+                    reverse_scores,
+                    reverse_deletes,
+                )
+                next_level.append(halves[0])
+                next_level.append(halves[1])
+            level = next_level^
 
     var n_leaves = len(leaves)
     if n_leaves == 0:
@@ -1267,46 +1364,7 @@ def linear_path(
     for leaf in leaves:
         leaf_work += (leaf.area.height() + 1) * (leaf.area.width() + 1)
     if n_leaves >= 2 and leaf_work >= 32768:
-        var keys = List[Int](capacity=n_leaves)
-        comptime MAX_W = (1 << 30) - 1
-        for idx in range(n_leaves):
-            var area = leaves[idx].area
-            var cost = min((area.height() + 1) * (area.width() + 1), MAX_W)
-            keys.append(((MAX_W - cost) << 32) | idx)
-        sort(keys)
-        var order = List[Int](capacity=n_leaves)
-        for key in keys:
-            order.append(key & ((1 << 32) - 1))
-        var leaf_ptr = leaves.unsafe_ptr()
-        var order_ptr = order.unsafe_ptr()
-        var workers = min(threads, n_leaves)
-        var taken = Atomic[Int64](0)
-
-        def leaf_worker(
-            slot: Int,
-        ) {
-            mut taken,
-            imm first,
-            imm second,
-            imm substitutions,
-            imm alphabet_size,
-            imm gaps,
-            imm view,
-            imm n_leaves,
-            imm workers,
-            imm leaf_ptr,
-            imm order_ptr,
-        }:
-            var last = 0
-            while True:
-                var share = next_share(taken, n_leaves, workers, last)
-                if share[0] >= n_leaves:
-                    return
-                for pos in range(share[0], share[1]):
-                    var frame = leaf_ptr[unsafe_offset=order_ptr[unsafe_offset=pos]]
-                    solve_outright(first, second, frame, substitutions, alphabet_size, gaps, view)
-
-        spread(leaf_worker, workers, workers)
+        _solve_leaves_parallel(first, second, leaves, substitutions, alphabet_size, gaps, view, threads)
     else:
         for frame in leaves:
             solve_outright(first, second, frame, substitutions, alphabet_size, gaps, view)
