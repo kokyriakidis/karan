@@ -9,6 +9,10 @@ from karan import (
     Band,
     Costs,
     ErrorKind,
+    LongAligner,
+    LongAlignment,
+    LongChain,
+    LongPreset,
     Mode,
     Placement,
     Scoring,
@@ -18,7 +22,9 @@ from karan import (
     alignments,
     distance,
     distances,
+    encode_nt4,
     local_scores,
+    name_hash,
     score,
     scores,
     search,
@@ -847,6 +853,378 @@ def test_gpu_vs_cpu_parity() raises:
     var gpu_dists = distances(refs, qrys, Costs.edit(), placement=gpu)
     for i in range(len(cpu_dists)):
         assert_equal(gpu_dists[i], cpu_dists[i])
+
+
+def _pseudo_alphabet_bytes(n: Int, seed: UInt64, alphabet: Span[UInt8, _]) -> List[UInt8]:
+    var out = List[UInt8](capacity=n)
+    var k = len(alphabet)
+    var x = seed
+    for _ in range(n):
+        x = x * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+        out.append(alphabet[Int((x >> 33) % UInt64(k))])
+    return out^
+
+
+def _mutate_with_alphabet(
+    src: Span[UInt8, _],
+    seed: UInt64,
+    alphabet: Span[UInt8, _],
+    sub_permille: Int,
+    indel_permille: Int,
+) -> List[UInt8]:
+    var out = List[UInt8](capacity=len(src) + 32)
+    var k = len(alphabet)
+    var x = seed
+    for i in range(len(src)):
+        x = x * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+        var r = Int((x >> 33) % 1000)
+        if r < indel_permille // 2:
+            continue
+        if r < indel_permille:
+            out.append(alphabet[Int((x >> 40) % UInt64(k))])
+            out.append(src[i])
+        elif r < indel_permille + sub_permille:
+            var b = alphabet[Int((x >> 40) % UInt64(k))]
+            if b == src[i]:
+                b = alphabet[Int(((x >> 40) + 1) % UInt64(k))]
+            out.append(b)
+        else:
+            out.append(src[i])
+    return out^
+
+
+def _assert_edit_matches_fresh(
+    mut aligner: Aligner,
+    ref_b: Span[UInt8, _],
+    qry_b: Span[UInt8, _],
+    mode: Mode,
+    band: Band,
+    label: String,
+) raises:
+    var costs = Costs.edit()
+    var d_got = aligner.distance(ref_b, qry_b, costs, mode, band=band)
+    var al_got = aligner.align(ref_b, qry_b, costs, mode, band=band)
+    var fresh = Aligner(warm=False)
+    var d_want = fresh.distance(ref_b, qry_b, costs, mode, band=band)
+    var al_want = fresh.align(ref_b, qry_b, costs, mode, band=band)
+    assert_equal(d_got, d_want, String(label, " distance"))
+    assert_equal(al_got.cost, d_got, String(label, " align.cost==distance"))
+    assert_equal(al_got.cost, al_want.cost, String(label, " cost"))
+    assert_equal(al_got.reference_start, al_want.reference_start, String(label, " reference_start"))
+    assert_equal(al_got.reference_end, al_want.reference_end, String(label, " reference_end"))
+    assert_equal(al_got.query_start, al_want.query_start, String(label, " query_start"))
+    assert_equal(al_got.query_end, al_want.query_end, String(label, " query_end"))
+    assert_equal(al_got.cigar, al_want.cigar, String(label, " cigar"))
+    assert_equal(_verify_raw_cigar(ref_b, qry_b, al_got, costs), d_got, String(label, " cigar_verify"))
+
+
+def test_edit_space_reuse_torture() raises:
+    """Tortures EditSpace (Profile + Frontier) reuse on one Aligner across sizes, alphabets, modes, empties, and errors.
+    """
+    var aligner = Aligner(warm=True)
+    var dna = "ACGT".as_bytes()
+    var no_band = Band()
+
+    # 1. 20 kbp DNA.
+    var ref1 = _pseudo_dna(20_000, 10001)
+    var qry1 = _mutate_with_alphabet(Span(ref1), 10002, dna, 6, 4)
+    _assert_edit_matches_fresh(aligner, Span(ref1), Span(qry1), Mode.GLOBAL, no_band, "step1_20k_dna")
+
+    # 2. 50 bp extended ASCII / non-ACGT (N, X, R, ...).
+    var ext1 = "NXRKMYBWSVHD!?@#".as_bytes()
+    var ref2 = _pseudo_alphabet_bytes(50, 10003, ext1)
+    var qry2 = _mutate_with_alphabet(Span(ref2), 10004, ext1, 180, 100)
+    _assert_edit_matches_fresh(aligner, Span(ref2), Span(qry2), Mode.GLOBAL, no_band, "step2_50bp_ext")
+
+    # 3. 5 kbp Mode.INFIX (unbanded and banded, plus query longer than ref slice).
+    var ref3 = _pseudo_dna(7_000, 10005)
+    var slice3 = List[UInt8](capacity=5_000)
+    for i in range(1_000, 6_000):
+        slice3.append(ref3[i])
+    var qry3 = _mutate_with_alphabet(Span(slice3), 10006, dna, 8, 6)
+    _assert_edit_matches_fresh(aligner, Span(ref3), Span(qry3), Mode.INFIX, no_band, "step3a_5k_infix")
+    # Banded around the expected start offset (+1000) with slack.
+    _assert_edit_matches_fresh(
+        aligner, Span(ref3), Span(qry3), Mode.INFIX, Band(1_000 - 128, 1_000 + 128), "step3b_5k_infix_banded"
+    )
+    # Reversed orientation (query from end of ref, ref reversed).
+    var ref3_rev = List[UInt8](capacity=len(ref3))
+    for i in range(len(ref3) - 1, -1, -1):
+        ref3_rev.append(ref3[i])
+    var qry3_rev = List[UInt8](capacity=len(qry3))
+    for i in range(len(qry3) - 1, -1, -1):
+        qry3_rev.append(qry3[i])
+    _assert_edit_matches_fresh(aligner, Span(ref3_rev), Span(qry3_rev), Mode.INFIX, no_band, "step3c_5k_infix_rev")
+
+    # 4. Empty sequences.
+    var empty_b = List[UInt8]()
+    var empty_b2 = List[UInt8]()
+    _assert_edit_matches_fresh(aligner, Span(empty_b), Span(ref2), Mode.GLOBAL, no_band, "step4a_empty_ref")
+    _assert_edit_matches_fresh(aligner, Span(ref2), Span(empty_b), Mode.GLOBAL, no_band, "step4b_empty_qry")
+    _assert_edit_matches_fresh(aligner, Span(empty_b), Span(empty_b2), Mode.GLOBAL, no_band, "step4c_both_empty")
+    _assert_edit_matches_fresh(aligner, Span(ref2), Span(empty_b), Mode.INFIX, no_band, "step4d_infix_empty_qry")
+
+    # 5. Error: 0xFF sentinel in reference and query for both distance and align.
+    var bad_ref = ref2.copy()
+    bad_ref[25] = 0xFF
+    var caught_d_ref = False
+    try:
+        _ = aligner.distance(Span(bad_ref), Span(qry2), Costs.edit(), Mode.GLOBAL)
+    except e:
+        assert_equal(e.kind, ErrorKind.UNKNOWN_SYMBOL)
+        caught_d_ref = True
+    assert_true(caught_d_ref, "expected UNKNOWN_SYMBOL from distance(bad_ref)")
+
+    var bad_qry = qry2.copy()
+    bad_qry[17] = 0xFF
+    var caught_a_qry = False
+    try:
+        _ = aligner.align(Span(ref2), Span(bad_qry), Costs.edit(), Mode.GLOBAL)
+    except e:
+        assert_equal(e.kind, ErrorKind.UNKNOWN_SYMBOL)
+        caught_a_qry = True
+    assert_true(caught_a_qry, "expected UNKNOWN_SYMBOL from align(bad_qry)")
+
+    # 6. 10 kbp DNA.
+    var ref6 = _pseudo_dna(10_000, 10007)
+    var qry6 = _mutate_with_alphabet(Span(ref6), 10008, dna, 8, 6)
+    _assert_edit_matches_fresh(aligner, Span(ref6), Span(qry6), Mode.GLOBAL, no_band, "step6_10k_dna")
+
+    # 7. 64/65 bp boundary.
+    var b_lens: List[Int] = [64, 65]
+    for rlen in b_lens:
+        for qlen in b_lens:
+            var rb = _pseudo_dna(rlen, UInt64(10100 + rlen * 10 + qlen))
+            var qb = _mutate_with_alphabet(Span(rb), UInt64(10200 + rlen * 10 + qlen), dna, 100, 0)
+            while len(qb) < qlen:
+                qb.append(UInt8(ord("G")))
+            while len(qb) > qlen:
+                _ = qb.pop()
+            _assert_edit_matches_fresh(
+                aligner, Span(rb), Span(qb), Mode.GLOBAL, no_band, String("step7_boundary_", rlen, "_", qlen)
+            )
+
+    # 8. 10 kbp extended alphabet with DIFFERENT symbols (including non-UTF-8 high bytes, excluding 0xFE/0xFF).
+    var ext2: List[UInt8] = [
+        0x30,
+        0x31,
+        0x32,
+        0x33,
+        0x34,
+        0x61,
+        0x62,
+        0x63,
+        0x80,
+        0x91,
+        0xA2,
+        0xB3,
+        0xC4,
+        0xD5,
+        0xE6,
+        0xFD,
+    ]
+    var ref8 = _pseudo_alphabet_bytes(10_000, 10009, Span(ext2))
+    var qry8 = _mutate_with_alphabet(Span(ref8), 10010, Span(ext2), 6, 4)
+    _assert_edit_matches_fresh(aligner, Span(ref8), Span(qry8), Mode.GLOBAL, no_band, "step8_10k_ext_diff")
+    # Sanity check text_of helper works on non-UTF-8 bytes if inspected.
+    var sample_text = text_of(Span(ref8)[0:4])
+    assert_equal(sample_text.byte_length(), 4)
+
+
+def _revcomp_nt4(seq: Span[UInt8, _]) -> List[UInt8]:
+    var n = len(seq)
+    var out = List[UInt8](capacity=n)
+    for i in range(n - 1, -1, -1):
+        var b = seq[i]
+        out.append(UInt8(3) - b if b < 4 else UInt8(4))
+    return out^
+
+
+def _exact_nt4_seeds(
+    ref_enc: Span[UInt8, _],
+    qry_enc: Span[UInt8, _],
+    k: Int,
+    step: Int,
+) -> List[Seed]:
+    var out = List[Seed]()
+    var rlen = len(ref_enc)
+    var qlen = len(qry_enc)
+    var qrc = _revcomp_nt4(qry_enc)
+    # Index k-mers by simple direct scan on compact synthetic test sequences (step >= k/2).
+    var r_pos = 0
+    while r_pos + k <= rlen:
+        var q_pos = 0
+        while q_pos + k <= qlen:
+            var eq_f = True
+            var eq_r = True
+            for j in range(k):
+                var rb = ref_enc[r_pos + j]
+                if eq_f and rb != qry_enc[q_pos + j]:
+                    eq_f = False
+                if eq_r and rb != qrc[q_pos + j]:
+                    eq_r = False
+                if not eq_f and not eq_r:
+                    break
+            if eq_f:
+                out.append(Seed(r_pos, q_pos, k, False, False))
+            if eq_r:
+                # Forward-strand query coordinate of the reverse-complement k-mer.
+                out.append(Seed(r_pos, qlen - (q_pos + k), k, True, False))
+            q_pos += step
+        r_pos += step
+    return out^
+
+
+def _assert_long_aligns_equal(
+    got: List[LongAlignment],
+    want: List[LongAlignment],
+    label: String,
+) raises:
+    assert_equal(len(got), len(want), String(label, " len"))
+    for i in range(len(want)):
+        var p = String(label, "[", i, "]")
+        assert_equal(got[i].reference_start, want[i].reference_start, String(p, " reference_start"))
+        assert_equal(got[i].reference_end, want[i].reference_end, String(p, " reference_end"))
+        assert_equal(got[i].query_start, want[i].query_start, String(p, " query_start"))
+        assert_equal(got[i].query_end, want[i].query_end, String(p, " query_end"))
+        assert_equal(got[i].reverse, want[i].reverse, String(p, " reverse"))
+        assert_equal(got[i].score, want[i].score, String(p, " score"))
+        assert_equal(got[i].dp_max, want[i].dp_max, String(p, " dp_max"))
+        assert_equal(got[i].chain_score, want[i].chain_score, String(p, " chain_score"))
+        assert_equal(got[i].secondary_score, want[i].secondary_score, String(p, " secondary_score"))
+        assert_equal(got[i].mapq, want[i].mapq, String(p, " mapq"))
+        assert_equal(got[i].matches, want[i].matches, String(p, " matches"))
+        assert_equal(got[i].block_length, want[i].block_length, String(p, " block_length"))
+        assert_equal(got[i].primary, want[i].primary, String(p, " primary"))
+        assert_equal(got[i].supplementary, want[i].supplementary, String(p, " supplementary"))
+        assert_equal(got[i].inversion, want[i].inversion, String(p, " inversion"))
+        assert_equal(got[i].cigar_string(), want[i].cigar_string(), String(p, " cigar"))
+
+
+def _assert_long_chains_equal(
+    got: List[LongChain],
+    want: List[LongChain],
+    label: String,
+) raises:
+    assert_equal(len(got), len(want), String(label, " len"))
+    for i in range(len(want)):
+        var p = String(label, "[", i, "]")
+        assert_equal(got[i].query_start, want[i].query_start, String(p, " query_start"))
+        assert_equal(got[i].query_end, want[i].query_end, String(p, " query_end"))
+        assert_equal(got[i].reference_start, want[i].reference_start, String(p, " reference_start"))
+        assert_equal(got[i].reference_end, want[i].reference_end, String(p, " reference_end"))
+        assert_equal(got[i].reverse, want[i].reverse, String(p, " reverse"))
+        assert_equal(got[i].score, want[i].score, String(p, " score"))
+        assert_equal(got[i].anchors, want[i].anchors, String(p, " anchors"))
+        assert_equal(got[i].primary, want[i].primary, String(p, " primary"))
+
+
+def _mutate_nt4(src: Span[UInt8, _], seed: UInt64, sub_permille: Int, indel_permille: Int) -> List[UInt8]:
+    var out = List[UInt8](capacity=len(src) + 16)
+    var x = seed
+    for i in range(len(src)):
+        x = x * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+        var r = Int((x >> 33) % 1000)
+        if r < indel_permille // 2:
+            continue
+        if r < indel_permille:
+            out.append(UInt8((x >> 40) & 3))
+            out.append(src[i])
+        elif r < indel_permille + sub_permille:
+            var b = UInt8((x >> 40) & 3)
+            if b == src[i]:
+                b = (b + 1) & 3
+            out.append(b)
+        else:
+            out.append(src[i])
+    return out^
+
+
+def test_long_aligner_reuse_torture() raises:
+    """Tortures LongAligner (ChainSpace, scratch lists, qrev/trev) reuse across forward, revcomp, empty, error, and chains().
+    """
+    var ref_raw = _pseudo_dna(8_000, 90001)
+    var ref_enc = encode_nt4(Span(ref_raw))
+    # Duplicate [500..2500) at [4500..6500) with 1% SNPs so reads produce multi-chain primary + secondary alignments.
+    var copy_src = List[UInt8](capacity=2_000)
+    for i in range(500, 2_500):
+        copy_src.append(ref_enc[i])
+    var copy_div = _mutate_nt4(Span(copy_src), 90002, 10, 0)
+    for i in range(2_000):
+        ref_enc[4_500 + i] = copy_div[i]
+
+    var fwd_qry = _mutate_nt4(Span(copy_src), 90003, 4, 4)
+    var rev_base = _mutate_nt4(Span(copy_src), 90004, 5, 3)
+    var rev_qry = _revcomp_nt4(Span(rev_base))
+    var k = 19
+    var fwd_seeds = _exact_nt4_seeds(Span(ref_enc), Span(fwd_qry), k, 25)
+    var rev_seeds = _exact_nt4_seeds(Span(ref_enc), Span(rev_qry), k, 25)
+    var no_seeds = List[Seed]()
+
+    var preset = LongPreset.map_hifi()
+    preset.best_n = 5
+    preset.pri_ratio = 0.5
+    var h_fwd = name_hash("fwd_read")
+    var h_rev = name_hash("rev_read")
+
+    var aligner = LongAligner()
+
+    # 1. Forward multi-chain read.
+    var f1 = LongAligner()
+    var r1_got = aligner.align(Span(ref_enc), Span(fwd_qry), Span(fwd_seeds), preset, h_fwd, 0)
+    var r1_want = f1.align(Span(ref_enc), Span(fwd_qry), Span(fwd_seeds), preset, h_fwd, 0)
+    assert_true(len(r1_got) >= 2, "expected multi-chain forward alignments")
+    _assert_long_aligns_equal(r1_got, r1_want, "step1_fwd")
+
+    # 2. Reverse-complement multi-chain read (exercises qrev/trev).
+    var f2 = LongAligner()
+    var r2_got = aligner.align(Span(ref_enc), Span(rev_qry), Span(rev_seeds), preset, h_rev, 0)
+    var r2_want = f2.align(Span(ref_enc), Span(rev_qry), Span(rev_seeds), preset, h_rev, 0)
+    assert_true(len(r2_got) >= 2, "expected multi-chain reverse alignments")
+    assert_true(r2_got[0].reverse, "expected reverse primary alignment")
+    _assert_long_aligns_equal(r2_got, r2_want, "step2_rev")
+
+    # 3. 0-seed read.
+    var f3 = LongAligner()
+    var r3_got = aligner.align(Span(ref_enc), Span(fwd_qry), Span(no_seeds), preset, h_fwd, 0)
+    var r3_want = f3.align(Span(ref_enc), Span(fwd_qry), Span(no_seeds), preset, h_fwd, 0)
+    assert_equal(len(r3_got), 0)
+    _assert_long_aligns_equal(r3_got, r3_want, "step3_zero_seeds")
+
+    # 4. Error: invalid nt4 base byte 5 in query.
+    var bad_qry = fwd_qry.copy()
+    bad_qry[42] = UInt8(5)
+    var caught = False
+    try:
+        _ = aligner.align(Span(ref_enc), Span(bad_qry), Span(fwd_seeds), preset, h_fwd, 0)
+    except e:
+        assert_equal(e.kind, ErrorKind.UNKNOWN_SYMBOL)
+        caught = True
+    assert_true(caught, "expected UNKNOWN_SYMBOL for invalid nt4 byte 5")
+
+    # 5. Valid forward read after error.
+    var f5 = LongAligner()
+    var r5_got = aligner.align(Span(ref_enc), Span(fwd_qry), Span(fwd_seeds), preset, h_fwd, 0)
+    var r5_want = f5.align(Span(ref_enc), Span(fwd_qry), Span(fwd_seeds), preset, h_fwd, 0)
+    _assert_long_aligns_equal(r5_got, r5_want, "step5_fwd_after_err")
+
+    # 6. Valid chains() call (forward and reverse).
+    var f6a = LongAligner()
+    var c6a_got = aligner.chains(len(ref_enc), len(fwd_qry), Span(fwd_seeds), preset, h_fwd)
+    var c6a_want = f6a.chains(len(ref_enc), len(fwd_qry), Span(fwd_seeds), preset, h_fwd)
+    assert_true(len(c6a_got) >= 2, "expected multiple chains")
+    _assert_long_chains_equal(c6a_got, c6a_want, "step6a_chains_fwd")
+
+    var f6b = LongAligner()
+    var c6b_got = aligner.chains(len(ref_enc), len(rev_qry), Span(rev_seeds), preset, h_rev)
+    var c6b_want = f6b.chains(len(ref_enc), len(rev_qry), Span(rev_seeds), preset, h_rev)
+    _assert_long_chains_equal(c6b_got, c6b_want, "step6b_chains_rev")
+
+    # 7. Valid reverse read after chains().
+    var f7 = LongAligner()
+    var r7_got = aligner.align(Span(ref_enc), Span(rev_qry), Span(rev_seeds), preset, h_rev, 0)
+    var r7_want = f7.align(Span(ref_enc), Span(rev_qry), Span(rev_seeds), preset, h_rev, 0)
+    _assert_long_aligns_equal(r7_got, r7_want, "step7_rev_after_chains")
 
 
 def main() raises:

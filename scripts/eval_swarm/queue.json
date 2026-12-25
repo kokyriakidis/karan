@@ -579,13 +579,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w8-validation",
       "created_at": "2026-12-25T20:52:46+00:00",
-      "updated_at": "2026-12-25T20:52:46+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T21:17:53+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T21:17:48+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9884.499 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9047.957 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 537.087 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 4761.341 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_long  [ 544.456 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 103.747 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nok    test_seeded  [ 10.855 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nTotal wall time: 14s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added 7 Round 2 validation tests across tests/test_seeded.mojo (+1: test_seeded_space_reuse_torture), tests/test_redteam.mojo (+2: test_edit_space_reuse_torture, test_long_aligner_reuse_torture), and tests/test_determinism.mojo (+4: test_long_aligner_synthetic_batch_1t_vs_18t, test_batch_threshold_crossing_determinism, test_scores_dna_local_placement_determinism, test_linear_path_3k_8k_thread_determinism). Formatted with mojo format -l 120. Verified tests/run.sh (0 warnings, 169/169 passed across 7 suites in 28s), -D ASSERT=all -Werror (0 warnings, 169/169 passed across 7 suites in 51s: test_alignment 106/106, test_determinism 12/12, test_ksw2 10/10, test_ksw_ties 8/8, test_long 14/14, test_redteam 9/9, test_seeded 10/10), and board.py verify r2-7 PASS. All /tmp/k_* artifacts removed.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T21:17:53+00:00"
     }
   ]
 }

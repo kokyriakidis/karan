@@ -695,6 +695,207 @@ def test_gpu_cpu_parity() raises:
                 assert_true(gpu_a[i].query_start >= 0 and gpu_a[i].query_end <= qs[i].byte_length())
 
 
+def _revcomp_nt4_det(seq: Span[UInt8, _]) -> List[UInt8]:
+    var n = len(seq)
+    var out = List[UInt8](capacity=n)
+    for i in range(n - 1, -1, -1):
+        var b = seq[i]
+        out.append(UInt8(3) - b if b < 4 else UInt8(4))
+    return out^
+
+
+def _mutate_nt4_det(src: Span[UInt8, _], mut state: UInt64, sub_permille: Int, indel_permille: Int) -> List[UInt8]:
+    var out = List[UInt8](capacity=len(src) + 16)
+    for i in range(len(src)):
+        var r = Int((lcg_next(state) >> 33) % 1000)
+        if r < indel_permille // 2:
+            continue
+        if r < indel_permille:
+            out.append(UInt8(lcg_next(state) >> 62))
+            out.append(src[i])
+        elif r < indel_permille + sub_permille:
+            var b = UInt8(lcg_next(state) >> 62)
+            if b == src[i]:
+                b = (b + 1) & 3
+            out.append(b)
+        else:
+            out.append(src[i])
+    return out^
+
+
+def _exact_nt4_seeds_det(
+    ref_enc: Span[UInt8, _],
+    qry_enc: Span[UInt8, _],
+    k: Int,
+    step: Int,
+) -> List[Seed]:
+    var out = List[Seed]()
+    var rlen = len(ref_enc)
+    var qlen = len(qry_enc)
+    var qrc = _revcomp_nt4_det(qry_enc)
+    var r_pos = 0
+    while r_pos + k <= rlen:
+        var q_pos = 0
+        while q_pos + k <= qlen:
+            var eq_f = True
+            var eq_r = True
+            for j in range(k):
+                var rb = ref_enc[r_pos + j]
+                if eq_f and rb != qry_enc[q_pos + j]:
+                    eq_f = False
+                if eq_r and rb != qrc[q_pos + j]:
+                    eq_r = False
+                if not eq_f and not eq_r:
+                    break
+            if eq_f:
+                out.append(Seed(r_pos, q_pos, k, False, False))
+            if eq_r:
+                out.append(Seed(r_pos, qlen - (q_pos + k), k, True, False))
+            q_pos += step
+        r_pos += step
+    return out^
+
+
+def test_long_aligner_synthetic_batch_1t_vs_18t() raises:
+    """Synthetic forward + reverse reads with real exact seeds match identically between 1T and 18T align_batch."""
+    var state: UInt64 = 0x517CC1B727220A95
+    var ref_str = make_dna(6_000, state)
+    var ref_enc = encode_nt4(ref_str.as_bytes())
+    # Create a diverged repeat copy so multiple chains compete on every read.
+    var copy_src = List[UInt8](capacity=1_500)
+    for i in range(400, 1_900):
+        copy_src.append(ref_enc[i])
+    var copy_div = _mutate_nt4_det(Span(copy_src), state, 12, 0)
+    for i in range(1_500):
+        ref_enc[3_500 + i] = copy_div[i]
+
+    var queries = List[List[UInt8]]()
+    var all_seeds = List[List[Seed]]()
+    var hashes = List[UInt32]()
+    var repeats = List[Int]()
+
+    var k = 19
+    for idx in range(24):
+        var slice_start = 400 if (idx % 3 != 2) else 2_000
+        var slice_len = 1_500 if (idx % 3 != 2) else 900
+        var sub_src = List[UInt8](capacity=slice_len)
+        for i in range(slice_start, slice_start + slice_len):
+            sub_src.append(ref_enc[i])
+        var q = _mutate_nt4_det(Span(sub_src), state, 4 + (idx % 6), 2 + (idx % 4))
+        if idx % 2 == 1:
+            var q_rc = _revcomp_nt4_det(Span(q))
+            q = q_rc^
+        var seeds = List[Seed]() if idx == 11 else _exact_nt4_seeds_det(Span(ref_enc), Span(q), k, 25)
+        queries.append(q^)
+        all_seeds.append(seeds^)
+        hashes.append(name_hash(String("syn_read_", idx)))
+        repeats.append(idx * 5)
+
+    var preset = LongPreset.map_hifi()
+    preset.best_n = 5
+    preset.pri_ratio = 0.5
+
+    var res_1 = LongAligner.align_batch(Span(ref_enc), queries, all_seeds, preset, hashes, repeats, threads=1)
+    var res_18 = LongAligner.align_batch(Span(ref_enc), queries, all_seeds, preset, hashes, repeats, threads=18)
+    assert_equal(len(res_18), len(res_1))
+    var seen_fwd = False
+    var seen_rev = False
+    for i in range(len(res_1)):
+        assert_equal(len(res_18[i]), len(res_1[i]), String("syn_long read=", i, " len"))
+        for j in range(len(res_1[i])):
+            assert_same_long_alignment(res_18[i][j], res_1[i][j], String("syn_long read=", i, " hit=", j))
+            if res_1[i][j].reverse:
+                seen_rev = True
+            else:
+                seen_fwd = True
+    assert_true(seen_fwd and seen_rev, "expected both forward and reverse synthetic alignments")
+
+
+def _make_batch_pairs(count: Int, max_extra_len: Int, seed: UInt64) -> Tuple[List[String], List[String]]:
+    var state = seed
+    var refs = List[String](capacity=count)
+    var qs = List[String](capacity=count)
+    for i in range(count):
+        var length = 16 + (i % max_extra_len)
+        var r = make_dna(length, state)
+        var q = mutate_dna(r, 8 + (i % 9), 4, state)
+        refs.append(r^)
+        qs.append(q^)
+    return (refs^, qs^)
+
+
+def test_batch_threshold_crossing_determinism() raises:
+    """Crosses batch thread thresholds (100, 5_000, 40_000 pairs) at 1T vs 4T vs 18T for distances and alignments."""
+    var sizes: List[Int] = [100, 5_000, 40_000]
+    var affine = Costs.affine(4, 6, 2)
+
+    for s_idx in range(len(sizes)):
+        var count = sizes[s_idx]
+        var pairs = _make_batch_pairs(count, 49, UInt64(0x13579BDF02468ACE + UInt64(s_idx)))
+        ref refs = pairs[0]
+        ref qs = pairs[1]
+
+        # Edit distances across 1, 4, 18 threads.
+        var base_d = distances(refs, qs, Costs.edit(), Mode.GLOBAL, threads=1)
+        for t in thread_counts():
+            var got_d = distances(refs, qs, Costs.edit(), Mode.GLOBAL, threads=t)
+            assert_equal(len(got_d), len(base_d))
+            for i in range(count):
+                assert_equal(got_d[i], base_d[i], String("dist edit n=", count, " t=", t, " i=", i))
+
+        # Edit alignments across 1, 4, 18 threads.
+        var base_a = alignments(refs, qs, Costs.edit(), Mode.GLOBAL, threads=1)
+        for t in thread_counts():
+            var got_a = alignments(refs, qs, Costs.edit(), Mode.GLOBAL, threads=t)
+            assert_equal(len(got_a), len(base_a))
+            for i in range(count):
+                assert_same_alignment(got_a[i], base_a[i], String("align edit n=", count, " t=", t, " i=", i))
+
+        # Also check affine distances/alignments at 100 and 5_000 pairs.
+        if count <= 5_000:
+            var base_da = distances(refs, qs, affine, Mode.GLOBAL, threads=1)
+            var base_aa = alignments(refs, qs, affine, Mode.GLOBAL, threads=1)
+            for t in thread_counts():
+                var got_da = distances(refs, qs, affine, Mode.GLOBAL, threads=t)
+                var got_aa = alignments(refs, qs, affine, Mode.GLOBAL, threads=t)
+                for i in range(count):
+                    assert_equal(got_da[i], base_da[i], String("dist affine n=", count, " t=", t, " i=", i))
+                    assert_same_alignment(got_aa[i], base_aa[i], String("align affine n=", count, " t=", t, " i=", i))
+
+
+def test_scores_dna_local_placement_determinism() raises:
+    """Verifies `scores(..., Scoring.dna(), Mode.local(), placement=Placement.on_cpu(1 | 4 | 18))` at 100 and 5_000 pairs.
+    """
+    var sizes: List[Int] = [100, 5_000]
+    var dna = Scoring.dna()
+    for s_idx in range(len(sizes)):
+        var count = sizes[s_idx]
+        var pairs = _make_batch_pairs(count, 81, UInt64(0xFEDCBA9876543210 + UInt64(s_idx)))
+        ref refs = pairs[0]
+        ref qs = pairs[1]
+
+        var base = scores(refs, qs, dna, Mode.local(), placement=Placement.on_cpu(1))
+        for t in thread_counts():
+            var got = scores(refs, qs, dna, Mode.local(), placement=Placement.on_cpu(t))
+            assert_equal(len(got), len(base))
+            for i in range(count):
+                assert_equal(got[i], base[i], String("scores dna local n=", count, " t=", t, " i=", i))
+
+
+def test_linear_path_3k_8k_thread_determinism() raises:
+    """Verifies `gotoh.linear_path` via `max_memory=1024` at 3_000 bp and 8_000 bp across 1, 4, and 18 threads."""
+    var scoring = non_uniform_scoring()
+    var state: UInt64 = 0xD1B54A32D192ED03
+    var lengths: List[Int] = [3_000, 8_000]
+    for length in lengths:
+        var first = make_dna(length, state)
+        var second = mutate_dna(first, 12, 6, state)
+        var base = align(first, second, scoring, Mode.GLOBAL, placement=Placement.on_cpu(1), max_memory=1024)
+        for t in thread_counts():
+            var got = align(first, second, scoring, Mode.GLOBAL, placement=Placement.on_cpu(t), max_memory=1024)
+            assert_same_alignment(got, base, String("linear_path_big len=", length, " t=", t))
+
+
 # endregion Determinism Tests
 
 

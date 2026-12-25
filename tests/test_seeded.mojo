@@ -447,5 +447,200 @@ def test_runs_eqx_and_exact_max_cost_boundary() raises:
     assert_false(Bool(opt_prune))
 
 
+def _assert_seeded_matches_fresh(
+    mut aligner: Aligner,
+    ref_seq: Span[UInt8, _],
+    qry: Span[UInt8, _],
+    seeds: Span[Seed, _],
+    costs: Costs,
+    mode: Mode,
+    label: String,
+) raises:
+    var got = aligner.align_seeded(ref_seq, qry, seeds, costs, mode)
+    var fresh = Aligner(warm=False)
+    var want = fresh.align_seeded(ref_seq, qry, seeds, costs, mode)
+    assert_equal(Bool(got), Bool(want), String(label, " presence"))
+    if Bool(got):
+        var ga = got.take()
+        var wa = want.take()
+        assert_equal(ga.cost, wa.cost, String(label, " cost"))
+        assert_equal(ga.reference_start, wa.reference_start, String(label, " reference_start"))
+        assert_equal(ga.reference_end, wa.reference_end, String(label, " reference_end"))
+        assert_equal(ga.cigar, wa.cigar, String(label, " cigar"))
+        _verify_cigar(ref_seq, qry, ga.reference_start, ga.reference_end, ga.cigar)
+
+
+def test_seeded_space_reuse_torture() raises:
+    """Tortures SeededSpace reuse on a single Aligner across SVs, exact, infix, empty seeds, errors, and unsorted duplicates.
+    """
+    var aligner = Aligner(warm=True)
+
+    # 1. Large SV global (two-piece costs): 120 kb ref, 4 kb ins, 3 kb del, 40 SNPs.
+    var n1 = 120_000
+    var ref1 = _pseudo_dna(n1, 11111)
+    var ins1 = _pseudo_dna(4_000, 22222)
+    var qry1 = List[UInt8](capacity=n1 + 2_000)
+    var seeds1 = List[Seed]()
+    for i in range(40_000):
+        var b = ref1[i]
+        if i % 1_000 == 500:
+            b = _other_base(b)
+        qry1.append(b)
+    for i in range(0, 40_000 - 20, 200):
+        if i % 1_000 <= 480 or i % 1_000 >= 501:
+            seeds1.append(Seed(i, i, 19, False, False))
+    qry1.extend(Span(ins1))
+    var q1_off2 = len(qry1)
+    for i in range(40_000, 80_000):
+        qry1.append(ref1[i])
+    for i in range(40_000, 80_000 - 20, 200):
+        seeds1.append(Seed(i, q1_off2 + (i - 40_000), 19, False, False))
+    var q1_off3 = len(qry1)
+    for i in range(83_000, n1):
+        qry1.append(ref1[i])
+    for i in range(83_000, n1 - 20, 200):
+        seeds1.append(Seed(i, q1_off3 + (i - 83_000), 19, False, False))
+    var costs_sv1 = Costs.two_piece(6, 6, 2, 24, 1)
+    _assert_seeded_matches_fresh(
+        aligner, Span(ref1), Span(qry1), Span(seeds1), costs_sv1, Mode.GLOBAL, "step1_sv_global"
+    )
+
+    # 2. Small exact match.
+    var ref2 = _pseudo_dna(160, 33333)
+    var qry2 = ref2.copy()
+    var seeds2 = List[Seed]()
+    seeds2.append(Seed(0, 0, 80, False, False))
+    seeds2.append(Seed(80, 80, 80, False, False))
+    _assert_seeded_matches_fresh(
+        aligner, Span(ref2), Span(qry2), Span(seeds2), Costs.affine(4, 6, 2), Mode.GLOBAL, "step2_small_exact"
+    )
+
+    # 3. Mode.INFIX with 2 kb deletion, 2 SNPs, and unseeded ends.
+    var ref3 = _pseudo_dna(40_000, 44444)
+    var start3 = 15_000
+    var qry3 = List[UInt8](capacity=6_000)
+    for i in range(start3, start3 + 3_000):
+        qry3.append(ref3[i])
+    for i in range(start3 + 5_000, start3 + 8_000):
+        qry3.append(ref3[i])
+    qry3[40] = _other_base(qry3[40])
+    qry3[5_960] = _other_base(qry3[5_960])
+    var seeds3 = List[Seed]()
+    for i in range(150, 2_850, 120):
+        seeds3.append(Seed(start3 + i, i, 19, False, False))
+    for i in range(150, 2_850, 120):
+        seeds3.append(Seed(start3 + 5_000 + i, 3_000 + i, 19, False, False))
+    _assert_seeded_matches_fresh(aligner, Span(ref3), Span(qry3), Span(seeds3), Costs.edit(), Mode.INFIX, "step3_infix")
+
+    # 4. Empty seeds.
+    var ref4 = _pseudo_dna(800, 55555)
+    var qry4 = ref4.copy()
+    qry4[400] = _other_base(qry4[400])
+    var seeds4 = List[Seed]()
+    _assert_seeded_matches_fresh(
+        aligner, Span(ref4), Span(qry4), Span(seeds4), Costs.affine(4, 6, 2), Mode.GLOBAL, "step4_empty_seeds"
+    )
+
+    # 5. Error: 0xFF sentinel in reference and query.
+    var ref5_bad = ref4.copy()
+    ref5_bad[250] = 0xFF
+    var seeds5 = List[Seed]()
+    seeds5.append(Seed(0, 0, 100, False, False))
+    var caught_ref = False
+    try:
+        _ = aligner.align_seeded(Span(ref5_bad), Span(qry4), Span(seeds5), Costs.edit(), Mode.GLOBAL)
+    except e:
+        assert_equal(e.kind, ErrorKind.UNKNOWN_SYMBOL)
+        caught_ref = True
+    assert_true(caught_ref, "expected UNKNOWN_SYMBOL for 0xFF in reference")
+
+    var qry5_bad = qry4.copy()
+    qry5_bad[500] = 0xFF
+    var caught_qry = False
+    try:
+        _ = aligner.align_seeded(Span(ref4), Span(qry5_bad), Span(seeds5), Costs.edit(), Mode.GLOBAL)
+    except e:
+        assert_equal(e.kind, ErrorKind.UNKNOWN_SYMBOL)
+        caught_qry = True
+    assert_true(caught_qry, "expected UNKNOWN_SYMBOL for 0xFF in query")
+
+    # 6. Unsorted + duplicate (r, q) seeds.
+    var n6 = 4_000
+    var ref6 = _pseudo_dna(n6, 66666)
+    var qry6 = List[UInt8](capacity=n6 + 16)
+    for i in range(1_200):
+        qry6.append(ref6[i])
+    var ins6 = _pseudo_dna(12, 66667)
+    qry6.extend(Span(ins6))
+    for i in range(1_200, 2_500):
+        var b = ref6[i]
+        if i == 1_900:
+            b = _other_base(b)
+        qry6.append(b)
+    for i in range(2_510, n6):
+        qry6.append(ref6[i])
+
+    var sorted_seeds6 = List[Seed]()
+    for i in range(0, 1_180, 100):
+        sorted_seeds6.append(Seed(i, i, 25, False, False))
+    for i in range(1_210, 1_870, 100):
+        sorted_seeds6.append(Seed(i, i + 12, 25, False, False))
+    for i in range(1_910, 2_470, 100):
+        sorted_seeds6.append(Seed(i, i + 12, 25, False, False))
+    for i in range(2_520, n6 - 30, 100):
+        sorted_seeds6.append(Seed(i, i + 2, 25, False, False))
+
+    var unsorted_dup_seeds6 = List[Seed]()
+    for i in range(len(sorted_seeds6) - 1, -1, -1):
+        var s = sorted_seeds6[i]
+        unsorted_dup_seeds6.append(s)
+        if i % 3 == 0:
+            # Exact duplicate (r, q, span).
+            unsorted_dup_seeds6.append(s)
+        if i % 4 == 0:
+            # Duplicate (r, q) with shorter span.
+            unsorted_dup_seeds6.append(Seed(s.reference, s.query, 15, False, False))
+    unsorted_dup_seeds6.append(Seed(200, 3_000, 19, False, False))
+    unsorted_dup_seeds6.append(Seed(500, 500, 19, True, False))
+    var costs6 = Costs.affine(4, 6, 2)
+    _assert_seeded_matches_fresh(
+        aligner, Span(ref6), Span(qry6), Span(unsorted_dup_seeds6), costs6, Mode.GLOBAL, "step6_unsorted_dup"
+    )
+
+    # 7. Pre-sorted unique seeds on the exact same sequences.
+    _assert_seeded_matches_fresh(
+        aligner, Span(ref6), Span(qry6), Span(sorted_seeds6), costs6, Mode.GLOBAL, "step7_sorted_unique"
+    )
+
+    # 8. Large SV global again (different sizes/positions/costs from step 1).
+    var n8 = 100_000
+    var ref8 = _pseudo_dna(n8, 77777)
+    var ins8 = _pseudo_dna(5_000, 88888)
+    var qry8 = List[UInt8](capacity=n8 + 4_000)
+    var seeds8 = List[Seed]()
+    for i in range(30_000):
+        var b = ref8[i]
+        if i % 1_000 == 250:
+            b = _other_base(b)
+        qry8.append(b)
+    for i in range(0, 30_000 - 20, 200):
+        if i % 1_000 <= 230 or i % 1_000 >= 251:
+            seeds8.append(Seed(i, i, 19, False, False))
+    var q8_off2 = len(qry8)
+    for i in range(32_500, 70_000):
+        qry8.append(ref8[i])
+    for i in range(32_500, 70_000 - 20, 200):
+        seeds8.append(Seed(i, q8_off2 + (i - 32_500), 19, False, False))
+    qry8.extend(Span(ins8))
+    var q8_off3 = len(qry8)
+    for i in range(70_000, n8):
+        qry8.append(ref8[i])
+    for i in range(70_000, n8 - 20, 200):
+        seeds8.append(Seed(i, q8_off3 + (i - 70_000), 19, False, False))
+    _assert_seeded_matches_fresh(
+        aligner, Span(ref8), Span(qry8), Span(seeds8), Costs.affine(5, 8, 2), Mode.GLOBAL, "step8_sv_global_again"
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
