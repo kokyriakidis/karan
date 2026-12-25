@@ -342,3 +342,82 @@ Computed directly from `build/eval/{baseline,r2_final,r3_baseline,r3_wave10,r3_w
 - **Module DAG**: 46 modules in `karan/*.mojo`, **0 import cycles**.
 - **Function length (paren-aware multi-line scan)**: **0 / 1,262 functions > 115 LOC** across all 46 `karan/*.mojo` modules (top 5: `seeds.mojo:build` 114, `scored.mojo:sweep_anywhere_strips` 113, `probes.mojo:json` 113, `ksw2_gpu.mojo:_gpu_kernel` 112, `wavefront.mojo:step` 110).
 - **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added lines (`57b09fa..HEAD`).
+
+---
+
+## Round 5 (Waves 18–20, CPU Focus)
+
+**Status**: **34/34 tasks accepted** across Rounds 1–5 (all 4 Round 5 tasks `r5-1` .. `r5-4` reviewed and accepted by `eval-reviewer`).
+**Commits**: `0fff1d8..HEAD` (`4c42568` Wave 18, `6cc1cd2` Wave 19).
+
+### Accepted Round 5 Tasks
+
+| ID | Status | Pattern | Owner | Verify | Title |
+|---|---|---|---|---|---|
+| r5-1 | accepted | native-simd-tie-rule | w18-ksw2-lanes | pass | Native 64-lane `DType.uint8` `Ties.KSW2` SIMD in `lanes`, `engines`, `batches` |
+| r5-2 | accepted | adaptive-simd-width | w18-swipe-u8 | pass | Adaptive 64-lane unsigned 8-bit SWIPE stage in `lane_local` |
+| r5-3 | accepted | strip-reuse-fastpath | w18-gotoh-ksw2-fill | pass | `AntiDiagonals.reset_strip` reuse in `gotoh`, trimmed `sfqr` zeroing/`M=8` in `ksw2`, exact-match ACGT fast path in `long_fill` |
+| r5-4 | accepted | adversarial-coverage | w19-validation | pass | Round 5 KSW2 lane parity, u8 SWIPE boundary/gate, and determinism tests |
+
+### Review Verification Notes
+
+- **`r5-1` (`karan/lanes.mojo`, `karan/engines.mojo`, `karan/batches.mojo`)**: Native 64-lane `DType.uint8` `Ties.KSW2` SIMD matches `ksw_ties._OrderedCosts` piece ordering (`_ksw2_ordered_costs`) and `ksw_ties._step_back` state machine (`_walk_ksw2`). Forward-only sweep (`sweep_left = False if ksw2 else left`), `_record_cell_flag` priority `0 > 1 > 2 > 3 > 4` (`ALIGNED > D1 > I1 > D2 > I2`) with `substituted.eq(score)` covering match and mismatch, and open-only extension bits via `layer_bit(layer) == 1 << (2 + layer)`. Saturation guard `cost + max_open_only < far_of[value]()` ensures no cell or gap layer visited on an optimal path saturates during source or open-only extension comparison. `lane_free_alignments` sets `find_right = right and not ksw2`, and `spelled_from_lanes` skips `ksw_rewrite` when `ksw2_traced=True`.
+- **`r5-2` (`karan/lane_local.mojo`)**: `_u8_eligible` enforces `letters == 0`, `hit in [1, 127]`, and all mismatch/gap penalty magnitudes in `[0, 255]`. `_local_band_scores_u8` uses `llvm.uadd.sat`/`llvm.usub.sat` over 64-lane `DType.uint8` SWIPE. Because `best` is monotonically non-decreasing over the matrix and gap recurrences only subtract, `best < 255` certifies that no cell or gap layer ever saturated at `255` (while saturating subtraction at `0` implements Smith-Waterman's exact floor). `0xFE`/`0xFF` sentinel refusal skips tainted lanes via `group_has_sentinel` + `pair_has_sentinel`, and the adaptive group-0 `<50%` gate (`g0_settled * 2 < checked_in_g0`) safely falls through to `int16`/`int32` without bailing out on an all-sentinel group 0.
+- **`r5-3` (`karan/gotoh.mojo`, `karan/ksw2.mojo`, `karan/long_fill.mojo`)**: `vector_sweep_bands` reuses `AntiDiagonals` across strips via `reset_strip` and `RowPath.gapped` pre-sizes output buffers. `ksw2._ksw_init_buffers` restricts `sfqr` zeroing to padding slices while retaining `buf.s` zeroing (required for exact minimap2 parity when `st < st0`); `_ksw_exact_max` sets `M = max(4, 2 * simd_width_of[DType.int32]())` (8 on NEON) and reduces mod-4 residue classes via `_reduce_half[H]` preserving earliest index on ties. `long_fill._fill_anchors` adds a SIMD `_is_exact_acgt_match` fast path respecting `max_sw_mat`, CIGAR run merging, and `LONG_TRACE`, and escapes literal tabs in trace strings.
+- **`r5-4` (`tests/test_ksw_ties.mojo`, `tests/test_redteam.mojo`, `tests/test_determinism.mojo`)**: Added 6 tests (`test_batched_ksw2_parity_torture`, `test_batched_ksw2_saturation_boundaries`, `test_lane_local_u8_boundary_and_gate_torture`, `test_ksw2_ties_batch_thread_determinism`, `test_search_local_u8_thread_determinism`, `test_long_aligner_exact_stretch_and_max_sw_mat_determinism`). `board.py verify r5-4` passed **182/182** across all 7 suites (`test_alignment` 106, `test_determinism` 17, `test_ksw2` 11, `test_ksw_ties` 10, `test_long` 14, `test_redteam` 13, `test_seeded` 11); commit `6cc1cd2` records 182/182 under `-D ASSERT=all`.
+
+### M5 Pro Benchmark Progression (from `build/eval/*.json`)
+
+| Metric | `baseline` (ms) | `r5_baseline` (ms) | `r5_wave18` (ms) | Round 5 (`r5_base`→`w18`) | Total (`base`→`w18`) |
+|---|---:|---:|---:|---:|---:|
+| `unit_global_10k_1t` | 0.169 | 0.149 | 0.150 | 0.99x | 1.13x |
+| `unit_infix_30k_4k_1t` | 0.659 | 0.598 | 0.604 | 0.99x | 1.09x |
+| `batch_unit_dist_20k_1t` | 3.079 | 2.423 | 2.517 | 0.96x | 1.22x |
+| `batch_unit_dist_20k_18t` | 2.420 | 0.932 | 0.939 | 0.99x | 2.58x |
+| `batch_affine_aln_20k_1t` | 48.161 | 44.638 | 17.403 | 2.56x | 2.77x |
+| `batch_affine_aln_20k_18t` | 8.290 | 5.582 | 6.194 | 0.90x | 1.34x |
+| `batch_infix_aln_4k_1t` | 33.655 | 30.525 | 21.339 | 1.43x | 1.58x |
+| `batch_infix_aln_4k_18t` | 12.633 | 7.069 | 5.853 | 1.21x | 2.16x |
+| `scoring_global_3k_1t` | 0.690 | 0.760 | 0.681 | 1.12x | 1.01x |
+| `scoring_local_3k_1t` | 2.862 | 2.714 | 2.805 | 0.97x | 1.02x |
+| `scoring_linear_3k_1t` | 2.866 | 1.998 | 2.054 | 0.97x | 1.40x |
+| `scoring_linear_3k_18t` | 2.968 | 1.236 | 1.241 | 1.00x | 2.39x |
+| `search_local_4k_1t` | 60.325 | 58.767 | 34.474 | 1.70x | 1.75x |
+| `search_local_4k_18t` | 7.264 | 6.702 | 5.686 | 1.18x | 1.28x |
+| `seeded_global_1mb_1t` | 1.412 | 0.158 | 0.154 | 1.03x | 9.17x |
+| `seeded_reuse_1mb_10x` | — | 1.358 | 1.386 | 0.98x | — |
+| `edit_reuse_10k_50x` | — | 31.693 | 32.629 | 0.97x | — |
+| `scoring_linear_8k_1t` | — | 12.140 | 12.571 | 0.97x | — |
+| `scoring_linear_8k_18t` | — | 5.370 | 5.292 | 1.01x | — |
+| `batch_local_20k_1t` | — | 46.800 | 48.074 | 0.97x | — |
+| `batch_local_20k_18t` | — | 4.588 | 4.823 | 0.95x | — |
+| `long_align_batch_1t` | — | 20.542 | 20.995 | 0.98x | — |
+| `long_align_batch_18t` | — | 2.393 | 2.685 | 0.89x | — |
+| `batch_unit_dist_200k_1t` | — | 24.024 | 24.736 | 0.97x | — |
+| `batch_unit_dist_200k_18t` | — | 6.932 | 6.884 | 1.01x | — |
+| `ksw_extd2_gaps_2000x` | — | 8.428 | 8.554 | 0.99x | — |
+| `batch_infix_aln_4k_right_18t` | — | 6.797 | 6.931 | 0.98x | — |
+| `scoring_local_score_3k_1t` | — | 1.295 | 1.346 | 0.96x | — |
+| `gpu_edit_20k_warm` | — | 8.883 | 8.584 | 1.03x | — |
+| `gpu_local_4k_warm` | — | 5.848 | 5.782 | 1.01x | — |
+| **`peak_rss_mb`** | 36.00 | 72.80 | 76.78 | +3.98 MB | +40.78 MB |
+
+**Biggest Round 5 wins (`r5_baseline` → `r5_wave18`):**
+- `batch_affine_aln_20k_1t`: 44.638 → 17.403 ms (**2.56x**, cumulative **2.77x** vs `baseline`)
+- `search_local_4k_1t`: 58.767 → 34.474 ms (**1.70x**, cumulative **1.75x** vs `baseline`)
+- `batch_infix_aln_4k_1t`: 30.525 → 21.339 ms (**1.43x**, cumulative **1.58x** vs `baseline`)
+- `batch_infix_aln_4k_18t`: 7.069 → 5.853 ms (**1.21x**, cumulative **2.16x** vs `baseline`)
+- `search_local_4k_18t`: 6.702 → 5.686 ms (**1.18x**, cumulative **1.28x** vs `baseline`)
+- `scoring_global_3k_1t`: 0.760 → 0.681 ms (**1.12x**, cumulative **1.01x** vs `baseline`)
+- Note: `batch_affine_aln_20k_18t` read 5.582 → 6.194 ms (0.90x) and `long_align_batch_18t` read 2.393 → 2.685 ms (0.89x) in the 5-round run.
+
+### Repo-Wide Structural Checks (`0fff1d8..HEAD`)
+
+- **Module DAG**: 46 modules in `karan/*.mojo`, **0 import cycles**.
+- **Function length (paren-aware multi-line scan)**: **0 / 1,274 functions > 115 LOC** across all 46 `karan/*.mojo` modules (top 5: `seeds.mojo:build` 114, `scored.mojo:sweep_anywhere_strips` 113, `probes.mojo:json` 113, `ksw2_gpu.mojo:_gpu_kernel` 112, `wavefront.mojo:step` 110; max in edited files: `lane_local.mojo:_local_stage_u8` 109, `ksw2.mojo:_ksw_exact_max` 105, `long_fill.mojo:_fill_anchors` 105, `gotoh.mojo:_linear_path_parallel` 100, `lanes.mojo:lane_free_alignments` 95, `engines.mojo:least_costly` 93, `batches.mojo:_laned_alignments` 89).
+- **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added lines (`0fff1d8..HEAD`).
+
+### Follow-Up Notes
+
+- **`c/karan_c.mojo`**: Currently still routes `Ties.KSW2` global alignments around lanes (and passes `Ties.LEFT` into lanes for other modes); it can opt into native `Ties.KSW2` lanes directly (passing `ksw2_traced=True` to `spelled_from_lanes`).
+- **`karan/batches.mojo`**: `_direct_alignments` (line 366) is now unreferenced and is a minor cleanup candidate.
