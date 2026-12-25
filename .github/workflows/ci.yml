@@ -41,8 +41,8 @@ jobs:
         run: |
           pixi run format
           git diff --exit-code
-      - name: Mojo tests
-        run: pixi run test
+      - name: Mojo tests (parallel, strict warnings)
+        run: pixi run test-all
       - name: Python bindings
         run: pixi run test-python
       - name: Command line

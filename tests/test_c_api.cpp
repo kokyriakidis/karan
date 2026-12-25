@@ -489,6 +489,75 @@ int main() {
         CHECK(ahits.size() == 2 && ahits[0].index == 0 && ahits[0].score == 16 && ahits[0].alignment.cigar == "8=");
     }
 
+    // Edge cases for the zero-copy C API: null pointers with length 0, non-UTF-8 bytes, invalid scoring matrices.
+    {
+        CHECK(karan_distance(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr) == 0);
+        CHECK(karan_distance(nullptr, 0, "ACG", 3, nullptr, nullptr, nullptr) == 3);
+        CHECK(karan_distance("ACG", 3, nullptr, 0, nullptr, nullptr, nullptr) == 3);
+
+        karan_alignment aln{};
+        CHECK(karan_align(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, &aln) == 0);
+        CHECK(aln.cost == 0 && aln.cigar_length == 0);
+        karan_free(aln.cigar);
+        karan_free(nullptr);
+        karan_aligner_free(nullptr);
+
+        int64_t sc = -99;
+        CHECK(karan_score(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, &sc) == 0 && sc == 0);
+        karan_mode local_mode{KARAN_LOCAL, 0, 0, 0, 0, 2, 0, 0, 0};
+        karan_local_scores_result lres{};
+        CHECK(karan_local_scores(nullptr, 0, nullptr, 0, nullptr, &local_mode, -1, &lres) == 0 && lres.score == 0);
+
+        const char *null_refs[1] = {nullptr};
+        int64_t null_lens[1] = {0};
+        int64_t hit_idx[1] = {-1};
+        int64_t hit_sc[1] = {-1};
+        CHECK(karan_search(1, null_refs, null_lens, nullptr, 0, nullptr, nullptr, nullptr, 1, 1, hit_idx, hit_sc) == 1);
+        CHECK(hit_idx[0] == 0 && hit_sc[0] == 0);
+        int64_t dist_res[1] = {-99};
+        CHECK(karan_distances(1, null_refs, null_lens, null_refs, null_lens, nullptr, nullptr, nullptr, 1, dist_res) == 0);
+        CHECK(dist_res[0] == 0);
+        karan_alignment batch_aln[1]{};
+        int64_t batch_st[1] = {-99};
+        CHECK(karan_alignments(1, null_refs, null_lens, null_refs, null_lens, nullptr, nullptr, nullptr, 1, batch_aln, batch_st) == 0);
+        CHECK(batch_st[0] == 0 && batch_aln[0].cost == 0 && batch_aln[0].cigar_length == 0);
+        karan_free(batch_aln[0].cigar);
+
+        CHECK(karan_scoring_score(nullptr, 0, nullptr, 0, nullptr, nullptr, &sc) == 0 && sc == 0);
+        CHECK(karan_scoring_align(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, &aln) == 0);
+        CHECK(aln.score == 0 && aln.cigar_length == 0);
+        karan_free(aln.cigar);
+
+        // Non-UTF-8 bytes (0x80..0xFD, excluding sentinels 0xFE/0xFF) flow zero-copy without UTF-8 replacement.
+        const char bin_a[] = {static_cast<char>(0x80), static_cast<char>(0x90), static_cast<char>(0xa0), static_cast<char>(0xfd)};
+        const char bin_b[] = {static_cast<char>(0x80), static_cast<char>(0x91), static_cast<char>(0xa0), static_cast<char>(0xfd)};
+        CHECK(karan_distance(bin_a, 4, bin_a, 4, nullptr, nullptr, nullptr) == 0);
+        CHECK(karan_distance(bin_a, 4, bin_b, 4, nullptr, nullptr, nullptr) == 1);
+        CHECK(karan_align(bin_a, 4, bin_b, 4, nullptr, nullptr, nullptr, &aln) == 0);
+        CHECK(aln.cost == 1 && std::string(aln.cigar, aln.cigar_length) == "1=1X2=");
+        karan_free(aln.cigar);
+        CHECK(karan_score(bin_a, 4, bin_b, 4, nullptr, nullptr, nullptr, &sc) == 0 && sc == -1);
+        CHECK(karan_local_scores(bin_a, 4, bin_a, 4, nullptr, &local_mode, -1, &lres) == 0 && lres.score == 8);
+
+        // Invalid scoring matrix: empty alphabet must fail cleanly with KARAN_INVALID_COSTS.
+        karan_scoring bad_scoring{nullptr, 0, nullptr, -4, -2};
+        CHECK(karan_scoring_score("ACGT", 4, "ACGT", 4, &bad_scoring, nullptr, &sc) == KARAN_INVALID_COSTS);
+        CHECK(karan_scoring_align("ACGT", 4, "ACGT", 4, &bad_scoring, nullptr, nullptr, &aln) == KARAN_INVALID_COSTS);
+        // Invalid scoring batch fallback: one negative length alongside a valid pair.
+        const char *b_refs[2] = {"ACGT", "ACGT"};
+        int64_t b_rlens[2] = {4, -1};
+        const char *b_qs[2] = {"ACGT", "ACGT"};
+        int64_t b_qlens[2] = {4, 4};
+        int64_t b_scores[2] = {0, 0};
+        int64_t b_statuses[2] = {0, 0};
+        CHECK(karan_scoring_scores(2, b_refs, b_rlens, b_qs, b_qlens, nullptr, nullptr, 1, b_scores, b_statuses) == 0);
+        CHECK(b_statuses[0] == 0 && b_scores[0] == 8 && b_statuses[1] == KARAN_INVALID_LENGTH);
+        karan_alignment b_alns[2]{};
+        CHECK(karan_scoring_alignments(2, b_refs, b_rlens, b_qs, b_qlens, nullptr, nullptr, nullptr, 1, b_alns, b_statuses) == 0);
+        CHECK(b_statuses[0] == 0 && b_alns[0].score == 8 && b_statuses[1] == KARAN_INVALID_LENGTH);
+        karan_free(b_alns[0].cigar);
+    }
+
     if (failures) {
         std::fprintf(stderr, "%d checks failed\n", failures);
         return 1;

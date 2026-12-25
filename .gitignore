@@ -5,3 +5,5 @@ __pycache__/
 .DS_Store
 benchmarks/.cache/
 benchmarks/pa-generate/Cargo.lock
+scripts/eval_swarm/*.lock
+scripts/eval_swarm/*.tmp

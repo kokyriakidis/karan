@@ -9,11 +9,12 @@ and ends through the reusable WFA/A*PA workspace of `Aligner`.
 
 from .cigar import CigarWriter, run_letter, run_length
 from .common import ImmSpan
-from .engines import aligned, aligned_within, optional
+from .engines import aligned_within, optional, refuse_sentinels
 from .errors import AlignmentError, ErrorKind
-from .gap_affine import DEFAULT_MAX_MEMORY, KEPT_BYTES
+from .gap_affine import KEPT_BYTES
 from .long_types import Seed
 from .modes import Alignment, Band, Costs, Mode, Ties
+from .penalties import penalties_of
 from .search_space import SearchSpace
 
 comptime DEFAULT_MAX_GAP_WFA = 16384
@@ -83,16 +84,12 @@ def _min_gap_cost(costs: Costs, dr: Int, dq: Int) -> Int:
     return _del_cost(costs, ddiff) if dr > dq else _ins_cost(costs, ddiff)
 
 
-def _chain_anchors(
+def _collect_verified_anchors(
     reference: ImmSpan[UInt8, _],
     query: ImmSpan[UInt8, _],
     seeds: ImmSpan[Seed, _],
-    costs: Costs,
-    is_infix: Bool,
-    max_cost: Int,
 ) -> List[_Anchor]:
-    """Collinear forward-strand anchor chain maximizing covered bases minus diagonal drift / SV jump penalties,
-    verified for byte equality, trimmed of overlaps, and merged across abutting same-diagonal runs."""
+    """Filters forward-strand in-bounds exact-matching seeds, sorts by `(r, q, -span)`, and deduplicates `(r, q)`."""
     var rlen = len(reference)
     var qlen = len(query)
     var raw = List[_Anchor](capacity=len(seeds))
@@ -101,6 +98,8 @@ def _chain_anchors(
         if s.reverse or s.span <= 0:
             continue
         if s.reference < 0 or s.query < 0 or s.reference + s.span > rlen or s.query + s.span > qlen:
+            continue
+        if not _exact_match(reference, query, s.reference, s.query, s.span):
             continue
         raw.append(_Anchor(s.reference, s.query, s.span))
     var n = len(raw)
@@ -122,9 +121,21 @@ def _chain_anchors(
             if prev.r == a.r and prev.q == a.q:
                 continue
         anchors.append(a)
-    n = len(anchors)
+    return anchors^
 
-    # Coordinate-compress query ends for the Fenwick tree (exact O(log N) SV jump queries).
+
+def _fenwick_chain(
+    anchors: List[_Anchor],
+    costs: Costs,
+    is_infix: Bool,
+    max_cost: Int,
+) -> Tuple[List[Int], Int]:
+    """O(N log N) Fenwick-tree + bounded-window diagonal DP over sorted verified anchors. Returns `(pred, best_last)`.
+    """
+    var n = len(anchors)
+    if n == 0:
+        return (List[Int](), -1)
+
     var q_coords = List[Int](capacity=n)
     for i in range(n):
         q_coords.append(anchors[i].q + anchors[i].span)
@@ -221,15 +232,18 @@ def _chain_anchors(
             best_score = best
             best_last = i
 
+    return (pred^, best_last)
+
+
+def _merge_chain(anchors: List[_Anchor], pred: List[Int], best_last: Int) -> List[_Anchor]:
+    """Traces back from `best_last`, trims overlaps, and merges abutting same-diagonal match runs."""
     if best_last < 0:
         return List[_Anchor]()
 
     var rev_chain = List[_Anchor]()
     var cur = best_last
     while cur >= 0:
-        var a = anchors[cur]
-        if _exact_match(reference, query, a.r, a.q, a.span):
-            rev_chain.append(a)
+        rev_chain.append(anchors[cur])
         cur = pred[cur]
 
     var out = List[_Anchor](capacity=len(rev_chain))
@@ -280,6 +294,58 @@ def _sub_align(
     return optional(found^)
 
 
+def _align_infix_overhang(
+    mut space: SearchSpace,
+    mut writer: CigarWriter,
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    ref_anchor: Int,
+    qry_anchor: Int,
+    is_leading: Bool,
+    costs: Costs,
+    max_gap_wfa: Int,
+    max_cost: Int,
+    mut total_cost: Int,
+    ties: Ties,
+    eqx: Bool,
+    max_cells: Int,
+    mut ref_edge: Int,
+) raises AlignmentError -> Bool:
+    """Aligns a leading (`Mode.SUFFIX`) or trailing (`Mode.PREFIX`) unseeded overhang in `Mode.INFIX`."""
+    var rlen = len(reference)
+    var qlen = len(query)
+    var gap_q = qry_anchor if is_leading else (qlen - qry_anchor)
+    var gap_r = ref_anchor if is_leading else (rlen - ref_anchor)
+    if gap_q == 0:
+        ref_edge = ref_anchor
+        return True
+    if gap_q <= max_gap_wfa and gap_r > 0:
+        var pad = min(max_gap_wfa, max(256, gap_q // 2))
+        var win_lo = max(0, ref_anchor - gap_q - pad) if is_leading else ref_anchor
+        var win_hi = ref_anchor if is_leading else min(rlen, ref_anchor + gap_q + pad)
+        var qry_lo = 0 if is_leading else qry_anchor
+        var qry_hi = qry_anchor if is_leading else qlen
+        var sub_mode = Mode.SUFFIX if is_leading else Mode.PREFIX
+        var rem = (max_cost - total_cost) if max_cost >= 0 else Int.max
+        var opt = _sub_align(
+            space, reference[win_lo:win_hi], query[qry_lo:qry_hi], costs, sub_mode, rem, ties, eqx, max_cells
+        )
+        if not opt:
+            return False
+        var sub = opt.take()
+        ref_edge = (win_lo + sub.reference_start) if is_leading else (ref_anchor + sub.reference_end)
+        total_cost += sub.cost
+        _append_runs(writer, sub.runs)
+        return True
+    var ins = _ins_cost(costs, gap_q)
+    if max_cost >= 0 and total_cost + ins > max_cost:
+        return False
+    ref_edge = ref_anchor
+    writer.add(UInt8(ord("I")), gap_q)
+    total_cost += ins
+    return True
+
+
 def _emit_global_gap(
     mut space: SearchSpace,
     mut writer: CigarWriter,
@@ -321,6 +387,8 @@ def _emit_global_gap(
     var q_b = q1 - suff
     var mdr = r_b - r_a
     var mdq = q_b - q_a
+    if max_cost >= 0 and total_cost + _min_gap_cost(costs, mdr, mdq) > max_cost:
+        return False
     if mdr == 0 and mdq == 0:
         pass
     elif mdr == 0:
@@ -329,7 +397,7 @@ def _emit_global_gap(
     elif mdq == 0:
         writer.add(UInt8(ord("D")), mdr)
         total_cost += _del_cost(costs, mdr)
-    elif mdr == 1 and mdq == 1:
+    elif mdr == 1 and mdq == 1 and costs.mismatch < _del_cost(costs, 1) + _ins_cost(costs, 1):
         writer.add(UInt8(ord("X")) if eqx else UInt8(ord("M")), 1)
         total_cost += costs.mismatch
     elif max(mdr, mdq) <= max_gap_wfa:
@@ -367,17 +435,23 @@ def seeded_align_impl(
     """Core implementation of `Aligner.align_seeded`."""
     if mode != Mode.GLOBAL and mode != Mode.INFIX:
         raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "align_seeded supports Mode.GLOBAL and Mode.INFIX")
+    if max_gap_wfa < 0:
+        raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "max_gap_wfa must be non-negative")
+    _ = penalties_of(costs)
+    refuse_sentinels(reference, query)
     var rlen = len(reference)
     var qlen = len(query)
     var max_cells = max_memory // KEPT_BYTES
     var cap = max_cost if max_cost >= 0 else Int.max
-    if rlen == 0 or qlen == 0:
+    if rlen == 0 or qlen == 0 or not band.covers(rlen, qlen) or max(rlen, qlen) <= 1024:
         var found = aligned_within(reference, query, costs, mode, band, cap, ties, eqx, max_cells, space, runs)
         return optional(found^)
 
     var is_infix = mode == Mode.INFIX
-    var chain = _chain_anchors(reference, query, seeds, costs, is_infix, max_cost)
-    if len(chain) == 0 or max(rlen, qlen) <= 1024:
+    var anchors = _collect_verified_anchors(reference, query, seeds)
+    var chained = _fenwick_chain(anchors, costs, is_infix, max_cost)
+    var chain = _merge_chain(anchors, chained[0], chained[1])
+    if len(chain) == 0:
         var found = aligned_within(reference, query, costs, mode, band, cap, ties, eqx, max_cells, space, runs)
         return optional(found^)
 
@@ -401,32 +475,31 @@ def seeded_align_impl(
     var match_op = UInt8(ord("=")) if eqx else UInt8(ord("M"))
     var writer = CigarWriter(0, binary=True, runs_capacity=4 * len(chain) + 32)
     var total_cost = 0
-    var ref_start: Int
-    var ref_end: Int
+    var ref_start = 0
+    var ref_end = rlen
 
     # 1. Leading overhang before chain[0].
     var r0 = chain[0].r
     var q0 = chain[0].q
     if is_infix:
-        if q0 == 0:
-            ref_start = r0
-        elif q0 <= max_gap_wfa and r0 > 0:
-            var lead_pad = min(max_gap_wfa, max(256, q0 // 2))
-            var lead_lo = max(0, r0 - q0 - lead_pad)
-            var rem = (max_cost - total_cost) if max_cost >= 0 else Int.max
-            var opt = _sub_align(
-                space, reference[lead_lo:r0], query[0:q0], costs, Mode.SUFFIX, rem, ties, eqx, max_cells
-            )
-            if not opt:
-                return None
-            var sub = opt.take()
-            ref_start = lead_lo + sub.reference_start
-            total_cost += sub.cost
-            _append_runs(writer, sub.runs)
-        else:
-            ref_start = r0
-            writer.add(UInt8(ord("I")), q0)
-            total_cost += _ins_cost(costs, q0)
+        if not _align_infix_overhang(
+            space,
+            writer,
+            reference,
+            query,
+            r0,
+            q0,
+            True,
+            costs,
+            max_gap_wfa,
+            max_cost,
+            total_cost,
+            ties,
+            eqx,
+            max_cells,
+            ref_start,
+        ):
+            return None
     else:
         ref_start = 0
         if not _emit_global_gap(
@@ -486,28 +559,25 @@ def seeded_align_impl(
     # 3. Trailing overhang after chain[nc - 1].
     var r_tail = chain[nc - 1].r + chain[nc - 1].span
     var q_tail = chain[nc - 1].q + chain[nc - 1].span
-    var rem_r = rlen - r_tail
-    var rem_q = qlen - q_tail
     if is_infix:
-        if rem_q == 0:
-            ref_end = r_tail
-        elif rem_q <= max_gap_wfa and rem_r > 0:
-            var trail_pad = min(max_gap_wfa, max(256, rem_q // 2))
-            var trail_hi = min(rlen, r_tail + rem_q + trail_pad)
-            var rem = (max_cost - total_cost) if max_cost >= 0 else Int.max
-            var opt = _sub_align(
-                space, reference[r_tail:trail_hi], query[q_tail:qlen], costs, Mode.PREFIX, rem, ties, eqx, max_cells
-            )
-            if not opt:
-                return None
-            var sub = opt.take()
-            ref_end = r_tail + sub.reference_end
-            total_cost += sub.cost
-            _append_runs(writer, sub.runs)
-        else:
-            ref_end = r_tail
-            writer.add(UInt8(ord("I")), rem_q)
-            total_cost += _ins_cost(costs, rem_q)
+        if not _align_infix_overhang(
+            space,
+            writer,
+            reference,
+            query,
+            r_tail,
+            q_tail,
+            False,
+            costs,
+            max_gap_wfa,
+            max_cost,
+            total_cost,
+            ties,
+            eqx,
+            max_cells,
+            ref_end,
+        ):
+            return None
     else:
         ref_end = rlen
         if not _emit_global_gap(

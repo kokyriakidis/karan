@@ -1,0 +1,702 @@
+"""
+Byte-for-byte determinism suite across thread counts, execution paths, and devices.
+
+Verifies exact equality of CIGARs, costs, scores, and start/end coordinates across:
+- Thread counts 1 vs 4 vs 18 for `distances`, `alignments` (unit, linear, affine, two-piece,
+  asymmetric deletions; global, infix, prefix, suffix, local, overlap, extension; KSW2/LEFT/RIGHT
+  ties), non-uniform `Scoring` tables (`scores` and `alignments`), `search(..., aligned=True)`,
+  forced `gotoh.linear_path` (`max_memory=1024` and direct `linear_path` call), and
+  `LongAligner.align_batch` on `tests/data/long`.
+- Execution paths: single-pair `align` vs warmed `Aligner.align` vs byte-span `align` vs batch
+  `alignments` (and `distance` counterparts).
+- GPU vs CPU parity (runtime-gated via `DeviceContext.number_of_devices()` and a live probe).
+"""
+
+from std.testing import TestSuite, assert_equal, assert_true
+
+from karan import (
+    Aligner,
+    Alignment,
+    Costs,
+    Hit,
+    LongAligner,
+    LongAlignment,
+    LongPreset,
+    Mode,
+    Placement,
+    Scoring,
+    Seed,
+    Ties,
+    align,
+    alignments,
+    distance,
+    distances,
+    encode_nt4,
+    name_hash,
+    score,
+    scores,
+    search,
+)
+from karan.common import SubstitutionDType, SymbolDType
+from karan.gotoh import AffineGapCosts, Rectangle, RowPath, linear_path
+from max.gpu.host import DeviceContext
+from mm2_seeds import Mm2Index, mm2_seeds
+
+comptime LONG_DATA = "tests/data/long/"
+comptime DNA = "ACGT"
+
+
+def thread_counts() -> List[Int]:
+    """Parallel thread counts compared against single-threaded execution."""
+    return [4, 18]
+
+
+# region Helpers
+
+
+def lcg_next(mut state: UInt64) -> UInt64:
+    """Deterministic LCG step."""
+    state = state * 6364136223846793005 + 1442695040888963407
+    return state
+
+
+def make_dna(length: Int, mut state: UInt64) -> String:
+    """Generates a deterministic DNA sequence of exact length."""
+    if length == 0:
+        return String()
+    var bytes = List[UInt8](capacity=length)
+    var alphabet = DNA.as_bytes()
+    for _ in range(length):
+        bytes.append(alphabet[Int(lcg_next(state) >> 62)])
+    return String(unsafe_from_utf8=bytes)
+
+
+def make_repeat_dna(length: Int, period: Int, mut state: UInt64) -> String:
+    """Generates a tandem-repeat-rich DNA sequence to provoke alignment ties."""
+    if length == 0:
+        return String()
+    var motif = make_dna(period, state)
+    var motif_bytes = motif.as_bytes()
+    var bytes = List[UInt8](capacity=length)
+    for i in range(length):
+        if i > 0 and i % 17 == 0:
+            bytes.append(DNA.as_bytes()[Int(lcg_next(state) >> 62)])
+        else:
+            bytes.append(motif_bytes[i % period])
+    return String(unsafe_from_utf8=bytes)
+
+
+def mutate_dna(src: String, sub_pct: Int, indel_pct: Int, mut state: UInt64) -> String:
+    """Deterministically mutates `src` with substitutions and short indels."""
+    var src_bytes = src.as_bytes()
+    var n = len(src_bytes)
+    if n == 0:
+        return String()
+    var alphabet = DNA.as_bytes()
+    var out = List[UInt8](capacity=n + 16)
+    var i = 0
+    while i < n:
+        var roll = Int((lcg_next(state) >> 32) % 100)
+        if roll < indel_pct // 2:
+            # Deletion (1..3 bases)
+            var dlen = 1 + Int((lcg_next(state) >> 48) % 3)
+            i += dlen
+            continue
+        elif roll < indel_pct:
+            # Insertion (1..3 bases)
+            var ilen = 1 + Int((lcg_next(state) >> 48) % 3)
+            for _ in range(ilen):
+                out.append(alphabet[Int(lcg_next(state) >> 62)])
+        var ch = src_bytes[i]
+        if Int((lcg_next(state) >> 32) % 100) < sub_pct:
+            var offset = 1 + Int((lcg_next(state) >> 60) % 3)
+            var base = 0
+            for b in range(4):
+                if alphabet[b] == ch:
+                    base = b
+                    break
+            ch = alphabet[(base + offset) % 4]
+        out.append(ch)
+        i += 1
+    return String(unsafe_from_utf8=out)
+
+
+def make_corpus() -> Tuple[List[String], List[String]]:
+    """Builds a deterministic corpus spanning lengths 0..1500 and multiple divergence rates."""
+    var state: UInt64 = 0xD1B54A32D192ED03
+    var lengths: List[Int] = [0, 1, 13, 48, 120, 250, 480, 900, 1500]
+    var refs = List[String]()
+    var qs = List[String]()
+
+    for length in lengths:
+        # 1) Low divergence (~3% sub, ~2% indel)
+        var r_low = make_dna(length, state)
+        var q_low = mutate_dna(r_low, 3, 2, state)
+        refs.append(r_low^)
+        qs.append(q_low^)
+
+        # 2) Moderate divergence (~12% sub, ~6% indel)
+        var r_mid = make_dna(length, state)
+        var q_mid = mutate_dna(r_mid, 12, 6, state)
+        refs.append(r_mid^)
+        qs.append(q_mid^)
+
+        # 3) Repeat-rich / tie-heavy or high divergence (~25% sub, ~10% indel)
+        var r_hi = make_repeat_dna(length, 5 if length > 5 else 2, state)
+        var q_hi = mutate_dna(r_hi, 25, 10, state)
+        refs.append(r_hi^)
+        qs.append(q_hi^)
+
+    # Add unequal-length infix/prefix/suffix/overlap friendly pairs.
+    var long_ref = make_dna(480, state)
+    var inner_q = mutate_dna(String(long_ref[byte=120:240]), 5, 4, state)
+    refs.append(long_ref)
+    qs.append(inner_q^)
+    refs.append(String(long_ref[byte=0:250]))
+    qs.append(mutate_dna(long_ref, 4, 2, state))
+    refs.append(make_dna(120, state))
+    qs.append(make_dna(0, state))
+    refs.append(make_dna(0, state))
+    qs.append(make_dna(13, state))
+
+    return (refs^, qs^)
+
+
+def non_uniform_scoring() raises -> Scoring:
+    """A non-uniform 4x4 DNA substitution table with transition/transversion asymmetry."""
+    var matrix: List[Scalar[SubstitutionDType]] = [
+        4,
+        -2,
+        -1,
+        -3,
+        -2,
+        5,
+        -3,
+        -1,
+        -1,
+        -3,
+        4,
+        -2,
+        -3,
+        -1,
+        -2,
+        5,
+    ]
+    return Scoring.tabulated(DNA, matrix^, -6, -2)
+
+
+def encode_acgt(seq: String) -> List[Scalar[SymbolDType]]:
+    """Encodes uppercase ACGT string into 0..3 symbol indices."""
+    var bytes = seq.as_bytes()
+    var out = List[Scalar[SymbolDType]](capacity=len(bytes))
+    for i in range(len(bytes)):
+        var ch = bytes[i]
+        if ch == UInt8(ord("A")):
+            out.append(0)
+        elif ch == UInt8(ord("C")):
+            out.append(1)
+        elif ch == UInt8(ord("G")):
+            out.append(2)
+        else:
+            out.append(3)
+    return out^
+
+
+def read_fasta(path: String) raises -> Tuple[List[String], List[List[UInt8]]]:
+    """Reads FASTA records into parallel name and byte-sequence lists."""
+    var names = List[String]()
+    var seqs = List[List[UInt8]]()
+    with open(path, "r") as f:
+        for line in f.read().split("\n"):
+            if line.byte_length() == 0:
+                continue
+            if line.startswith(">"):
+                names.append(String(line[byte=1:].split(" ")[0]))
+                seqs.append(List[UInt8]())
+            else:
+                seqs[len(seqs) - 1].extend(line.as_bytes())
+    return (names^, seqs^)
+
+
+def assert_same_alignment(got: Alignment, want: Alignment, label: String) raises:
+    """Asserts byte-identical cost, score, CIGAR, and start/end coordinates."""
+    assert_equal(got.cost, want.cost, String(label, " cost"))
+    assert_equal(got.score, want.score, String(label, " score"))
+    assert_equal(got.cigar, want.cigar, String(label, " cigar"))
+    assert_equal(got.reference_start, want.reference_start, String(label, " reference_start"))
+    assert_equal(got.reference_end, want.reference_end, String(label, " reference_end"))
+    assert_equal(got.query_start, want.query_start, String(label, " query_start"))
+    assert_equal(got.query_end, want.query_end, String(label, " query_end"))
+
+
+def assert_same_long_alignment(got: LongAlignment, want: LongAlignment, label: String) raises:
+    """Asserts byte-identical long-alignment fields and CIGAR."""
+    assert_equal(got.query_start, want.query_start, String(label, " query_start"))
+    assert_equal(got.query_end, want.query_end, String(label, " query_end"))
+    assert_equal(got.reference_start, want.reference_start, String(label, " reference_start"))
+    assert_equal(got.reference_end, want.reference_end, String(label, " reference_end"))
+    assert_equal(got.reverse, want.reverse, String(label, " reverse"))
+    assert_equal(got.cigar_string(), want.cigar_string(), String(label, " cigar"))
+    assert_equal(got.chain_score, want.chain_score, String(label, " chain_score"))
+    assert_equal(got.secondary_score, want.secondary_score, String(label, " secondary_score"))
+    assert_equal(got.score, want.score, String(label, " score"))
+    assert_equal(got.dp_max, want.dp_max, String(label, " dp_max"))
+    assert_equal(got.mapq, want.mapq, String(label, " mapq"))
+    assert_equal(got.matches, want.matches, String(label, " matches"))
+    assert_equal(got.block_length, want.block_length, String(label, " block_length"))
+    assert_equal(got.primary, want.primary, String(label, " primary"))
+    assert_equal(got.supplementary, want.supplementary, String(label, " supplementary"))
+    assert_equal(got.inversion, want.inversion, String(label, " inversion"))
+
+
+def assert_same_hits(got: List[Hit], want: List[Hit], label: String) raises:
+    """Asserts identical hit ordering, scores, and alignments."""
+    assert_equal(len(got), len(want), String(label, " len"))
+    for i in range(len(want)):
+        var item_label = String(label, "[", i, "]")
+        assert_equal(got[i].index, want[i].index, String(item_label, " index"))
+        assert_equal(got[i].score, want[i].score, String(item_label, " score"))
+        assert_true(Bool(got[i].alignment) == Bool(want[i].alignment), String(item_label, " has_alignment"))
+        if want[i].alignment:
+            assert_same_alignment(got[i].alignment.value(), want[i].alignment.value(), item_label)
+
+
+def cigar_spans(cigar: String) -> Tuple[Int, Int]:
+    """Computes (reference_span, query_span) consumed by a CIGAR string."""
+    var bytes = cigar.as_bytes()
+    var ref_span = 0
+    var q_span = 0
+    var num = 0
+    for i in range(len(bytes)):
+        var b = bytes[i]
+        if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
+            num = num * 10 + Int(b - UInt8(ord("0")))
+        else:
+            if b == UInt8(ord("=")) or b == UInt8(ord("X")) or b == UInt8(ord("M")):
+                ref_span += num
+                q_span += num
+            elif b == UInt8(ord("D")):
+                ref_span += num
+            elif b == UInt8(ord("I")):
+                q_span += num
+            num = 0
+    return (ref_span, q_span)
+
+
+def cost_models() raises -> Tuple[List[String], List[Costs]]:
+    """Returns the five cost models tested across thread counts and modes."""
+    var names: List[String] = ["edit", "linear", "affine", "two_piece", "asym_del"]
+    var models: List[Costs] = [
+        Costs.edit(),
+        Costs.linear(3, 2),
+        Costs.affine(4, 6, 2),
+        Costs.two_piece(4, 6, 2, 24, 1),
+        Costs.affine(4, 5, 2).with_deletions(6, 1),
+    ]
+    return (names^, models^)
+
+
+def free_end_modes() -> Tuple[List[String], List[Mode]]:
+    """Returns modes with no match reward (valid for `distances` and `alignments`)."""
+    var names: List[String] = ["GLOBAL", "INFIX", "PREFIX", "SUFFIX"]
+    var modes: List[Mode] = [Mode.GLOBAL, Mode.INFIX, Mode.PREFIX, Mode.SUFFIX]
+    return (names^, modes^)
+
+
+def all_modes() raises -> Tuple[List[String], List[Mode]]:
+    """Returns all seven alignment modes including scored modes."""
+    var names: List[String] = ["GLOBAL", "INFIX", "PREFIX", "SUFFIX", "local(2)", "overlap(2)", "extension(2)"]
+    var modes: List[Mode] = [
+        Mode.GLOBAL,
+        Mode.INFIX,
+        Mode.PREFIX,
+        Mode.SUFFIX,
+        Mode.local(2),
+        Mode.overlap(2),
+        Mode.extension(2),
+    ]
+    return (names^, modes^)
+
+
+def tie_rules() -> Tuple[List[String], List[Ties]]:
+    """Returns all tie-breaking rules."""
+    var names: List[String] = ["KSW2", "LEFT", "RIGHT"]
+    var rules: List[Ties] = [Ties.KSW2, Ties.LEFT, Ties.RIGHT]
+    return (names^, rules^)
+
+
+def gpu_available() raises -> Bool:
+    """Checks device count and runs a live probe before attempting GPU parity tests."""
+    if DeviceContext.number_of_devices() <= 0:
+        return False
+    try:
+        _ = score("AC", "CA", Scoring.dna(), Mode.GLOBAL, placement=Placement.on_gpu(0, 1))
+        return True
+    except:
+        return False
+
+
+# endregion Helpers
+
+
+# region Determinism Tests
+
+
+def test_distances_thread_determinism() raises:
+    """`distances` matches byte-for-byte across 1, 4, and 18 threads for all cost models and free-end modes."""
+    var corpus = make_corpus()
+    ref refs = corpus[0]
+    ref qs = corpus[1]
+    var models = cost_models()
+    var modes = free_end_modes()
+
+    for c_idx in range(len(models[1])):
+        for m_idx in range(len(modes[1])):
+            var base = distances(refs, qs, models[1][c_idx], modes[1][m_idx], threads=1)
+            for t in thread_counts():
+                var got = distances(refs, qs, models[1][c_idx], modes[1][m_idx], threads=t)
+                assert_equal(len(got), len(base))
+                for i in range(len(base)):
+                    assert_equal(
+                        got[i],
+                        base[i],
+                        String("distances ", models[0][c_idx], " ", modes[0][m_idx], " t=", t, " pair=", i),
+                    )
+
+
+def test_alignments_thread_determinism() raises:
+    """`alignments` matches byte-for-byte across 1, 4, and 18 threads for all costs, modes, and ties."""
+    var corpus = make_corpus()
+    ref refs = corpus[0]
+    ref qs = corpus[1]
+    var models = cost_models()
+    var modes = all_modes()
+    var ties = tie_rules()
+
+    for c_idx in range(len(models[1])):
+        for m_idx in range(len(modes[1])):
+            for ti_idx in range(len(ties[1])):
+                var base = alignments(refs, qs, models[1][c_idx], modes[1][m_idx], ties=ties[1][ti_idx], threads=1)
+                for t in thread_counts():
+                    var got = alignments(refs, qs, models[1][c_idx], modes[1][m_idx], ties=ties[1][ti_idx], threads=t)
+                    assert_equal(len(got), len(base))
+                    for i in range(len(base)):
+                        assert_same_alignment(
+                            got[i],
+                            base[i],
+                            String(
+                                "alignments ",
+                                models[0][c_idx],
+                                " ",
+                                modes[0][m_idx],
+                                " ",
+                                ties[0][ti_idx],
+                                " t=",
+                                t,
+                                " pair=",
+                                i,
+                            ),
+                        )
+
+
+def test_scoring_table_thread_determinism() raises:
+    """`scores` and `alignments` under non-uniform `Scoring` and `Scoring.dna()` match across 1, 4, 18 threads."""
+    var corpus = make_corpus()
+    ref refs = corpus[0]
+    ref qs = corpus[1]
+    var scoring_names: List[String] = ["non_uniform", "dna"]
+    var scorings: List[Scoring] = [non_uniform_scoring(), Scoring.dna()]
+    var mode_names: List[String] = ["GLOBAL", "local()"]
+    var modes: List[Mode] = [Mode.GLOBAL, Mode.local()]
+
+    for s_idx in range(len(scorings)):
+        for m_idx in range(len(modes)):
+            var base_scores = scores(refs, qs, scorings[s_idx], modes[m_idx], placement=Placement.on_cpu(1))
+            var base_aligns = alignments(refs, qs, scorings[s_idx], modes[m_idx], placement=Placement.on_cpu(1))
+            for t in thread_counts():
+                var got_scores = scores(refs, qs, scorings[s_idx], modes[m_idx], placement=Placement.on_cpu(t))
+                var got_aligns = alignments(refs, qs, scorings[s_idx], modes[m_idx], placement=Placement.on_cpu(t))
+                assert_equal(len(got_scores), len(base_scores))
+                assert_equal(len(got_aligns), len(base_aligns))
+                for i in range(len(base_scores)):
+                    assert_equal(
+                        got_scores[i],
+                        base_scores[i],
+                        String("scores ", scoring_names[s_idx], " ", mode_names[m_idx], " t=", t, " pair=", i),
+                    )
+                    assert_same_alignment(
+                        got_aligns[i],
+                        base_aligns[i],
+                        String("scoring_align ", scoring_names[s_idx], " ", mode_names[m_idx], " t=", t, " pair=", i),
+                    )
+
+
+def test_search_aligned_thread_determinism() raises:
+    """`search(..., aligned=True)` matches byte-for-byte across 1, 4, and 18 threads."""
+    var state: UInt64 = 0x517CC1B727220A95
+    var lengths: List[Int] = [0, 1, 13, 48, 120, 250, 480, 900, 1500]
+    var db = List[String]()
+    var query_250 = make_dna(250, state)
+    for length in lengths:
+        db.append(make_dna(length, state))
+        var planted = make_dna(length, state)
+        if length >= 330:
+            var mutated_q = mutate_dna(query_250, 6, 3, state)
+            db.append(String(planted[byte=0:40], mutated_q, planted[byte=290:]))
+        else:
+            db.append(mutate_dna(planted, 10, 4, state))
+    # Duplicate entries to verify tie ordering stability across threads.
+    db.append(db[len(db) - 2])
+    db.append(make_repeat_dna(250, 4, state))
+
+    var mode_names: List[String] = ["GLOBAL", "INFIX", "local(2)", "overlap(2)", "extension(2)"]
+    var modes: List[Mode] = [Mode.GLOBAL, Mode.INFIX, Mode.local(2), Mode.overlap(2), Mode.extension(2)]
+    var costs = Costs.affine(4, 6, 2)
+
+    for m_idx in range(len(modes)):
+        var base = search(db, query_250, costs, modes[m_idx], aligned=True, threads=1)
+        for t in thread_counts():
+            var got = search(db, query_250, costs, modes[m_idx], aligned=True, threads=t)
+            assert_same_hits(got, base, String("search ", mode_names[m_idx], " t=", t))
+
+    # Also verify edit costs for GLOBAL and INFIX.
+    for m_idx in range(2):
+        var base = search(db, query_250, Costs.edit(), modes[m_idx], aligned=True, threads=1)
+        for t in thread_counts():
+            var got = search(db, query_250, Costs.edit(), modes[m_idx], aligned=True, threads=t)
+            assert_same_hits(got, base, String("search edit ", mode_names[m_idx], " t=", t))
+
+
+def test_forced_linear_path_thread_determinism() raises:
+    """Forced `gotoh.linear_path` (`max_memory=1024` and direct call) matches across 1, 4, and 18 threads."""
+    var scoring = non_uniform_scoring()
+    var state: UInt64 = 0x9E3779B97F4A7C15
+    var test_lengths: List[Int] = [120, 250, 480, 900]
+
+    for length in test_lengths:
+        var first = make_dna(length, state)
+        var second = mutate_dna(first, 14, 8, state)
+
+        # Public API forced through linear_global / tight max_memory=1024.
+        var base_g = align(first, second, scoring, Mode.GLOBAL, placement=Placement.on_cpu(1), max_memory=1024)
+        var base_l = align(first, second, scoring, Mode.local(), placement=Placement.on_cpu(1), max_memory=1024)
+        for t in thread_counts():
+            var got_g = align(first, second, scoring, Mode.GLOBAL, placement=Placement.on_cpu(t), max_memory=1024)
+            var got_l = align(first, second, scoring, Mode.local(), placement=Placement.on_cpu(t), max_memory=1024)
+            assert_same_alignment(got_g, base_g, String("forced_linear GLOBAL len=", length, " t=", t))
+            assert_same_alignment(got_l, base_l, String("forced_linear local len=", length, " t=", t))
+
+        # Direct gotoh.linear_path call with small leaf_cells to force deep parallel splitting.
+        var sym_first = encode_acgt(first)
+        var sym_second = encode_acgt(second)
+        var window = Rectangle(0, len(sym_first), 0, len(sym_second))
+        var gaps = AffineGapCosts(-6, -2)
+
+        var base_path = RowPath(len(sym_first))
+        linear_path(
+            Span(sym_first),
+            Span(sym_second),
+            window,
+            Span(scoring.substitutions),
+            scoring.alphabet_size(),
+            gaps,
+            64,
+            base_path,
+            threads=1,
+        )
+        var base_score = base_path.score(
+            Span(sym_first), Span(sym_second), Span(scoring.substitutions), scoring.alphabet_size(), gaps
+        )
+        for t in thread_counts():
+            var path = RowPath(len(sym_first))
+            linear_path(
+                Span(sym_first),
+                Span(sym_second),
+                window,
+                Span(scoring.substitutions),
+                scoring.alphabet_size(),
+                gaps,
+                64,
+                path,
+                threads=t,
+            )
+            var got_score = path.score(
+                Span(sym_first), Span(sym_second), Span(scoring.substitutions), scoring.alphabet_size(), gaps
+            )
+            assert_equal(got_score, base_score, String("linear_path score len=", length, " t=", t))
+            assert_equal(len(path.columns), len(base_path.columns))
+            for r in range(len(base_path.columns)):
+                assert_equal(
+                    path.columns[r], base_path.columns[r], String("linear_path col len=", length, " t=", t, " r=", r)
+                )
+                assert_equal(
+                    path.layers[r].kind,
+                    base_path.layers[r].kind,
+                    String("linear_path layer len=", length, " t=", t, " r=", r),
+                )
+
+
+def test_long_aligner_batch_determinism() raises:
+    """`LongAligner.align_batch` matches serial `LongAligner.align` byte-for-byte across 1, 4, and 18 threads."""
+    var ref_in = read_fasta(LONG_DATA + "ref.fa")
+    var ref_encoded = encode_nt4(Span(ref_in[1][0]))
+    var index = Mm2Index(Span(ref_in[1][0]), 19, 19)
+
+    var dataset_names: List[String] = ["reads.fa", "contig.fa"]
+    var presets: List[LongPreset] = [LongPreset.map_hifi(), LongPreset.dipcall()]
+
+    for d_idx in range(len(dataset_names)):
+        var q_in = read_fasta(LONG_DATA + dataset_names[d_idx])
+        var queries = List[List[UInt8]]()
+        var all_seeds = List[List[Seed]]()
+        var hashes = List[UInt32]()
+        var repeats = List[Int]()
+        for i in range(len(q_in[0])):
+            var seeded = mm2_seeds(index, Span(q_in[1][i]))
+            queries.append(encode_nt4(Span(q_in[1][i])))
+            all_seeds.append(seeded[0].copy())
+            hashes.append(name_hash(q_in[0][i]))
+            repeats.append(seeded[1])
+
+        var serial = LongAligner()
+        var base = List[List[LongAlignment]]()
+        for i in range(len(queries)):
+            base.append(
+                serial.align(
+                    Span(ref_encoded),
+                    Span(queries[i]),
+                    Span(all_seeds[i]),
+                    presets[d_idx],
+                    hashes[i],
+                    repeats[i],
+                )
+            )
+
+        var check_threads: List[Int] = [1, 4, 18]
+        for t in check_threads:
+            var batch = LongAligner.align_batch(
+                Span(ref_encoded),
+                queries,
+                all_seeds,
+                presets[d_idx],
+                hashes,
+                repeats,
+                threads=t,
+            )
+            assert_equal(len(batch), len(base))
+            for i in range(len(base)):
+                assert_equal(len(batch[i]), len(base[i]), String("long ", dataset_names[d_idx], " t=", t, " q=", i))
+                for j in range(len(base[i])):
+                    assert_same_long_alignment(
+                        batch[i][j],
+                        base[i][j],
+                        String("long ", dataset_names[d_idx], " t=", t, " q=", i, " h=", j),
+                    )
+
+
+def test_execution_path_parity() raises:
+    """Single `align`, warmed `Aligner.align`, byte-span `align`, and batch `alignments` match byte-for-byte."""
+    var corpus = make_corpus()
+    ref refs = corpus[0]
+    ref qs = corpus[1]
+    var models = cost_models()
+    var modes = all_modes()
+    var ties = tie_rules()
+    var aligner = Aligner(warm=True)
+
+    for c_idx in range(len(models[1])):
+        for m_idx in range(len(modes[1])):
+            for ti_idx in range(len(ties[1])):
+                var label = String(models[0][c_idx], " ", modes[0][m_idx], " ", ties[0][ti_idx])
+                var batch_a = alignments(refs, qs, models[1][c_idx], modes[1][m_idx], ties=ties[1][ti_idx], threads=1)
+                for i in range(len(refs)):
+                    var single_a = align(refs[i], qs[i], models[1][c_idx], modes[1][m_idx], ties=ties[1][ti_idx])
+                    var warmed_a = aligner.align(
+                        refs[i], qs[i], models[1][c_idx], modes[1][m_idx], ties=ties[1][ti_idx]
+                    )
+                    var span_a = align(
+                        refs[i].as_bytes(), qs[i].as_bytes(), models[1][c_idx], modes[1][m_idx], ties=ties[1][ti_idx]
+                    )
+                    var warm_span_a = aligner.align(
+                        refs[i].as_bytes(), qs[i].as_bytes(), models[1][c_idx], modes[1][m_idx], ties=ties[1][ti_idx]
+                    )
+                    var pair_label = String(label, " pair=", i)
+                    assert_same_alignment(warmed_a, single_a, String("warmed ", pair_label))
+                    assert_same_alignment(span_a, single_a, String("span ", pair_label))
+                    assert_same_alignment(warm_span_a, single_a, String("warm_span ", pair_label))
+                    assert_same_alignment(batch_a[i], single_a, String("batch ", pair_label))
+
+    # Also verify `distance` execution paths on free-end modes.
+    var fe = free_end_modes()
+    for c_idx in range(len(models[1])):
+        for m_idx in range(len(fe[1])):
+            var batch_d = distances(refs, qs, models[1][c_idx], fe[1][m_idx], threads=1)
+            for i in range(len(refs)):
+                var single_d = distance(refs[i], qs[i], models[1][c_idx], fe[1][m_idx])
+                var warmed_d = aligner.distance(refs[i], qs[i], models[1][c_idx], fe[1][m_idx])
+                var span_d = distance(refs[i].as_bytes(), qs[i].as_bytes(), models[1][c_idx], fe[1][m_idx])
+                assert_equal(warmed_d, single_d)
+                assert_equal(span_d, single_d)
+                assert_equal(batch_d[i], single_d)
+
+
+def test_gpu_cpu_parity() raises:
+    """GPU matches CPU on edit `distances`, `scores`, and `alignments` score/cost/spans when a GPU answers."""
+    if not gpu_available():
+        print("    skipped: no GPU device serves a real alignment here")
+        return
+
+    var state: UInt64 = 0x243F6A8885A308D3
+    var lengths: List[Int] = [0, 1, 13, 48, 120, 250, 480, 900, 1500]
+    var refs = List[String]()
+    var qs = List[String]()
+    for length in lengths:
+        var r = make_dna(length, state)
+        refs.append(r)
+        qs.append(mutate_dna(r, 8, 4, state))
+        var r2 = make_dna(length, state)
+        refs.append(r2)
+        qs.append(mutate_dna(r2, 25, 8, state))
+
+    var gpu = Placement.on_gpu(0, 4)
+    var cpu = Placement.on_cpu(4)
+
+    # Unit edit distances: exact match.
+    var cpu_d = distances(refs, qs, Costs.edit(), Mode.GLOBAL, placement=cpu)
+    var gpu_d = distances(refs, qs, Costs.edit(), Mode.GLOBAL, placement=gpu)
+    assert_equal(len(gpu_d), len(cpu_d))
+    for i in range(len(cpu_d)):
+        assert_equal(gpu_d[i], cpu_d[i], String("gpu edit distance pair=", i))
+
+    # Scoring tables: exact score/cost and valid CIGAR spans (tie-breaking may differ between GPU and CPU).
+    var s_names: List[String] = ["dna", "non_uniform"]
+    var scorings: List[Scoring] = [Scoring.dna(), non_uniform_scoring()]
+    var m_names: List[String] = ["GLOBAL", "local()"]
+    var modes: List[Mode] = [Mode.GLOBAL, Mode.local()]
+
+    for s_idx in range(len(scorings)):
+        for m_idx in range(len(modes)):
+            var cpu_s = scores(refs, qs, scorings[s_idx], modes[m_idx], placement=cpu)
+            var gpu_s = scores(refs, qs, scorings[s_idx], modes[m_idx], placement=gpu)
+            var cpu_a = alignments(refs, qs, scorings[s_idx], modes[m_idx], placement=cpu)
+            var gpu_a = alignments(refs, qs, scorings[s_idx], modes[m_idx], placement=gpu)
+            assert_equal(len(gpu_s), len(cpu_s))
+            assert_equal(len(gpu_a), len(cpu_a))
+            for i in range(len(cpu_s)):
+                var label = String("gpu ", s_names[s_idx], " ", m_names[m_idx], " pair=", i)
+                assert_equal(gpu_s[i], cpu_s[i], String(label, " scores"))
+                assert_equal(gpu_a[i].score, cpu_a[i].score, String(label, " align.score"))
+                assert_equal(gpu_a[i].cost, cpu_a[i].cost, String(label, " align.cost"))
+                assert_equal(gpu_a[i].score, gpu_s[i], String(label, " align.score==scores"))
+                var spans = cigar_spans(gpu_a[i].cigar)
+                assert_equal(spans[0], gpu_a[i].reference_end - gpu_a[i].reference_start, String(label, " ref_span"))
+                assert_equal(spans[1], gpu_a[i].query_end - gpu_a[i].query_start, String(label, " query_span"))
+                assert_true(gpu_a[i].reference_start >= 0 and gpu_a[i].reference_end <= refs[i].byte_length())
+                assert_true(gpu_a[i].query_start >= 0 and gpu_a[i].query_end <= qs[i].byte_length())
+
+
+# endregion Determinism Tests
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

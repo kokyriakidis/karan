@@ -1,0 +1,227 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "wave2-seeded",
+      "title": "Fix seeded.mojo correctness bugs, decompose, add red-team tests",
+      "category": "correctness",
+      "pattern": "adversarial-redteam",
+      "target_files": [
+        "karan/seeded.mojo",
+        "tests/test_seeded.mojo",
+        "tests/test_redteam.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_seeded test_redteam"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "seeded-redteam-worker",
+      "created_at": "2026-12-25T20:16:14+00:00",
+      "updated_at": "2026-12-25T20:25:01+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T20:24:56+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_seeded test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_seeded  [ 11.817 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nok    test_redteam  [ 83.381 ] 7 tests run: 7 passed , 0 failed , 0 skipped \nTotal wall time: 4s (2 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Fixed all seeded.mojo correctness/contract bugs (penalties_of, refuse_sentinels, negative max_gap_wfa, restrictive band fallback, mismatch < D+I check, pre-DP _exact_match filtering, early _min_gap_cost pruning) and decomposed _chain_anchors into _collect_verified_anchors/_fenwick_chain/_merge_chain plus _align_infix_overhang. Expanded test_seeded.mojo (9/9 pass, 0 warnings, 1 Mb seeded global 2.759 ms) and added tests/test_redteam.mojo (7/7 pass, 0 warnings, incl. oracle parity & Metal GPU parity). Red-team probe uncovered real sentinel-check bypass bugs outside owned files: karan/batches.mojo:177 distances_in_lanes and karan/search.mojo:30 local_scores_by_lane do not reject 0xFE/0xFF (affects short distances() and search() global/local).",
+      "review_history": [],
+      "submitted_at": "2026-12-25T20:25:01+00:00"
+    },
+    {
+      "id": "wave2-bindings",
+      "title": "Zero-warning C/Python/CLI bindings, zero-copy C hot path, decompose CLI",
+      "category": "bindings",
+      "pattern": "adversarial-redteam",
+      "target_files": [
+        "c/karan_c.mojo",
+        "python/_karan.mojo",
+        "cli/karan_cli.mojo",
+        "tests/test_c_api.cpp"
+      ],
+      "acceptance_cmds": [
+        "pixi run test-c && pixi run test-python && pixi run test-cli"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "bindings-worker",
+      "created_at": "2026-12-25T20:16:14+00:00",
+      "updated_at": "2026-12-25T20:22:38+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T20:22:32+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "pixi run test-c && pixi run test-python && pixi run test-cli",
+            "returncode": 0,
+            "stdout_tail": "/Users/kokyriakidis/repos/karan/build/c: libkaran.dylib for apple-m1 with 7 runtime libraries,  11M\nC API: every check passed\n/Users/kokyriakidis/repos/karan/build/python/karan: lib_karan.dylib for apple-m1 with 7 runtime libraries,  11M\n/Users/kokyriakidis/repos/karan/build/python/karan: import karan with /Users/kokyriakidis/repos/karan/build/python on PYTHONPATH\nPython package: every check passed, 7 examples of its own among them\n/Users/kokyriakidis/repos/karan/build/cli: karan_cli for apple-m1 with 7 runtime libraries, 9.3M\n/Users/kokyriakidis/repos/karan/build/cli/karan\ncommand line: every check passed",
+            "stderr_tail": "\u2728 Pixi task (build-c): bash scripts/build_c.sh\n/Users/kokyriakidis/repos/karan/build/c/libkaran.dylib: replacing existing signature\n\n\u2728 Pixi task (test-c): c++ -std=c++17 -O2 -pthread -I build/c tests/test_c_api.cpp -L build/c -lkaran -Wl,-rpath,$PIXI_PROJECT_ROOT/build/c -o build/test_c_api && ./build/test_c_api\n\u2728 Pixi task (build-python): bash scripts/build_python.sh\n/Users/kokyriakidis/repos/karan/build/python/karan/lib_karan.dylib: replacing existing signature\n\n\u2728 Pixi task (test-python): PYTHONPATH=$PIXI_PROJECT_ROOT/build/python python3 tests/test_python.py\n\u2728 Pixi task (build-cli): bash scripts/build_cli.sh\n/Users/kokyriakidis/repos/karan/build/cli/karan_cli: replacing existing signature\n\n\u2728 Pixi task (test-cli): bash tests/test_cli.sh"
+          }
+        ]
+      },
+      "summary": "Eliminated all 62 Mojo 1.3.0 compiler warnings (build-c: 58->0, build-python: 2->0, build-cli: 2->0); replaced OptionalPointer with OptCInts/OptCSpace/OptCBytes (verified 8-byte ABI), .MAX/.MIN with .max/.min, and fixed refused_pairs AnyOrigin capture warnings. Added zero-copy _byte_span in c/karan_c.mojo for distance_code, align_into, karan_score, karan_local_scores, alignments_part, and SharedSearch.run, deduplicated scoring batch length checks/string collection, and fixed 3 null-pointer-with-length-0 abort bugs caught by new tests (ByteTexts.letters, refused_pairs, SharedSearch.run). Decomposed cli/karan_cli.mojo:run from 406 LOC to 82 LOC (CliConfig/_parse_args, PairInputs/_load_pairs, _reverse_complement_all, _print_sam_header, _format_pair_line, _emit_alignments) with 0-byte diff across tsv/sam/paf/distance/both-strands/help. Added null-ptr, non-UTF-8 zero-copy, invalid scoring matrix, and batch fallback tests in tests/test_c_api.cpp. All tests and board verify PASS.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T20:22:38+00:00"
+    },
+    {
+      "id": "wave2-determinism",
+      "title": "Add 1t/4t/18t and CLI byte-for-byte determinism suite",
+      "category": "determinism",
+      "pattern": "determinism-gate",
+      "target_files": [
+        "tests/test_determinism.mojo",
+        "scripts/eval/check_determinism.py"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_determinism && python3 -I scripts/eval/check_determinism.py"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "determinism-worker",
+      "created_at": "2026-12-25T20:16:14+00:00",
+      "updated_at": "2026-12-25T20:22:53+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T20:22:48+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_determinism && python3 -I scripts/eval/check_determinism.py",
+            "returncode": 0,
+            "stdout_tail": "ok    test_determinism  [ 9093.319 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nTotal wall time: 12s (1 suites, 18 cores)\nok    test_determinism  [ 9085.894 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nTotal wall time: 14s (1 suites, 18 cores)\n[mojo] running: bash tests/run.sh test_determinism\n[cli] binary=/Users/kokyriakidis/repos/karan/build/cli/karan pairs=37 threads=1 vs 18\n[cli] OK: 36/36 cases byte-identical across threads 1 vs 18",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added tests/test_determinism.mojo (8/8 tests passing, 0 compiler warnings, 10.4s runtime on Apple M5 Pro) and stdlib-only scripts/eval/check_determinism.py (passes python3 -I; 36/36 CLI cases across tsv/sam/paf, fwd/--both-strands, and 6 cost/mode combos byte-identical for 1t vs 18t on 37 pairs). Verified via board.py verify wave2-determinism (PASS).",
+      "review_history": [],
+      "submitted_at": "2026-12-25T20:22:53+00:00"
+    },
+    {
+      "id": "wave3-gotoh",
+      "title": "Decompose gotoh.linear_path into clean zero-diff helpers",
+      "category": "refactor",
+      "pattern": "oracle-parity",
+      "target_files": [
+        "karan/gotoh.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_determinism"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:16:14+00:00",
+      "updated_at": "2026-12-25T20:16:14+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "wave3-api-lanes",
+      "title": "Decompose api.search and deduplicate lane stage boilerplate",
+      "category": "refactor",
+      "pattern": "oracle-parity",
+      "target_files": [
+        "karan/api.mojo",
+        "karan/lanes.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_ksw2 test_ksw_ties test_determinism"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:16:14+00:00",
+      "updated_at": "2026-12-25T20:16:14+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "wave4-scoring",
+      "title": "Zero-copy ImmSpan in scoring/vector_score/gap_affine + tighter optimal_band",
+      "category": "perf",
+      "pattern": "perf-memory-gate",
+      "target_files": [
+        "karan/scoring.mojo",
+        "karan/vector_score.mojo",
+        "karan/gap_affine.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_redteam test_determinism"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:16:14+00:00",
+      "updated_at": "2026-12-25T20:16:14+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "wave4-bitpar-seeded",
+      "title": "Dynamic mid-round bound tightening in edit_search + SIMD prefix/suffix in seeded",
+      "category": "perf",
+      "pattern": "perf-memory-gate",
+      "target_files": [
+        "karan/edit_search.mojo",
+        "karan/seeded.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_seeded test_ksw_ties test_redteam"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:16:14+00:00",
+      "updated_at": "2026-12-25T20:16:14+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "wave4-lanes-pack",
+      "title": "Direct-transpose interior fast path in lanes.side_by_side",
+      "category": "perf",
+      "pattern": "perf-memory-gate",
+      "target_files": [
+        "karan/lanes.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_ksw2 test_ksw_ties test_determinism"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:16:14+00:00",
+      "updated_at": "2026-12-25T20:16:14+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "wave3-sentinels",
+      "title": "Refuse 0xFE/0xFF sentinels on SIMD-lane distance and local-score fast paths",
+      "category": "correctness",
+      "pattern": "adversarial-redteam",
+      "target_files": [
+        "karan/batches.mojo",
+        "karan/search.mojo",
+        "tests/test_redteam.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_redteam test_alignment"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:25:53+00:00",
+      "updated_at": "2026-12-25T20:25:53+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    }
+  ]
+}

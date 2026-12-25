@@ -29,6 +29,13 @@ test = {cmd = "./build/test_alignment", depends-on = ["build-tests"]}
 build-test-ksw2 = {cmd = "mojo build -I . tests/test_ksw2.mojo -o build/test_ksw2", depends-on = ["prepare"]}
 test-ksw2 = {cmd = "./build/test_ksw2", depends-on = ["build-test-ksw2"]}
 # karan.long_align and karan.chaining against minimap2 2.28's own PAF lines (tests/data/long) and synthetic cases.
+build-test-seeded = {cmd = "mojo build -I . tests/test_seeded.mojo -o build/test_seeded", depends-on = ["prepare"]}
+test-seeded = {cmd = "./build/test_seeded", depends-on = ["build-test-seeded"]}
+build-test-determinism = {cmd = "mojo build -I . -I tests tests/test_determinism.mojo -o build/test_determinism $MOJO_ACCELERATOR", depends-on = ["prepare"]}
+test-determinism = {cmd = "./build/test_determinism", depends-on = ["build-test-determinism"]}
+build-test-redteam = {cmd = "mojo build -I . -I tests tests/test_redteam.mojo -o build/test_redteam $MOJO_ACCELERATOR", depends-on = ["prepare"]}
+test-redteam = {cmd = "./build/test_redteam", depends-on = ["build-test-redteam"]}
+test-all = "bash tests/run.sh"
 build-test-long = {cmd = "mojo build -I . -I tests tests/test_long.mojo -o build/test_long", depends-on = ["prepare"]}
 test-long = {cmd = "./build/test_long", depends-on = ["build-test-long"]}
 # The long-alignment parity harness: `build/long_paf PRESET REF.fa QUERIES` writes PAF with cg and cs tags from

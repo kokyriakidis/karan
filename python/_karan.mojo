@@ -395,7 +395,7 @@ def scoring_of(table: PythonObject) raises -> Scoring:
     var cells = List[Int8]()
     for cell in table[1]:
         var value = Int(py=cell)
-        if value < Int(Int8.MIN) or value > Int(Int8.MAX):
+        if value < Int(Int8.min) or value > Int(Int8.max):
             raise Error("a table's cells lie within -128 and 127")
         cells.append(Int8(value))
     return Scoring.tabulated(String(py=table[0]), cells^, Int(py=table[2]), Int(py=table[3]))

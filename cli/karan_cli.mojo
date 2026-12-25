@@ -255,8 +255,39 @@ def main():
         fail(String(String(error).removeprefix("karan: ")))
 
 
-def run() raises:
-    """Reads the options and the pairs, aligns every pair and prints a line for each in the format asked."""
+@fieldwise_init
+struct CliConfig(Copyable, Movable):
+    """Parsed and validated command-line options and input selectors."""
+
+    var positional: List[String]
+    var literal_reference: Optional[String]
+    var literal_query: Optional[String]
+    var pairs_file: Optional[String]
+    var costs: Costs
+    var mode: Mode
+    var band: Band
+    var max_cost: Int
+    var ties: Ties
+    var eqx: Bool
+    var both_strands: Bool
+    var cost_only: Bool
+    var format: String
+    var threads: Optional[Int]
+    var memory: Int
+
+
+@fieldwise_init
+struct PairInputs(Copyable, Movable):
+    """Loaded sequence pairs ready for alignment and output formatting."""
+
+    var names: List[String]
+    var reference_names: List[String]
+    var references: List[String]
+    var queries: List[String]
+
+
+def _parse_args() raises -> Optional[CliConfig]:
+    """Parses and validates `argv()`; prints help and returns `None` for `-h`/`--help`."""
     var arguments = argv()
     var positional = List[String]()
     var literal_reference = Optional[String]()
@@ -285,7 +316,7 @@ def run() raises:
         var value = String(arguments[index + 1]) if has_value else String()
         if argument == "-h" or argument == "--help":
             print(USAGE)
-            return
+            return None
         var takes_value = argument in [
             "-r",
             "-q",
@@ -389,34 +420,54 @@ def run() raises:
         fail("--max-cost: a mode with a match score takes no cap")
     if cost_only and (both_strands or format_given):
         fail("--distance prints costs alone, on the forward strand, as tsv")
+    return CliConfig(
+        positional^,
+        literal_reference^,
+        literal_query^,
+        pairs_file^,
+        costs,
+        mode,
+        band,
+        max_cost,
+        ties,
+        eqx,
+        both_strands,
+        cost_only,
+        format^,
+        threads,
+        memory,
+    )
 
-    # The pairs: names, references and queries.
+
+def _load_pairs(config: CliConfig) raises -> PairInputs:
+    """Loads sequence pairs from `-r`/`-q`, `--pairs`, or FASTA/FASTQ positional files."""
     var names = List[String]()
     var reference_names = List[String]()
     var references = List[String]()
     var queries = List[String]()
-    if literal_reference or literal_query:
-        if not literal_reference or not literal_query:
+    if config.literal_reference or config.literal_query:
+        if not config.literal_reference or not config.literal_query:
             fail("-r and -q come together")
         names.append("query")
         reference_names.append("reference")
-        references.append(literal_reference.value())
-        queries.append(literal_query.value())
-    elif pairs_file:
-        for raw in open(pairs_file.value(), "r").read().split("\n"):
+        references.append(config.literal_reference.value())
+        queries.append(config.literal_query.value())
+    elif config.pairs_file:
+        var pairs_path = config.pairs_file.value()
+        for raw in open(pairs_path, "r").read().split("\n"):
             var line = String(raw).removesuffix("\r")
             if line.byte_length() == 0:
                 continue
             var fields = line.split("\t")
             if len(fields) < 3:
-                fail(String(pairs_file.value(), ": a line without name, reference and query"))
+                fail(String(pairs_path, ": a line without name, reference and query"))
             names.append(String(fields[0]))
             reference_names.append(String(fields[0]))
-            references.append(cleaned(String(fields[1]), pairs_file.value()))
-            queries.append(cleaned(String(fields[2]), pairs_file.value()))
-    elif len(positional) == 2:
-        var targets = read_records(positional[0])
-        var reads = read_records(positional[1])
+            references.append(cleaned(String(fields[1]), pairs_path))
+            queries.append(cleaned(String(fields[2]), pairs_path))
+    elif len(config.positional) == 2:
+        var targets = read_records(config.positional[0])
+        var reads = read_records(config.positional[1])
         if len(targets) != 1 and len(targets) != len(reads):
             fail("the reference file holds one sequence, or as many as the query file")
         for item in range(len(reads)):
@@ -428,100 +479,180 @@ def run() raises:
     else:
         print(USAGE)
         exit(2)
+    return PairInputs(names^, reference_names^, references^, queries^)
 
-    # The executable, not the library, spreads the work: every thread this process may use, unless asked.
-    if not threads:
-        threads = hardware_threads()
-    if cost_only:
-        var found = distances(
-            references,
-            queries,
-            costs,
-            mode,
-            max_cost=max_cost if max_cost >= 0 else Int.MAX,
-            band=band,
-            threads=threads,
-        )
-        print("query\treference\tcost")
-        for pair in range(len(found)):
-            print(names[pair], reference_names[pair], String(found[pair].value()) if found[pair] else "*", sep="\t")
-        return
 
-    var cap = max_cost if max_cost >= 0 else Int.MAX
-    var forward = alignments(
-        references,
-        queries,
-        costs,
-        mode,
-        max_cost=cap,
-        band=band,
-        ties=ties,
-        eqx=eqx,
-        threads=threads,
-        max_memory=memory,
-    ) if not mode.is_scored() else _scored(references, queries, costs, mode, band, ties, eqx, threads, memory)
-    var pair_count = len(references)
-    var workers = thread_count(threads.or_else(1), pair_count)
-    var reverse = List[Optional[Alignment]]()
-    var flipped = List[String]()
-    if both_strands:
-        if workers > 1 and pair_count > 1:
-            flipped = List[String](length=pair_count, fill=String())
-            var flip_ptr = flipped.unsafe_ptr()
-            var q_ptr = queries.unsafe_ptr()
+def _reverse_complement_all(queries: List[String], workers: Int) -> List[String]:
+    """Computes the reverse complement of every query, parallelized across `workers` when beneficial."""
+    var pair_count = len(queries)
+    if workers > 1 and pair_count > 1:
+        var flipped = List[String](length=pair_count, fill=String())
+        var flip_ptr = flipped.unsafe_ptr()
+        var q_ptr = queries.unsafe_ptr()
 
-            def rc_stretch(stretch: Int) {imm pair_count, imm workers, imm q_ptr, imm flip_ptr}:
-                for pair in range(pair_count * stretch // workers, pair_count * (stretch + 1) // workers):
-                    flip_ptr[unsafe_offset=pair] = reverse_complement(q_ptr[unsafe_offset=pair])
+        def rc_stretch(stretch: Int) {imm pair_count, imm workers, imm q_ptr, imm flip_ptr}:
+            for pair in range(pair_count * stretch // workers, pair_count * (stretch + 1) // workers):
+                flip_ptr[unsafe_offset=pair] = reverse_complement(q_ptr[unsafe_offset=pair])
 
-            spread(rc_stretch, workers, workers)
-        else:
-            for query in queries:
-                flipped.append(reverse_complement(query))
-        reverse = alignments(
-            references,
-            flipped,
-            costs,
-            mode,
-            max_cost=cap,
-            band=band,
-            ties=ties,
-            eqx=eqx,
-            threads=threads,
-            max_memory=memory,
-        ) if not mode.is_scored() else _scored(references, flipped, costs, mode, band, ties, eqx, threads, memory)
+        spread(rc_stretch, workers, workers)
+        return flipped^
+    var flipped = List[String](capacity=pair_count)
+    for query in queries:
+        flipped.append(reverse_complement(query))
+    return flipped^
 
-    if format == "sam":
-        print("@HD\tVN:1.6\tSO:unsorted")
-        var seen = Dict[String, Int]()
-        for pair in range(pair_count):
-            var length = references[pair].byte_length()
-            var known = seen.get(reference_names[pair])
-            if not known:
-                seen[reference_names[pair]] = length
-                print(String("@SQ\tSN:", reference_names[pair], "\tLN:", length))
-            elif known.value() != length:
-                fail(
-                    String(
-                        "two references named ",
-                        reference_names[pair],
-                        " of different lengths, which SAM cannot tell apart",
-                    )
+
+def _print_sam_header(inputs: PairInputs):
+    """Prints the SAM header lines (`@HD`, unique `@SQ`, `@PG`)."""
+    print("@HD\tVN:1.6\tSO:unsorted")
+    var seen = Dict[String, Int]()
+    for pair in range(len(inputs.references)):
+        var length = inputs.references[pair].byte_length()
+        var known = seen.get(inputs.reference_names[pair])
+        if not known:
+            seen[inputs.reference_names[pair]] = length
+            print(String("@SQ\tSN:", inputs.reference_names[pair], "\tLN:", length))
+        elif known.value() != length:
+            fail(
+                String(
+                    "two references named ",
+                    inputs.reference_names[pair],
+                    " of different lengths, which SAM cannot tell apart",
                 )
-        print("@PG\tID:karan\tPN:karan")
+            )
+    print("@PG\tID:karan\tPN:karan")
+
+
+def _format_pair_line(
+    format: String,
+    name: String,
+    ref_name: String,
+    reference: String,
+    query: String,
+    strand: String,
+    var found: Optional[Alignment],
+) -> String:
+    """Formats one alignment result as `tsv`, `sam`, or `paf` (empty string for unaligned PAF)."""
+    var length = query.byte_length()
+    # SAM writes an empty sequence as `*`, and an alignment of no letters is no mapping.
+    var sequence = query if length > 0 else String("*")
+    if format == "sam" and found and found.value().cigar.byte_length() == 0:
+        found = None
+    if not found:
+        if format == "sam":
+            # Flag 4: the read is unmapped.
+            return String(name, "\t4\t*\t0\t0\t*\t*\t0\t0\t", sequence, "\t*")
+        if format == "tsv":
+            return String(name, "\t", ref_name, "\t*\t*\t*\t*\t*\t*\t*\t*")
+        return String()
+    ref hit = found.value()
+    if format == "tsv":
+        return String(
+            name,
+            "\t",
+            ref_name,
+            "\t",
+            strand,
+            "\t",
+            hit.cost,
+            "\t",
+            hit.score,
+            "\t",
+            hit.reference_start,
+            "\t",
+            hit.reference_end,
+            "\t",
+            hit.query_start,
+            "\t",
+            hit.query_end,
+            "\t",
+            hit.cigar,
+        )
+    if format == "sam":
+        # Flag 16 marks the reverse strand; a mapping quality of 255 is none given.
+        var flag = 16 if strand == "-" else 0
+        return String(
+            name,
+            "\t",
+            flag,
+            "\t",
+            ref_name,
+            "\t",
+            hit.reference_start + 1,
+            "\t255\t",
+            hit.clipped_cigar(length),
+            "\t*\t0\t0\t",
+            sequence,
+            "\t*\tNM:i:",
+            hit.edit_distance(reference, query),
+            "\tMD:Z:",
+            hit.mismatch_string(reference, query),
+            "\tAS:i:",
+            hit.score,
+        )
+    var counted = hit.counts(reference, query)
+    var columns = counted.matches + counted.mismatches + counted.deleted + counted.inserted
+    # PAF counts the query's coordinates on the forward strand.
+    var query_start = hit.query_start if strand == "+" else length - hit.query_end
+    var query_end = hit.query_end if strand == "+" else length - hit.query_start
+    return String(
+        name,
+        "\t",
+        length,
+        "\t",
+        query_start,
+        "\t",
+        query_end,
+        "\t",
+        strand,
+        "\t",
+        ref_name,
+        "\t",
+        reference.byte_length(),
+        "\t",
+        hit.reference_start,
+        "\t",
+        hit.reference_end,
+        "\t",
+        counted.matches,
+        "\t",
+        columns,
+        "\t255\tNM:i:",
+        counted.mismatches + counted.deleted + counted.inserted,
+        "\tAS:i:",
+        hit.score,
+        "\tcg:Z:",
+        hit.cigar,
+    )
+
+
+def _emit_alignments(
+    config: CliConfig,
+    inputs: PairInputs,
+    forward: List[Optional[Alignment]],
+    reverse: List[Optional[Alignment]],
+    flipped: List[String],
+    workers: Int,
+):
+    """Prints the format header and every pair's formatted line in input order."""
+    var format = config.format
+    if format == "sam":
+        _print_sam_header(inputs)
     elif format == "tsv":
         print("query\treference\tstrand\tcost\tscore\treference_start\treference_end\tquery_start\tquery_end\tcigar")
 
+    var pair_count = len(inputs.references)
     var lines = List[String](length=pair_count, fill=String())
     var lines_ptr = lines.unsafe_ptr()
     var fwd_ptr = forward.unsafe_ptr()
     var rev_ptr = reverse.unsafe_ptr()
-    var ref_ptr = references.unsafe_ptr()
-    var q_ptr = queries.unsafe_ptr()
+    var ref_ptr = inputs.references.unsafe_ptr()
+    var q_ptr = inputs.queries.unsafe_ptr()
     var flip_ptr = flipped.unsafe_ptr()
-    var name_ptr = names.unsafe_ptr()
-    var ref_name_ptr = reference_names.unsafe_ptr()
-    var scored_mode = mode.is_scored()
+    var name_ptr = inputs.names.unsafe_ptr()
+    var ref_name_ptr = inputs.reference_names.unsafe_ptr()
+    var both_strands = config.both_strands
+    var scored_mode = config.mode.is_scored()
 
     def format_stretch(
         stretch: Int,
@@ -552,105 +683,15 @@ def run() raises:
                 found = rev_ptr[unsafe_offset=pair].copy()
                 strand = "-"
                 query = flip_ptr[unsafe_offset=pair]
-            var length = query.byte_length()
-            # SAM writes an empty sequence as `*`, and an alignment of no letters is no mapping.
-            var sequence = query if length > 0 else String("*")
-            if format == "sam" and found and found.value().cigar.byte_length() == 0:
-                found = None
-            if not found:
-                if format == "sam":
-                    # Flag 4: the read is unmapped.
-                    lines_ptr[unsafe_offset=pair] = String(
-                        name_ptr[unsafe_offset=pair], "\t4\t*\t0\t0\t*\t*\t0\t0\t", sequence, "\t*"
-                    )
-                elif format == "tsv":
-                    lines_ptr[unsafe_offset=pair] = String(
-                        name_ptr[unsafe_offset=pair],
-                        "\t",
-                        ref_name_ptr[unsafe_offset=pair],
-                        "\t*\t*\t*\t*\t*\t*\t*\t*",
-                    )
-                continue
-            ref hit = found.value()
-            if format == "tsv":
-                lines_ptr[unsafe_offset=pair] = String(
-                    name_ptr[unsafe_offset=pair],
-                    "\t",
-                    ref_name_ptr[unsafe_offset=pair],
-                    "\t",
-                    strand,
-                    "\t",
-                    hit.cost,
-                    "\t",
-                    hit.score,
-                    "\t",
-                    hit.reference_start,
-                    "\t",
-                    hit.reference_end,
-                    "\t",
-                    hit.query_start,
-                    "\t",
-                    hit.query_end,
-                    "\t",
-                    hit.cigar,
-                )
-            elif format == "sam":
-                # Flag 16 marks the reverse strand; a mapping quality of 255 is none given.
-                var flag = 16 if strand == "-" else 0
-                lines_ptr[unsafe_offset=pair] = String(
-                    name_ptr[unsafe_offset=pair],
-                    "\t",
-                    flag,
-                    "\t",
-                    ref_name_ptr[unsafe_offset=pair],
-                    "\t",
-                    hit.reference_start + 1,
-                    "\t255\t",
-                    hit.clipped_cigar(length),
-                    "\t*\t0\t0\t",
-                    sequence,
-                    "\t*\tNM:i:",
-                    hit.edit_distance(ref_ptr[unsafe_offset=pair], query),
-                    "\tMD:Z:",
-                    hit.mismatch_string(ref_ptr[unsafe_offset=pair], query),
-                    "\tAS:i:",
-                    hit.score,
-                )
-            else:
-                var counted = hit.counts(ref_ptr[unsafe_offset=pair], query)
-                var columns = counted.matches + counted.mismatches + counted.deleted + counted.inserted
-                # PAF counts the query's coordinates on the forward strand.
-                var query_start = hit.query_start if strand == "+" else length - hit.query_end
-                var query_end = hit.query_end if strand == "+" else length - hit.query_start
-                lines_ptr[unsafe_offset=pair] = String(
-                    name_ptr[unsafe_offset=pair],
-                    "\t",
-                    length,
-                    "\t",
-                    query_start,
-                    "\t",
-                    query_end,
-                    "\t",
-                    strand,
-                    "\t",
-                    ref_name_ptr[unsafe_offset=pair],
-                    "\t",
-                    ref_ptr[unsafe_offset=pair].byte_length(),
-                    "\t",
-                    hit.reference_start,
-                    "\t",
-                    hit.reference_end,
-                    "\t",
-                    counted.matches,
-                    "\t",
-                    columns,
-                    "\t255\tNM:i:",
-                    counted.mismatches + counted.deleted + counted.inserted,
-                    "\tAS:i:",
-                    hit.score,
-                    "\tcg:Z:",
-                    hit.cigar,
-                )
+            lines_ptr[unsafe_offset=pair] = _format_pair_line(
+                format,
+                name_ptr[unsafe_offset=pair],
+                ref_name_ptr[unsafe_offset=pair],
+                ref_ptr[unsafe_offset=pair],
+                query,
+                strand,
+                found^,
+            )
 
     if workers > 1 and pair_count > 1:
         spread(format_stretch, workers, workers)
@@ -659,6 +700,88 @@ def run() raises:
     for line in lines:
         if line.byte_length() > 0:
             print(line)
+
+
+def run() raises:
+    """Reads the options and the pairs, aligns every pair and prints a line for each in the format asked."""
+    var parsed = _parse_args()
+    if not parsed:
+        return
+    var config = parsed.take()
+    var inputs = _load_pairs(config)
+    # The executable, not the library, spreads the work: every thread this process may use, unless asked.
+    var threads = config.threads if config.threads else Optional[Int](hardware_threads())
+    var cap = config.max_cost if config.max_cost >= 0 else Int.max
+    if config.cost_only:
+        var found = distances(
+            inputs.references,
+            inputs.queries,
+            config.costs,
+            config.mode,
+            max_cost=cap,
+            band=config.band,
+            threads=threads,
+        )
+        print("query\treference\tcost")
+        for pair in range(len(found)):
+            print(
+                inputs.names[pair],
+                inputs.reference_names[pair],
+                String(found[pair].value()) if found[pair] else "*",
+                sep="\t",
+            )
+        return
+
+    var forward = alignments(
+        inputs.references,
+        inputs.queries,
+        config.costs,
+        config.mode,
+        max_cost=cap,
+        band=config.band,
+        ties=config.ties,
+        eqx=config.eqx,
+        threads=threads,
+        max_memory=config.memory,
+    ) if not config.mode.is_scored() else _scored(
+        inputs.references,
+        inputs.queries,
+        config.costs,
+        config.mode,
+        config.band,
+        config.ties,
+        config.eqx,
+        threads,
+        config.memory,
+    )
+    var workers = thread_count(threads.or_else(1), len(inputs.references))
+    var reverse = List[Optional[Alignment]]()
+    var flipped = List[String]()
+    if config.both_strands:
+        flipped = _reverse_complement_all(inputs.queries, workers)
+        reverse = alignments(
+            inputs.references,
+            flipped,
+            config.costs,
+            config.mode,
+            max_cost=cap,
+            band=config.band,
+            ties=config.ties,
+            eqx=config.eqx,
+            threads=threads,
+            max_memory=config.memory,
+        ) if not config.mode.is_scored() else _scored(
+            inputs.references,
+            flipped,
+            config.costs,
+            config.mode,
+            config.band,
+            config.ties,
+            config.eqx,
+            threads,
+            config.memory,
+        )
+    _emit_alignments(config, inputs, forward, reverse, flipped, workers)
 
 
 def _scored(

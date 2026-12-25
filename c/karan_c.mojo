@@ -74,20 +74,34 @@ comptime C_LOCAL = 2
 
 comptime CInts = ImmPointer[Int, MutAnyOrigin]
 """A C struct of `int64_t` fields, read by index; null for the default."""
+comptime OptCInts = Optional[ImmPointer[Int, MutAnyOrigin]]
+"""An optional C struct of `int64_t` fields, read by index; null for the default."""
+comptime OptCSpace = Optional[MutPointer[SearchSpace, MutAnyOrigin]]
+"""An optional `SearchSpace` pointer owned by C; null when unallocated or absent."""
+comptime OptCBytes = Optional[MutPointer[UInt8, MutAnyOrigin]]
+"""An optional NUL-terminated byte buffer from C's `malloc`; null when unallocated."""
+
+
+@always_inline
+def _byte_span(bytes: ImmPointer[UInt8, MutAnyOrigin], length: Int) -> ImmSpan[UInt8, MutAnyOrigin]:
+    """A zero-copy byte span over C bytes; an empty span when `length <= 0`, never reading `bytes`."""
+    if length <= 0:
+        return ImmSpan[UInt8, MutAnyOrigin]()
+    return Span(unsafe_ptr=bytes, length=length)
 
 
 def sequence(bytes: ImmPointer[UInt8, MutAnyOrigin], length: Int) -> String:
     """A sequence from C bytes; an empty one may come as a null pointer, never read."""
     if length <= 0:
         return String()
-    return text_of(Span(unsafe_ptr=bytes, length=length))
+    return text_of(_byte_span(bytes, length))
 
 
 def plain_bytes(bytes: ImmPointer[UInt8, MutAnyOrigin], length: Int) -> Bool:
     """Whether no byte is one of the two UTF-8 never holds, which the wavefront's sentinels are."""
     if length <= 0:
         return True
-    return not holds_sentinel(Span(unsafe_ptr=bytes, length=length))
+    return not holds_sentinel(_byte_span(bytes, length))
 
 
 def pair_code(
@@ -105,7 +119,7 @@ def pair_code(
     return 0
 
 
-def costs_of(fields: OptionalPointer[Int, MutAnyOrigin]) raises AlignmentError -> Costs:
+def costs_of(fields: OptCInts) raises AlignmentError -> Costs:
     """`karan_costs`: mismatch, opening, extension, opening2, extension2, a negative opening2 for one
     piece, then a deletion's four, none with its extension zero. Null is unit costs."""
     if not fields:
@@ -124,7 +138,7 @@ def costs_of(fields: OptionalPointer[Int, MutAnyOrigin]) raises AlignmentError -
     return costs
 
 
-def mode_of(fields: OptionalPointer[Int, MutAnyOrigin]) raises AlignmentError -> Mode:
+def mode_of(fields: OptCInts) raises AlignmentError -> Mode:
     """`karan_mode`: kind, the four free letter counts, the match score, the anchor, and the Z-drop and
     the end bonus, each none unless above zero. Null is global.
     Free ends with a match score of zero minimize the costs; above zero they maximize the score."""
@@ -160,7 +174,7 @@ struct Options(ImplicitlyCopyable):
     var max_memory: Int
 
 
-def options_of(fields: OptionalPointer[Int, MutAnyOrigin]) -> Options:
+def options_of(fields: OptCInts) -> Options:
     """The `Options` a `karan_options` asks for: a negative cap for none, and the default memory for zero or
     less."""
     if not fields:
@@ -202,10 +216,16 @@ def distance_code(
     if refused != 0:
         return refused
     try:
-        var first = sequence(reference, reference_length)
-        var second = sequence(query, query_length)
-        var cap = asked.max_cost if asked.max_cost >= 0 else Int.MAX
-        var found = cost_within(first.as_bytes(), second.as_bytes(), costs, mode, asked.band, cap, space)
+        var cap = asked.max_cost if asked.max_cost >= 0 else Int.max
+        var found = cost_within(
+            _byte_span(reference, reference_length),
+            _byte_span(query, query_length),
+            costs,
+            mode,
+            asked.band,
+            cap,
+            space,
+        )
         if not found:
             # Under a cap, even `INT64_MAX`, a band no alignment fits also leaves nothing within it.
             return ABOVE_MAX if asked.max_cost >= 0 else OUTSIDE_BAND
@@ -235,16 +255,14 @@ def align_into(
     if capped and mode.is_scored():
         return INVALID_MODE
     try:
-        var first = sequence(reference, reference_length)
-        var second = sequence(query, query_length)
         # As `align` finds it, with or without the cap.
         var found = aligned_within(
-            first.as_bytes(),
-            second.as_bytes(),
+            _byte_span(reference, reference_length),
+            _byte_span(query, query_length),
             costs,
             mode,
             asked.band,
-            asked.max_cost if capped else Int.MAX,
+            asked.max_cost if capped else Int.max,
             asked.ties,
             asked.eqx,
             asked.max_memory // KEPT_BYTES,
@@ -283,9 +301,9 @@ def karan_distance(
     reference_length: Int,
     query: ImmPointer[UInt8, MutAnyOrigin],
     query_length: Int,
-    costs: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    costs: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
 ) abi("C") -> Int:
     """The least cost of aligning the query to the reference (see `distance`), or a negative code:
     `ABOVE_MAX` when it passes a `max_cost` of zero or more, `OUTSIDE_BAND` when no alignment fits the
@@ -312,9 +330,9 @@ def karan_align(
     reference_length: Int,
     query: ImmPointer[UInt8, MutAnyOrigin],
     query_length: Int,
-    costs: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    costs: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
     alignment: MutPointer[Int, MutAnyOrigin],
 ) abi("C") -> Int:
     """An optimal alignment of the query to the reference (see `align`) into `alignment`, a
@@ -339,12 +357,12 @@ def karan_align(
 
 
 @export("karan_aligner_new")
-def karan_aligner_new() abi("C") -> OptionalPointer[SearchSpace, MutAnyOrigin]:
+def karan_aligner_new() abi("C") -> OptCSpace:
     """One thread's aligner, its searches' memory kept from call to call, in memory from C's `posix_memalign`,
     for `karan_aligner_free`; null when there is none to be had. It keeps nothing a call depends on, so it
     gives the same answers as the functions without one, and it is never shared between threads."""
     # Aligned as the type asks, 32 bytes for its SIMD fields, where `malloc` promises 16.
-    var place = OptionalPointer[SearchSpace, MutAnyOrigin]()
+    var place = OptCSpace(None)
     var alignment = max(align_of[SearchSpace](), 8)
     if external_call["posix_memalign", Int32](Pointer(to=place), alignment, size_of[SearchSpace]()) != 0:
         return None
@@ -354,11 +372,11 @@ def karan_aligner_new() abi("C") -> OptionalPointer[SearchSpace, MutAnyOrigin]:
 
 
 @export("karan_aligner_free")
-def karan_aligner_free(aligner: OptionalPointer[SearchSpace, MutAnyOrigin]) abi("C"):
+def karan_aligner_free(aligner: OptCSpace) abi("C"):
     """Frees an aligner `karan_aligner_new` made, and the memory it kept; null is nothing to free."""
     if aligner:
         _ = aligner.value().unsafe_take_pointee()
-        external_call["free", NoneType](aligner)
+        external_call["free", NoneType](aligner.value())
 
 
 @export("karan_aligner_distance")
@@ -368,9 +386,9 @@ def karan_aligner_distance(
     reference_length: Int,
     query: ImmPointer[UInt8, MutAnyOrigin],
     query_length: Int,
-    costs: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    costs: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
 ) abi("C") -> Int:
     """`karan_distance` through `aligner`'s memory."""
     try:
@@ -395,9 +413,9 @@ def karan_aligner_align(
     reference_length: Int,
     query: ImmPointer[UInt8, MutAnyOrigin],
     query_length: Int,
-    costs: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    costs: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
     alignment: MutPointer[Int, MutAnyOrigin],
 ) abi("C") -> Int:
     """`karan_align` through `aligner`'s memory."""
@@ -423,9 +441,9 @@ def karan_score(
     reference_length: Int,
     query: ImmPointer[UInt8, MutAnyOrigin],
     query_length: Int,
-    costs: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    costs: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
     found: MutPointer[Int, MutAnyOrigin],
 ) abi("C") -> Int:
     """The best score `karan_align` would return, with no alignment traced (see `score`), into
@@ -436,8 +454,8 @@ def karan_score(
     try:
         var asked = options_of(options)
         found[] = score(
-            sequence(reference, reference_length),
-            sequence(query, query_length),
+            _byte_span(reference, reference_length),
+            _byte_span(query, query_length),
             costs_of(costs),
             mode_of(mode),
             band=asked.band,
@@ -453,8 +471,8 @@ def karan_local_scores(
     reference_length: Int,
     query: ImmPointer[UInt8, MutAnyOrigin],
     query_length: Int,
-    costs: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
+    costs: OptCInts,
+    mode: OptCInts,
     window: Int,
     found: MutPointer[Int, MutAnyOrigin],
 ) abi("C") -> Int:
@@ -465,18 +483,12 @@ def karan_local_scores(
         return refused
     try:
         var scores: LocalScores
+        var ref_span = _byte_span(reference, reference_length)
+        var q_span = _byte_span(query, query_length)
         if window >= 0:
-            scores = local_scores(
-                sequence(reference, reference_length),
-                sequence(query, query_length),
-                costs_of(costs),
-                mode_of(mode),
-                window=window,
-            )
+            scores = local_scores(ref_span, q_span, costs_of(costs), mode_of(mode), window=window)
         else:
-            scores = local_scores(
-                sequence(reference, reference_length), sequence(query, query_length), costs_of(costs), mode_of(mode)
-            )
+            scores = local_scores(ref_span, q_span, costs_of(costs), mode_of(mode))
         found[unsafe_offset=0] = scores.score
         found[unsafe_offset=1] = scores.reference_end
         found[unsafe_offset=2] = scores.query_end
@@ -513,7 +525,10 @@ struct ByteTexts(Texts, TrivialRegisterPassable):
 
     @always_inline
     def letters(self, index: Int) -> ImmPointer[UInt8, ImmUntrackedOrigin]:
-        return ImmPointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=self.starts[unsafe_offset=index])
+        var addr = self.starts[unsafe_offset=index]
+        if addr == 0:
+            return ImmPointer[UInt8, ImmUntrackedOrigin].unsafe_dangling()
+        return ImmPointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)
 
 
 def workers_for(pairs: Int, threads: Int) -> Int:
@@ -536,18 +551,28 @@ def refused_pairs(
     var workers = short_workers(threads)
     var refused = List[Bool](length=max(pairs, 1), fill=False)
     var refused_ptr = refused.unsafe_ptr()
+    var ref_starts = references.unsafe_bitcast[Int]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ref_lens = reference_lengths.unsafe_origin_cast[ImmUntrackedOrigin]()
+    var q_starts = queries.unsafe_bitcast[Int]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var q_lens = query_lengths.unsafe_origin_cast[ImmUntrackedOrigin]()
 
     def refuse(stretch: Int) {imm}:
         """Marks stretch `stretch`'s pairs holding such a byte."""
         for index in range(pairs * stretch // workers, pairs * (stretch + 1) // workers):
-            if (
-                pair_code(
-                    references[unsafe_offset=index],
-                    reference_lengths[unsafe_offset=index],
-                    queries[unsafe_offset=index],
-                    query_lengths[unsafe_offset=index],
+            var rlen = ref_lens[unsafe_offset=index]
+            var qlen = q_lens[unsafe_offset=index]
+            if rlen < 0 or qlen < 0:
+                refused_ptr[unsafe_offset=index] = True
+            elif (
+                rlen > 0
+                and not plain_bytes(
+                    ImmPointer[UInt8, MutAnyOrigin](unsafe_from_address=ref_starts[unsafe_offset=index]), rlen
                 )
-                != 0
+            ) or (
+                qlen > 0
+                and not plain_bytes(
+                    ImmPointer[UInt8, MutAnyOrigin](unsafe_from_address=q_starts[unsafe_offset=index]), qlen
+                )
             ):
                 refused_ptr[unsafe_offset=index] = True
 
@@ -562,9 +587,9 @@ def karan_distances(
     reference_lengths: CInts,
     queries: CSequences,
     query_lengths: CInts,
-    costs: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    costs: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
     threads: Int,
     results: MutPointer[Int, MutAnyOrigin],
 ) abi("C") -> Int:
@@ -631,7 +656,7 @@ def distances_part(
     # As `distances` sends them (see `api.distances_in_lanes`): the lanes first, every pair whose bytes the library
     # takes; a pair it refuses, and every pair of costs it refuses, one at a time for its own code, the longest
     # first.
-    var cap = asked.max_cost if asked.max_cost >= 0 else Int.MAX
+    var cap = asked.max_cost if asked.max_cost >= 0 else Int.max
     var settled = refused_pairs(pairs, references, reference_lengths, queries, query_lengths, workers)
     var before = settled.copy()
     var found = List[Optional[Int]](length=pairs, fill=None)
@@ -683,9 +708,9 @@ def karan_alignments(
     reference_lengths: CInts,
     queries: CSequences,
     query_lengths: CInts,
-    costs: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    costs: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
     threads: Int,
     alignments: MutPointer[Int, MutAnyOrigin],
     statuses: MutPointer[Int, MutAnyOrigin],
@@ -781,7 +806,7 @@ def alignments_part(
             wanted_costs,
             wanted_mode,
             asked.band,
-            asked.max_cost if capped else Int.MAX,
+            asked.max_cost if capped else Int.max,
             Ties.LEFT if asked.ties == Ties.KSW2 else asked.ties,
             workers,
             limit,
@@ -804,8 +829,8 @@ def alignments_part(
             var moves = List[UInt8]()
             swap(moves, path_ptr[unsafe_offset=index])
             var spelled = spelled_from_lanes(
-                Span(unsafe_ptr=references[unsafe_offset=index], length=reference_lengths[unsafe_offset=index]),
-                Span(unsafe_ptr=queries[unsafe_offset=index], length=query_lengths[unsafe_offset=index]),
+                _byte_span(references[unsafe_offset=index], reference_lengths[unsafe_offset=index]),
+                _byte_span(queries[unsafe_offset=index], query_lengths[unsafe_offset=index]),
                 found_ptr[unsafe_offset=index].value(),
                 moves^,
                 span_ptr.unsafe_offset(4 * index),
@@ -992,10 +1017,10 @@ def shared_out(mut job: SharedBatch, workers: Int):
     )
 
 
-def copied(text: String) -> OptionalPointer[UInt8, MutAnyOrigin]:
+def copied(text: String) -> OptCBytes:
     """`text`, NUL-terminated, in memory from C's `malloc`, for the caller to free with `karan_free`."""
     var bytes = text.as_bytes()
-    var copy = external_call["malloc", OptionalPointer[UInt8, MutAnyOrigin]](len(bytes) + 1)
+    var copy = external_call["malloc", OptCBytes](len(bytes) + 1)
     if not copy:
         return None
     var at = copy.value()
@@ -1006,10 +1031,11 @@ def copied(text: String) -> OptionalPointer[UInt8, MutAnyOrigin]:
 
 
 @export("karan_free")
-def karan_free(text: OptionalPointer[UInt8, MutAnyOrigin]) abi("C"):
+def karan_free(text: OptCBytes) abi("C"):
     """Frees a CIGAR a function here allocated, with the C library's `free` that matches its `malloc`;
     null is nothing to free."""
-    external_call["free", NoneType](text)
+    if text:
+        external_call["free", NoneType](text.value())
 
 
 @export("karan_search")
@@ -1019,9 +1045,9 @@ def karan_search(
     reference_lengths: CInts,
     query: ImmPointer[UInt8, MutAnyOrigin],
     query_length: Int,
-    costs: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    costs: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
     best: Int,
     threads: Int,
     indices: MutPointer[Int, MutAnyOrigin],
@@ -1072,7 +1098,7 @@ def karan_search(
     # The code a serial search raises: the first chunk's, in the references' order, holding one.
     var chunks = len(job.codes)
     var first_code = 0
-    var first_at = Int.MAX
+    var first_at = Int.max
     for chunk in range(chunks):
         if job.codes[chunk] != 0 and job.bounds[2 * chunk] < first_at:
             first_code = job.codes[chunk]
@@ -1159,14 +1185,17 @@ struct SharedSearch(Movable):
             return
         var refs = CSequences(unsafe_from_address=self.references).unsafe_offset(first)
         var ref_lens = CInts(unsafe_from_address=self.reference_lengths).unsafe_offset(first)
-        var q_ptr = ImmPointer[UInt8, MutAnyOrigin](unsafe_from_address=self.query)
-        var q_span = Span(unsafe_ptr=q_ptr, length=self.query_length)
+        var q_ptr = (
+            ImmPointer[UInt8, MutAnyOrigin](unsafe_from_address=self.query) if self.query_length > 0
+            and self.query != 0 else ImmPointer[UInt8, MutAnyOrigin].unsafe_dangling()
+        )
+        var q_span = _byte_span(q_ptr, self.query_length)
         var ref_texts = ByteTexts.of(refs, ref_lens)
         var q_texts = SpanTexts(q_ptr.unsafe_origin_cast[ImmUntrackedOrigin](), self.query_length)
         try:
             if self.max_cost >= 0 and self.mode.is_scored():
                 raise AlignmentError(ErrorKind.INVALID_ARGUMENT, "a mode with a match score takes no cost cap")
-            var scores = List[Int](length=count, fill=Int.MIN)
+            var scores = List[Int](length=count, fill=Int.min)
             if self.mode.kind == Mode.SMITH_WATERMAN and self.mode.match_score > 0:
                 _ = penalties_of(self.costs)
                 var found = List[Int32](length=count, fill=0)
@@ -1186,13 +1215,13 @@ struct SharedSearch(Movable):
                         scores[index] = Int(found[index])
                     else:
                         scores[index] = score(
-                            Span(unsafe_ptr=refs[unsafe_offset=index], length=ref_lens[unsafe_offset=index]),
+                            _byte_span(refs[unsafe_offset=index], ref_lens[unsafe_offset=index]),
                             q_span,
                             self.costs,
                             self.mode,
                         )
             elif not self.mode.is_scored():
-                var cap = self.max_cost if self.max_cost >= 0 else Int.MAX
+                var cap = self.max_cost if self.max_cost >= 0 else Int.max
                 var found = capped_distances_texts(
                     count, ref_texts, q_texts, self.costs, self.mode, Band(), cap, Optional[Int](1)
                 )
@@ -1202,14 +1231,14 @@ struct SharedSearch(Movable):
             else:
                 for index in range(count):
                     scores[index] = score(
-                        Span(unsafe_ptr=refs[unsafe_offset=index], length=ref_lens[unsafe_offset=index]),
+                        _byte_span(refs[unsafe_offset=index], ref_lens[unsafe_offset=index]),
                         q_span,
                         self.costs,
                         self.mode,
                     )
             var order = List[Int](capacity=count)
             for index in range(count):
-                if scores[index] != Int.MIN:
+                if scores[index] != Int.min:
                     order.append(index)
 
             def ahead(left: Int, right: Int) {imm scores} -> Bool:
@@ -1241,7 +1270,7 @@ def search_worker(argument: Raw) abi("C") -> Raw:
         job.run(chunk)
 
 
-def scoring_of(fields: OptionalPointer[Int, MutAnyOrigin]) raises AlignmentError -> Scoring:
+def scoring_of(fields: OptCInts) raises AlignmentError -> Scoring:
     """`karan_scoring`: alphabet pointer, alphabet length, int8 substitution matrix pointer, gap opening
     (<= 0) and gap extension (< 0). Null is `Scoring.dna()`."""
     if not fields:
@@ -1282,8 +1311,8 @@ def karan_scoring_score(
     reference_length: Int,
     query: ImmPointer[UInt8, MutAnyOrigin],
     query_length: Int,
-    scoring: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
+    scoring: OptCInts,
+    mode: OptCInts,
     found: MutPointer[Int, MutAnyOrigin],
 ) abi("C") -> Int:
     """Optimal score under a `karan_scoring` substitution table (null for DNA defaults), into `*found`.
@@ -1312,9 +1341,9 @@ def karan_scoring_align(
     reference_length: Int,
     query: ImmPointer[UInt8, MutAnyOrigin],
     query_length: Int,
-    scoring: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    scoring: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
     alignment: MutPointer[Int, MutAnyOrigin],
 ) abi("C") -> Int:
     """Optimal alignment under a `karan_scoring` substitution table (null for DNA defaults), into
@@ -1347,6 +1376,29 @@ def karan_scoring_align(
         return scoring_failure(error)
 
 
+def _valid_scoring_lengths(pairs: Int, reference_lengths: CInts, query_lengths: CInts) -> Bool:
+    """Whether every pair in a scoring batch has non-negative lengths."""
+    for i in range(pairs):
+        if reference_lengths[unsafe_offset=i] < 0 or query_lengths[unsafe_offset=i] < 0:
+            return False
+    return True
+
+
+def _collect_scoring_strings(
+    pairs: Int,
+    references: CSequences,
+    reference_lengths: CInts,
+    queries: CSequences,
+    query_lengths: CInts,
+    mut refs: List[String],
+    mut qs: List[String],
+):
+    """Copies `pairs` C byte sequences into `refs` and `qs` for scoring APIs."""
+    for i in range(pairs):
+        refs.append(sequence(references[unsafe_offset=i], reference_lengths[unsafe_offset=i]))
+        qs.append(sequence(queries[unsafe_offset=i], query_lengths[unsafe_offset=i]))
+
+
 @export("karan_scoring_scores")
 def karan_scoring_scores(
     pairs: Int,
@@ -1354,8 +1406,8 @@ def karan_scoring_scores(
     reference_lengths: CInts,
     queries: CSequences,
     query_lengths: CInts,
-    scoring: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
+    scoring: OptCInts,
+    mode: OptCInts,
     threads: Int,
     results: MutPointer[Int, MutAnyOrigin],
     statuses: MutPointer[Int, MutAnyOrigin],
@@ -1371,18 +1423,11 @@ def karan_scoring_scores(
         return failure(error)
     if pairs <= 0:
         return 0
-    var valid_lengths = True
-    for i in range(pairs):
-        if reference_lengths[unsafe_offset=i] < 0 or query_lengths[unsafe_offset=i] < 0:
-            valid_lengths = False
-            break
     var workers = max(threads, 1)
-    if valid_lengths:
+    if _valid_scoring_lengths(pairs, reference_lengths, query_lengths):
         var refs = List[String](capacity=pairs)
         var qs = List[String](capacity=pairs)
-        for i in range(pairs):
-            refs.append(sequence(references[unsafe_offset=i], reference_lengths[unsafe_offset=i]))
-            qs.append(sequence(queries[unsafe_offset=i], query_lengths[unsafe_offset=i]))
+        _collect_scoring_strings(pairs, references, reference_lengths, queries, query_lengths, refs, qs)
         try:
             var batch = scores(refs, qs, parsed_scoring, parsed_mode, placement=Placement.on_cpu(workers))
             for i in range(pairs):
@@ -1416,9 +1461,9 @@ def karan_scoring_alignments(
     reference_lengths: CInts,
     queries: CSequences,
     query_lengths: CInts,
-    scoring: OptionalPointer[Int, MutAnyOrigin],
-    mode: OptionalPointer[Int, MutAnyOrigin],
-    options: OptionalPointer[Int, MutAnyOrigin],
+    scoring: OptCInts,
+    mode: OptCInts,
+    options: OptCInts,
     threads: Int,
     out_alignments: MutPointer[Int, MutAnyOrigin],
     statuses: MutPointer[Int, MutAnyOrigin],
@@ -1437,18 +1482,11 @@ def karan_scoring_alignments(
         return INVALID_MODE
     if pairs <= 0:
         return 0
-    var valid_lengths = True
-    for i in range(pairs):
-        if reference_lengths[unsafe_offset=i] < 0 or query_lengths[unsafe_offset=i] < 0:
-            valid_lengths = False
-            break
     var workers = max(threads, 1)
-    if valid_lengths:
+    if _valid_scoring_lengths(pairs, reference_lengths, query_lengths):
         var refs = List[String](capacity=pairs)
         var qs = List[String](capacity=pairs)
-        for i in range(pairs):
-            refs.append(sequence(references[unsafe_offset=i], reference_lengths[unsafe_offset=i]))
-            qs.append(sequence(queries[unsafe_offset=i], query_lengths[unsafe_offset=i]))
+        _collect_scoring_strings(pairs, references, reference_lengths, queries, query_lengths, refs, qs)
         try:
             var batch = alignments(
                 refs,
