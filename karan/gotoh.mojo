@@ -710,7 +710,7 @@ struct PathView(ImplicitlyCopyable, TrivialRegisterPassable):
         self.layers[unsafe_offset=row] = layer
 
 
-def solve_outright(
+def _solve_outright_into(
     first: ImmSpan[Scalar[SymbolDType], _],
     second: ImmSpan[Scalar[SymbolDType], _],
     frame: Frame,
@@ -718,15 +718,18 @@ def solve_outright(
     alphabet_size: Int,
     gaps: AffineGapCosts,
     path: PathView,
+    mut scores: List[Int32],
+    mut deletes: List[Int32],
+    mut inserts: List[Int32],
 ):
-    """Solves `frame` over its whole matrix and writes its rows' places on `path`: where it leaves each of its
-    rows but the last, and the layer it enters each but the first, so frames side by side share no row."""
+    """Solves `frame` over its whole matrix reusing caller-owned layer buffers, writing its rows to `path`."""
     var area = frame.area
     var layout = RowMajor(area.width() + 1)
     var cells = (area.height() + 1) * (area.width() + 1)
-    var scores = List[Int32](unsafe_uninit_length=cells)
-    var deletes = List[Int32](unsafe_uninit_length=cells)
-    var inserts = List[Int32](unsafe_uninit_length=cells)
+    if len(scores) < cells:
+        scores.resize(unsafe_uninit_length=cells)
+        deletes.resize(unsafe_uninit_length=cells)
+        inserts.resize(unsafe_uninit_length=cells)
     var rows = first[area.row_from : area.row_to]
     var columns = second[area.column_from : area.column_to]
     _ = fill_rows[AlignmentMode.GLOBAL, SweepHalf.FORWARD](
@@ -759,6 +762,23 @@ def solve_outright(
     for row in range(stop[0], 0, -1):
         path.enters(area.row_from + row, Layer.DELETING)
         path.leaves(area.row_from + row - 1, area.column_from + stop[1])
+
+
+def solve_outright(
+    first: ImmSpan[Scalar[SymbolDType], _],
+    second: ImmSpan[Scalar[SymbolDType], _],
+    frame: Frame,
+    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
+    alphabet_size: Int,
+    gaps: AffineGapCosts,
+    path: PathView,
+):
+    """Solves `frame` over its whole matrix and writes its rows' places on `path`: where it leaves each of its
+    rows but the last, and the layer it enters each but the first, so frames side by side share no row."""
+    var scores = List[Int32]()
+    var deletes = List[Int32]()
+    var inserts = List[Int32]()
+    _solve_outright_into(first, second, frame, substitutions, alphabet_size, gaps, path, scores, deletes, inserts)
 
 
 struct RollingBands(Movable):
@@ -1086,6 +1106,19 @@ def _split_single_parallel(
     return frame.halves(cut)
 
 
+comptime PARALLEL_SPLIT_CELLS = 750_000
+"""Minimum cells in a BFS split level before launching worker threads."""
+
+comptime SPLIT_CELLS_PER_WORKER = 500_000
+"""Target cells per worker thread for a BFS split level."""
+
+comptime PARALLEL_LEAF_CELLS = 300_000
+"""Minimum total leaf cells before solving leaves on multiple threads."""
+
+comptime LEAF_CELLS_PER_WORKER = 150_000
+"""Target cells per worker thread when solving leaves in parallel."""
+
+
 def _split_level_parallel(
     first: ImmSpan[Scalar[SymbolDType], _],
     second: ImmSpan[Scalar[SymbolDType], _],
@@ -1097,17 +1130,40 @@ def _split_level_parallel(
     reward: Int,
     substitution: Int,
     dearest: Int,
-    threads: Int,
+    workers: Int,
+    mut forward_scores: List[Int32],
+    mut forward_deletes: List[Int32],
+    mut reverse_scores: List[Int32],
+    mut reverse_deletes: List[Int32],
 ) -> List[Frame]:
-    """Splits all frames in `splitting` across `threads`, scheduling largest frames first."""
+    """Splits all frames in `splitting` across `workers`, dispatching each half-sweep as an independent task
+    largest-first into disjoint O(M) cut buffers, then joining cuts on the caller thread."""
     var n_split = len(splitting)
-    var next_level = List[Frame](length=2 * n_split, fill=Frame(Rectangle(0, 0, 0, 0), GapRun.OPENS, GapRun.OPENS))
-    # Largest frame first so wide splits do not straggle at the end of a level.
-    var order = _largest_first_indices[False](splitting)
+    var n_tasks = 2 * n_split
+    var col_offsets = List[Int](capacity=n_split)
+    var total_len = 0
+    for idx in range(n_split):
+        col_offsets.append(total_len)
+        total_len += splitting[idx].area.width() + 1
+    if len(forward_scores) < total_len:
+        forward_scores.resize(unsafe_uninit_length=total_len)
+        forward_deletes.resize(unsafe_uninit_length=total_len)
+        reverse_scores.resize(unsafe_uninit_length=total_len)
+        reverse_deletes.resize(unsafe_uninit_length=total_len)
+    # Largest frame first, lower (taller) half before upper so wide half-sweeps never straggle.
+    var frame_order = _largest_first_indices[False](splitting)
+    var task_order = List[Int](capacity=n_tasks)
+    for idx in frame_order:
+        task_order.append(2 * idx + 1)
+        task_order.append(2 * idx)
     var split_ptr = splitting.unsafe_ptr()
-    var next_ptr = next_level.unsafe_ptr()
-    var order_ptr = order.unsafe_ptr()
-    var workers = min(threads, n_split)
+    var off_ptr = col_offsets.unsafe_ptr()
+    var order_ptr = task_order.unsafe_ptr()
+    var fwd_s_ptr = forward_scores.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var fwd_d_ptr = forward_deletes.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var rev_s_ptr = reverse_scores.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var rev_d_ptr = reverse_deletes.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var actual_workers = min(workers, n_tasks)
     var taken = Atomic[Int64](0)
 
     def split_worker(
@@ -1123,52 +1179,88 @@ def _split_level_parallel(
         imm reward,
         imm substitution,
         imm dearest,
-        imm n_split,
-        imm workers,
+        imm n_tasks,
         imm split_ptr,
-        imm next_ptr,
+        imm off_ptr,
         imm order_ptr,
+        imm fwd_s_ptr,
+        imm fwd_d_ptr,
+        imm rev_s_ptr,
+        imm rev_d_ptr,
     }:
-        var fwd_s = List[Int32]()
-        var fwd_d = List[Int32]()
-        var rev_s = List[Int32]()
-        var rev_d = List[Int32]()
         var rolling = RollingBands(0)
-        var last = 0
         while True:
-            var share = next_share(taken, n_split, workers, last)
-            if share[0] >= n_split:
+            var pos = Int(taken.fetch_add(1))
+            if pos >= n_tasks:
                 return
-            for pos in range(share[0], share[1]):
-                var idx = order_ptr[unsafe_offset=pos]
-                var frame = split_ptr[unsafe_offset=idx]
-                var width_plus = frame.area.width() + 1
-                if len(fwd_s) < width_plus:
-                    fwd_s.resize(unsafe_uninit_length=width_plus)
-                    fwd_d.resize(unsafe_uninit_length=width_plus)
-                    rev_s.resize(unsafe_uninit_length=width_plus)
-                    rev_d.resize(unsafe_uninit_length=width_plus)
-                var halves = _split_frame(
+            var task = order_ptr[unsafe_offset=pos]
+            var idx = task >> 1
+            var side = task & 1
+            var frame = split_ptr[unsafe_offset=idx]
+            var area = frame.area
+            var width = area.width()
+            var middle = area.middle()
+            var half_rows = area.row_to - middle
+            var in_lanes = half_rows >= VECTOR_SWEEP_ROWS
+            if not in_lanes and len(rolling.scores) < 2 * (width + 1):
+                rolling = RollingBands(width)
+            var deficit = straight_deficit(substitution, -Int(gaps.open), -Int(gaps.extend), half_rows, width)
+            var fits_16 = fits_16_bits[False](reward, dearest, deficit, half_rows, width)
+            var off = off_ptr[unsafe_offset=idx]
+            var width_plus = width + 1
+            if side == 0:
+                var upper = Rectangle(area.row_from, middle, area.column_from, area.column_to)
+                sweep_half[SweepHalf.FORWARD](
                     first,
                     second,
-                    frame,
+                    upper,
+                    frame.top,
                     substitutions,
                     alphabet_size,
                     lookup,
                     gaps,
-                    reward,
-                    substitution,
-                    dearest,
+                    in_lanes,
+                    fits_16,
                     rolling,
-                    fwd_s,
-                    fwd_d,
-                    rev_s,
-                    rev_d,
+                    Span(unsafe_ptr=fwd_s_ptr.unsafe_offset(off), length=width_plus),
+                    Span(unsafe_ptr=fwd_d_ptr.unsafe_offset(off), length=width_plus),
                 )
-                next_ptr[unsafe_offset=2 * idx] = halves[0]
-                next_ptr[unsafe_offset=2 * idx + 1] = halves[1]
+            else:
+                var lower = Rectangle(middle, area.row_to, area.column_from, area.column_to)
+                sweep_half[SweepHalf.REVERSE](
+                    first,
+                    second,
+                    lower,
+                    frame.bottom,
+                    substitutions,
+                    alphabet_size,
+                    lookup,
+                    gaps,
+                    in_lanes,
+                    fits_16,
+                    rolling,
+                    Span(unsafe_ptr=rev_s_ptr.unsafe_offset(off), length=width_plus),
+                    Span(unsafe_ptr=rev_d_ptr.unsafe_offset(off), length=width_plus),
+                )
 
-    spread(split_worker, workers, workers)
+    spread(split_worker, actual_workers, actual_workers)
+    var next_level = List[Frame](capacity=2 * n_split)
+    for idx in range(n_split):
+        var frame = splitting[idx]
+        var width = frame.area.width()
+        var off = col_offsets[idx]
+        var width_plus = width + 1
+        var cut = best_cut(
+            forward_scores[off : off + width_plus],
+            forward_deletes[off : off + width_plus],
+            reverse_scores[off : off + width_plus],
+            reverse_deletes[off : off + width_plus],
+            width,
+            gaps,
+        )
+        var halves = frame.halves(cut)
+        next_level.append(halves[0])
+        next_level.append(halves[1])
     return next_level^
 
 
@@ -1180,14 +1272,15 @@ def _solve_leaves_parallel(
     alphabet_size: Int,
     gaps: AffineGapCosts,
     view: PathView,
-    threads: Int,
+    workers: Int,
 ):
-    """Solves all leaf frames in `leaves` across `threads`, scheduling largest leaves first."""
+    """Solves all leaf frames in `leaves` across `workers`, scheduling largest leaves first and reusing
+    per-worker scratch buffers."""
     var n_leaves = len(leaves)
     var order = _largest_first_indices[True](leaves)
     var leaf_ptr = leaves.unsafe_ptr()
     var order_ptr = order.unsafe_ptr()
-    var workers = min(threads, n_leaves)
+    var actual_workers = min(workers, n_leaves)
     var taken = Atomic[Int64](0)
 
     def leaf_worker(
@@ -1201,20 +1294,25 @@ def _solve_leaves_parallel(
         imm gaps,
         imm view,
         imm n_leaves,
-        imm workers,
+        imm actual_workers,
         imm leaf_ptr,
         imm order_ptr,
     }:
+        var scores = List[Int32]()
+        var deletes = List[Int32]()
+        var inserts = List[Int32]()
         var last = 0
         while True:
-            var share = next_share(taken, n_leaves, workers, last)
+            var share = next_share(taken, n_leaves, actual_workers, last)
             if share[0] >= n_leaves:
                 return
             for pos in range(share[0], share[1]):
                 var frame = leaf_ptr[unsafe_offset=order_ptr[unsafe_offset=pos]]
-                solve_outright(first, second, frame, substitutions, alphabet_size, gaps, view)
+                _solve_outright_into(
+                    first, second, frame, substitutions, alphabet_size, gaps, view, scores, deletes, inserts
+                )
 
-    spread(leaf_worker, workers, workers)
+    spread(leaf_worker, actual_workers, actual_workers)
 
 
 def linear_path(
@@ -1250,13 +1348,27 @@ def linear_path(
 
     if threads <= 1:
         var rolling = RollingBands(window.width())
+        var leaf_scores = List[Int32]()
+        var leaf_deletes = List[Int32]()
+        var leaf_inserts = List[Int32]()
         var pending: List[Frame] = [Frame(window, GapRun.OPENS, GapRun.OPENS)]
         while len(pending) > 0:
             var frame = pending.pop()
             if frame.area.height() == 0:
                 continue
             if frame.solved_outright(leaf_cells):
-                solve_outright(first, second, frame, substitutions, alphabet_size, gaps, view)
+                _solve_outright_into(
+                    first,
+                    second,
+                    frame,
+                    substitutions,
+                    alphabet_size,
+                    gaps,
+                    view,
+                    leaf_scores,
+                    leaf_deletes,
+                    leaf_inserts,
+                )
                 continue
             var halves = _split_frame(
                 first,
@@ -1300,7 +1412,8 @@ def linear_path(
         var n_split = len(splitting)
         if n_split == 0:
             break
-        if n_split == 1 and level_cells >= 65536:
+        var level_workers = min(threads, min(2 * n_split, max(level_cells // SPLIT_CELLS_PER_WORKER, 1)))
+        if n_split == 1 and level_cells >= PARALLEL_SPLIT_CELLS:
             var halves = _split_single_parallel(
                 first,
                 second,
@@ -1318,7 +1431,7 @@ def linear_path(
                 reverse_deletes,
             )
             level = [halves[0], halves[1]]
-        elif n_split >= 2 and level_cells >= 65536:
+        elif n_split >= 2 and level_cells >= PARALLEL_SPLIT_CELLS and level_workers >= 2:
             level = _split_level_parallel(
                 first,
                 second,
@@ -1330,7 +1443,11 @@ def linear_path(
                 reward,
                 substitution,
                 dearest,
-                threads,
+                level_workers,
+                forward_scores,
+                forward_deletes,
+                reverse_scores,
+                reverse_deletes,
             )
         else:
             # Small level: split serially to avoid thread launch overhead.
@@ -1363,11 +1480,26 @@ def linear_path(
     var leaf_work = 0
     for leaf in leaves:
         leaf_work += (leaf.area.height() + 1) * (leaf.area.width() + 1)
-    if n_leaves >= 2 and leaf_work >= 32768:
-        _solve_leaves_parallel(first, second, leaves, substitutions, alphabet_size, gaps, view, threads)
+    var leaf_workers = min(threads, min(n_leaves, max(leaf_work // LEAF_CELLS_PER_WORKER, 1)))
+    if n_leaves >= 2 and leaf_work >= PARALLEL_LEAF_CELLS and leaf_workers >= 2:
+        _solve_leaves_parallel(first, second, leaves, substitutions, alphabet_size, gaps, view, leaf_workers)
     else:
+        var leaf_scores = List[Int32]()
+        var leaf_deletes = List[Int32]()
+        var leaf_inserts = List[Int32]()
         for frame in leaves:
-            solve_outright(first, second, frame, substitutions, alphabet_size, gaps, view)
+            _solve_outright_into(
+                first,
+                second,
+                frame,
+                substitutions,
+                alphabet_size,
+                gaps,
+                view,
+                leaf_scores,
+                leaf_deletes,
+                leaf_inserts,
+            )
 
 
 # endregion Linear space

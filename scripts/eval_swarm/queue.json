@@ -363,6 +363,190 @@
         }
       ],
       "submitted_at": "2026-12-25T20:33:08+00:00"
+    },
+    {
+      "id": "r2-1",
+      "title": "Work-calibrated thread dispatch in lanes, batches, lane_local",
+      "category": "performance",
+      "pattern": "work-calibrated-thresholds",
+      "target_files": [
+        "karan/lanes.mojo",
+        "karan/batches.mojo",
+        "karan/lane_local.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w6-lanes-threads",
+      "created_at": "2026-12-25T20:52:46+00:00",
+      "updated_at": "2026-12-25T21:03:11+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T21:03:05+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10925.315 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9802.529 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 558.380 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 5059.119 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_long  [ 571.788 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 92.659 ] 7 tests run: 7 passed , 0 failed , 0 skipped \nok    test_seeded  [ 10.361 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nTotal wall time: 21s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Work-calibrated thread dispatch across karan/lanes.mojo, karan/batches.mojo, karan/lane_local.mojo plus O(n) descending-bucket widest_first, early int16-stage skip, and bounded _lane_share chunking in lane_stage. M5 Pro median-of-3 vs build/eval/r2_baseline.json: batch_unit_dist_20k_18t 2.234->0.993 ms (2.25x), batch_unit_dist_200k_1t 28.848->25.827 ms (1.12x), batch_unit_dist_200k_18t 10.747->6.373 ms (1.69x), batch_infix_aln_4k_18t 12.908->9.182 ms (1.41x), batch_affine_aln_20k_18t 5.822->5.809 ms (1.00x), batch_local_20k_18t 4.581->4.684 ms (0.98x), search_local_4k_18t 7.100->7.216 ms (0.98x), peak RSS 58.03->52.30 MB (-5.73 MB). test_alignment 106/106, test_determinism 8/8, test_redteam 7/7, and board.py verify r2-1 (full bash tests/run.sh) PASS with 0 warnings.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T21:03:11+00:00"
+    },
+    {
+      "id": "r2-2",
+      "title": "Work-calibrated thread dispatch in gotoh and scoring",
+      "category": "performance",
+      "pattern": "work-calibrated-thresholds",
+      "target_files": [
+        "karan/gotoh.mojo",
+        "karan/scoring.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w6-gotoh-scoring",
+      "created_at": "2026-12-25T20:52:46+00:00",
+      "updated_at": "2026-12-25T21:01:58+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T21:01:52+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 11911.054 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 10750.507 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 722.022 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 5769.005 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_long  [ 617.208 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 136.904 ] 7 tests run: 7 passed , 0 failed , 0 skipped \nok    test_seeded  [ 14.384 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nTotal wall time: 55s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Calibrated thread dispatch in gotoh.mojo and scoring.mojo plus skipped guaranteed-unused swept_score in global_on_host. gotoh.mojo: split _split_level_parallel into 2*n_split independent half-sweep tasks using reused O(M) cut buffers with largest-first atomic dispatch; added _solve_outright_into for scratch buffer reuse in serial and parallel leaf solves; added PARALLEL_SPLIT_CELLS=750k, SPLIT_CELLS_PER_WORKER=500k, PARALLEL_LEAF_CELLS=300k, LEAF_CELLS_PER_WORKER=150k. scoring.mojo: capped write_share, check_share, spell_share, and translate_share to max(min(workers, pairs // 4096), 1) while keeping full workers for lane_alignments and score_worker; skipped swept_score in global_on_host when unconditional band overhead (rows+cols+1)*24 + 16*(rows+2) > cells_bytes(stored_cells). Verified zero warnings via bash tests/run.sh (all suites pass; board verify r2-2 PASS). bench_suite.py vs r2_baseline.json (rounds=3): scoring_linear_8k_18t 19.730->5.565ms (3.55x), scoring_linear_8k_1t 24.054->13.492ms (1.78x), scoring_linear_3k_18t 2.573->1.334ms (1.93x), scoring_linear_3k_1t 2.895->2.174ms (1.33x), peak_rss_mb 58.03->52.44MB.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T21:01:58+00:00"
+    },
+    {
+      "id": "r2-3",
+      "title": "Bit-parallel Profile/Frontier reuse, InlineArray table, edit_search cleanup",
+      "category": "memory-perf",
+      "pattern": "workspace-reuse",
+      "target_files": [
+        "karan/bit_parallel.mojo",
+        "karan/edit_distance.mojo",
+        "karan/edit_search.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w6-bitpar-reuse",
+      "created_at": "2026-12-25T20:52:46+00:00",
+      "updated_at": "2026-12-25T21:03:35+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T21:03:28+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9839.736 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 8810.939 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 530.205 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 4710.198 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_long  [ 537.405 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 80.972 ] 7 tests run: 7 passed , 0 failed , 0 skipped \nok    test_seeded  [ 10.327 ] 9 tests run: 9 passed , 0 failed , 0 skipped \nTotal wall time: 14s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Reused Profile bit-plane capacity in build_planes (explicit zeroing of row accumulators, padding slices, column_symbols[0]); switched symbol_codes/recode_symbols lookup table from heap List[Int16] to stack Array[Int16, 256] (InlineArray was renamed to Array in Mojo 1.3.0, size_of=512); added default __init__, SIMD reset(columns, words, free_top), fill_horizontal to Frontier and stored reusable frontier inside EditSpace (passed to full_distance/swept_whole) and edit_search (passed through last_row_scores/banded_last_row); extracted LastRow, sweep_last_word, and scan_right_edge bringing banded_last_row from 156 to 117 LOC. Checked TODO.md:192 mid-round bound (score+max(rows_left,cols_left)): unsound as a lower bound for unit-cost infix/prefix (diagonal matches cost 0), and sound suffix upper bound score+(rows-row) did not improve unit_infix_30k_4k_1t so was omitted. Verified: 7/7 test suites (162/162, 0 warnings), test-wfa 10x305/305, board.py verify PASS; peak_rss_mb 52.05 vs 58.03 (-5.98 MB), edit_reuse_10k_50x 32.833 vs 32.970 ms, unit_global_10k_1t 0.153 vs 0.152 ms, unit_infix_30k_4k_1t 0.638 vs 0.614 ms.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T21:03:35+00:00"
+    },
+    {
+      "id": "r2-4",
+      "title": "SeededSpace reuse and single-pass O(1)-insert Fenwick rank compression",
+      "category": "memory-perf",
+      "pattern": "workspace-reuse",
+      "target_files": [
+        "karan/search_space.mojo",
+        "karan/seeded.mojo"
+      ],
+      "acceptance_cmds": [
+        "mojo test -I . -Werror tests/test_seeded.mojo"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:52:46+00:00",
+      "updated_at": "2026-12-25T20:52:46+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "r2-5",
+      "title": "LongAligner/ChainSpace reuse and InlineArray radix sort",
+      "category": "memory-perf",
+      "pattern": "workspace-reuse",
+      "target_files": [
+        "karan/chaining.mojo",
+        "karan/long_align.mojo",
+        "karan/long_fill.mojo"
+      ],
+      "acceptance_cmds": [
+        "mojo test -I . -Werror tests/test_long.mojo"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:52:46+00:00",
+      "updated_at": "2026-12-25T20:52:46+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "r2-6",
+      "title": "Decompose wavefront.advance, diagonal.grow_to, differences.run and audit memory",
+      "category": "architecture",
+      "pattern": "decompose-large-fn",
+      "target_files": [
+        "karan/wavefront.mojo",
+        "karan/diagonal.mojo",
+        "karan/differences.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:52:46+00:00",
+      "updated_at": "2026-12-25T20:52:46+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
+    },
+    {
+      "id": "r2-7",
+      "title": "Workspace-reuse torture tests and thread-threshold determinism tests",
+      "category": "validation",
+      "pattern": "adversarial-coverage",
+      "target_files": [
+        "tests/test_seeded.mojo",
+        "tests/test_redteam.mojo",
+        "tests/test_determinism.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-25T20:52:46+00:00",
+      "updated_at": "2026-12-25T20:52:46+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
     }
   ]
 }

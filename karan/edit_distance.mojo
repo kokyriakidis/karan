@@ -15,7 +15,7 @@ at a time.
 """
 
 from .band import band_doubling, band_start, retrace
-from .bit_parallel import FIRST_SENTINEL, full_distance, LEFT, Profile, SECOND_SENTINEL, Trail, UP
+from .bit_parallel import FIRST_SENTINEL, Frontier, full_distance, LEFT, Profile, SECOND_SENTINEL, Trail, UP
 from .diagonal import (
     SHORT_BAND_COLUMNS,
     full_matrix_steps,
@@ -97,6 +97,7 @@ struct EditSpace(Movable):
     and for an alignment, the fronts it traces back."""
 
     var profile: Profile
+    var frontier: Frontier
     var first_back: List[UInt8]
     var second_back: List[UInt8]
     var ahead: FrontPair
@@ -115,6 +116,7 @@ struct EditSpace(Movable):
     def __init__(out self):
         """Nothing profiled yet: the first pair does."""
         self.profile = Profile()
+        self.frontier = Frontier()
         self.first_back = List[UInt8]()
         self.second_back = List[UInt8]()
         self.ahead = FrontPair()
@@ -187,9 +189,9 @@ def edit_distance(
         return search.distance
     if short:
         comptime if PROBES:
-            return swept_whole(profile, space.tally, ENGINE_SHORT_FULL)
+            return swept_whole(profile, space.frontier, space.tally, ENGINE_SHORT_FULL)
         else:
-            return full_distance(profile)
+            return full_distance(profile, space.frontier)
     var probe = search
     var trusted = True
     started = space.tally.start()
@@ -208,16 +210,16 @@ def edit_distance(
         space.tally.set(ENGINE, ENGINE_BAND)
         return distance
     comptime if PROBES:
-        return swept_whole(profile, space.tally, ENGINE_WIDE_FULL)
+        return swept_whole(profile, space.frontier, space.tally, ENGINE_WIDE_FULL)
     else:
-        return full_distance(profile)
+        return full_distance(profile, space.frontier)
 
 
-def swept_whole[T: Tallying](mut profile: Profile, mut tally: T, engine: Int) -> Int:
+def swept_whole[T: Tallying](mut profile: Profile, mut frontier: Frontier, mut tally: T, engine: Int) -> Int:
     """`full_distance`, its time and cells tallied and `engine` named as what settled the pair, in a build with
     probes or a forced policy."""
     var started = tally.start()
-    var distance = full_distance(profile)
+    var distance = full_distance(profile, frontier)
     tally.since(FULL_NS, started)
     tally.set(ENGINE, engine)
     tally.set(FULL_WORD_COLUMNS, profile.columns * profile.words)
@@ -242,10 +244,10 @@ def forced_distance(
     if profile.columns == 0 or profile.rows == 0:
         return profile.columns + profile.rows
     comptime if FORCE_FULL:
-        return swept_whole(profile, space.tally, ENGINE_WIDE_FULL)
+        return swept_whole(profile, space.frontier, space.tally, ENGINE_WIDE_FULL)
     if profile.columns <= SHORT_BAND_COLUMNS:
         # The band of a short pair covers the matrix, so band doubling would hand it straight back.
-        return swept_whole(profile, space.tally, ENGINE_SHORT_FULL)
+        return swept_whole(profile, space.frontier, space.tally, ENGINE_SHORT_FULL)
     var search = projection(profile)
     var probe = search
     var trusted = True
@@ -256,7 +258,7 @@ def forced_distance(
     if distance >= 0:
         space.tally.set(ENGINE, ENGINE_BAND)
         return distance
-    return swept_whole(profile, space.tally, ENGINE_WIDE_FULL)
+    return swept_whole(profile, space.frontier, space.tally, ENGINE_WIDE_FULL)
 
 
 struct EditCigar(Copyable, Movable, Writable):

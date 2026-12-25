@@ -865,7 +865,7 @@ def symbol_codes(
     a time, a 10 kbp read with one `N` took five times as long to code as without.
     """
     comptime UNSEEN = Int16(-1)
-    var table = List[Int16](length=256, fill=UNSEEN)
+    var table = Array[Int16, 256](fill=UNSEEN)
     table[ord("A")] = 0
     table[ord("C")] = 1
     table[ord("G")] = 2
@@ -880,7 +880,7 @@ def symbol_codes(
 
 
 def recode_symbols(
-    text: ImmSpan[UInt8, _], mut codes: List[UInt8], mut table: List[Int16], mut next_code: Int
+    text: ImmSpan[UInt8, _], mut codes: List[UInt8], mut table: Array[Int16, 256], mut next_code: Int
 ) raises AlignmentError:
     """`symbol_codes` for one sequence, `table` and `next_code` carried from the one before."""
     comptime CHUNK = 16
@@ -1054,8 +1054,8 @@ struct Profile(Movable):
         var padded = self.columns + 2 * COLUMN_PADDING
         # Only the padding zeroed: every column between is written below, and zeroing the whole plane first
         # had cleared 1.6 MB a 100 kbp pair for nothing.
-        self.column_low = List[UInt64](unsafe_uninit_length=padded)
-        self.column_high = List[UInt64](unsafe_uninit_length=padded)
+        self.column_low.resize(unsafe_uninit_length=padded)
+        self.column_high.resize(unsafe_uninit_length=padded)
         for pad in range(COLUMN_PADDING):
             self.column_low[pad] = 0
             self.column_high[pad] = 0
@@ -1079,11 +1079,15 @@ struct Profile(Movable):
 
         comptime ONES = UInt64(0x0101010101010101)
         comptime GATHER = UInt64(0x0102040810204080)
-        self.row_low = List[UInt64](length=self.words, fill=0)
-        self.row_high = List[UInt64](length=self.words, fill=0)
+        self.row_low.resize(unsafe_uninit_length=self.words)
+        self.row_high.resize(unsafe_uninit_length=self.words)
         var row_codes = self.row_codes.unsafe_ptr()
         var row_low = self.row_low.unsafe_ptr()
         var row_high = self.row_high.unsafe_ptr()
+        for word in range(self.words):
+            row_low[unsafe_offset=word] = 0
+        for word in range(self.words):
+            row_high[unsafe_offset=word] = 0
         var row = 0
         while row + 8 <= self.rows:
             var eight = row_codes.unsafe_offset(row).unsafe_bitcast[UInt64]().unsafe_load()
@@ -1102,11 +1106,15 @@ struct Profile(Movable):
         # The codes' third bit, as the first two: whole-word masks per column, and per row stored
         # negated. The eight-at-a-time row packing above reads each byte's two low bits alone, so
         # codes from four up leave the first two planes exact.
-        self.column_extra = List[UInt64](length=padded, fill=0)
-        self.row_extra = List[UInt64](length=self.words, fill=0)
-        self.column_symbols = List[Int32](length=self.columns + 1, fill=0)
+        self.column_extra.resize(unsafe_uninit_length=padded)
+        self.row_extra.resize(unsafe_uninit_length=self.words)
+        self.column_symbols.resize(unsafe_uninit_length=self.columns + 1)
+        for pad in range(COLUMN_PADDING):
+            self.column_extra[pad] = 0
+            self.column_extra[padded - 1 - pad] = 0
         var extra = self.column_extra.unsafe_ptr().unsafe_offset(COLUMN_PADDING)
         var before = self.column_symbols.unsafe_ptr()
+        before[unsafe_offset=0] = 0
         column = 0
         while column + CHUNK <= self.columns:
             var symbols = (column_codes.unsafe_offset(column).unsafe_load[width=CHUNK]() >> 2) & 1
@@ -1126,6 +1134,8 @@ struct Profile(Movable):
             before[unsafe_offset=column + 1] = before[unsafe_offset=column] + Int32(symbol)
             column += 1
         var row_extra = self.row_extra.unsafe_ptr()
+        for word in range(self.words):
+            row_extra[unsafe_offset=word] = 0
         var seen = UInt64(0)
         row = 0
         while row + 8 <= self.rows:
@@ -1168,26 +1178,55 @@ struct Frontier(Movable):
     var vertical_plus: List[UInt64]
     var vertical_minus: List[UInt64]
 
+    def __init__(out self):
+        """Empty edges, nothing allocated: `reset` sizes and fills them for a sweep."""
+        self.horizontal_plus = List[UInt64]()
+        self.horizontal_minus = List[UInt64]()
+        self.vertical_plus = List[UInt64]()
+        self.vertical_minus = List[UInt64]()
+
     def __init__(out self, columns: Int, words: Int):
         """Both edges at the global borders: `columns` horizontal differences and `words` vertical words."""
-        self.horizontal_plus = List[UInt64](length=columns, fill=1)
-        self.horizontal_minus = List[UInt64](length=columns, fill=0)
-        self.vertical_plus = List[UInt64](length=words, fill=ALL_ONES)
-        self.vertical_minus = List[UInt64](length=words, fill=0)
+        self = Self()
+        self.reset(columns, words)
 
-    def restart_horizontal(mut self, count: Int):
-        """The first `count` horizontal differences back to the border's `+1`, a vector at a time."""
+    def reset(mut self, columns: Int, words: Int, free_top: Bool = False):
+        """Sizes both edges and resets them to the borders, reusing existing capacity.
+        With `free_top`, the top row's horizontal differences start at `0` instead of `+1`."""
+        self.horizontal_plus.resize(unsafe_uninit_length=columns)
+        self.horizontal_minus.resize(unsafe_uninit_length=columns)
+        self.vertical_plus.resize(unsafe_uninit_length=words)
+        self.vertical_minus.resize(unsafe_uninit_length=words)
+        self.fill_horizontal(columns, UInt64(0) if free_top else UInt64(1))
+        var v_plus = self.vertical_plus.unsafe_ptr()
+        var v_minus = self.vertical_minus.unsafe_ptr()
+        var index = 0
+        while index + LANES <= words:
+            v_plus.unsafe_offset(index).unsafe_store(Words(ALL_ONES))
+            v_minus.unsafe_offset(index).unsafe_store(Words(0))
+            index += LANES
+        while index < words:
+            v_plus[unsafe_offset=index] = ALL_ONES
+            v_minus[unsafe_offset=index] = 0
+            index += 1
+
+    def fill_horizontal(mut self, count: Int, plus_value: UInt64):
+        """Sets the first `count` horizontal differences to `(plus_value, 0)`, a vector at a time."""
         var plus = self.horizontal_plus.unsafe_ptr()
         var minus = self.horizontal_minus.unsafe_ptr()
         var index = 0
         while index + LANES <= count:
-            plus.unsafe_offset(index).unsafe_store(Words(1))
+            plus.unsafe_offset(index).unsafe_store(Words(plus_value))
             minus.unsafe_offset(index).unsafe_store(Words(0))
             index += LANES
         while index < count:
-            plus[unsafe_offset=index] = 1
+            plus[unsafe_offset=index] = plus_value
             minus[unsafe_offset=index] = 0
             index += 1
+
+    def restart_horizontal(mut self, count: Int):
+        """The first `count` horizontal differences back to the border's `+1`, a vector at a time."""
+        self.fill_horizontal(count, 1)
 
     def sweep(mut self, mut profile: Profile) -> Sweep:
         """Pointers into both, valid while both outlive the sweep."""
@@ -1226,8 +1265,14 @@ struct Frontier(Movable):
 
 def full_distance(mut profile: Profile) -> Int:
     """The whole matrix."""
+    var frontier = Frontier()
+    return full_distance(profile, frontier)
+
+
+def full_distance(mut profile: Profile, mut frontier: Frontier) -> Int:
+    """The whole matrix, reusing `frontier`'s edge buffers."""
     profile.build_planes()
-    var frontier = Frontier(profile.columns, profile.words)
+    frontier.reset(profile.columns, profile.words)
     var sweep = frontier.sweep(profile)
     sweep.words(profile.symbols(0, profile.columns), 0, profile.words, 0, profile.columns)
 

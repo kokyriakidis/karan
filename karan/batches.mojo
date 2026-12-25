@@ -37,9 +37,9 @@ def longest_first[R: Texts, Q: Texts](pairs: Int, references: R, queries: Q, wor
     counts its stretch of the batch's classes and then places its stretch's pairs: on one thread the
     order of short reads took as long as a fifteenth of the work ten threads did on them."""
     comptime CLASSES = 8 * 62
-    # A stretch holds at least as many pairs as there are classes, so summing its counts costs no more
-    # than counting them did.
-    var stretches = max(min(short_workers(workers), pairs // CLASSES), 1)
+    comptime ORDER_PAIRS_PER_WORKER = 32_768
+    # Keep small/medium batches on one stretch to avoid multi-barrier pthread overhead and extra histograms.
+    var stretches = max(min(short_workers(workers), pairs // ORDER_PAIRS_PER_WORKER), 1)
     var classes = List[Int](capacity=pairs)
     classes.resize(unsafe_uninit_length=pairs)
     var order = List[Int](capacity=pairs)
@@ -69,7 +69,10 @@ def longest_first[R: Texts, Q: Texts](pairs: Int, references: R, queries: Q, wor
             order_ptr[unsafe_offset=next[unsafe_offset=found]] = index
             next[unsafe_offset=found] += 1
 
-    spread(count, stretches, stretches)
+    if stretches == 1:
+        count(0)
+    else:
+        spread(count, stretches, stretches)
     # Each stretch's first place in each class: the classes in turn, each stretch's pairs in turn.
     var placed = 0
     for found in range(CLASSES):
@@ -77,7 +80,10 @@ def longest_first[R: Texts, Q: Texts](pairs: Int, references: R, queries: Q, wor
             var counted = starts[stretch * CLASSES + found]
             starts[stretch * CLASSES + found] = placed
             placed += counted
-    spread(place, stretches, stretches)
+    if stretches == 1:
+        place(0)
+    else:
+        spread(place, stretches, stretches)
     return order^
 
 

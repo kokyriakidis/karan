@@ -305,7 +305,7 @@ struct PairTape(Movable):
         var tape = codes.unsafe_ptr()
         var places = starts.unsafe_ptr()
         var flags = unknown.unsafe_ptr()
-        var shares = max(min(short_workers(threads), pairs), 1)
+        var shares = max(min(short_workers(threads), pairs // 4096), 1)
 
         def write_share(
             share: Int,
@@ -447,6 +447,10 @@ def global_on_host(
         var certified = certified_alignment(first, second, lookup, scoring, stored_cells)
         if certified:
             return certified.take()
+        # Both whole-band and stretched-band layouts carry this fixed overhead regardless of band width.
+        var min_overhead = (len(first) + len(second) + 1) * 24 + 16 * (len(first) + 2)
+        if min_overhead > cells_bytes(stored_cells):
+            return linear_global(first, second, scoring, threads)
         best = swept_score[AlignmentMode.GLOBAL](first, second, scoring)
     var band = optimal_band(len(first), len(second), lookup.best, scoring.gaps, best)
     var width = min(band[1], len(second)) - max(band[0], -len(first)) + 1
@@ -949,7 +953,7 @@ def unknown_letters(firsts: List[String], seconds: List[String], alphabet: Strin
     """Which pairs hold a letter outside `alphabet`, checked over `threads` threads (see `short_workers`). The
     lanes skip those, for their own calls to raise as they do."""
     var pairs = len(firsts)
-    var workers = short_workers(threads)
+    var workers = max(min(short_workers(threads), pairs // 4096), 1)
     var codes_by_byte = code_table(alphabet)
     var refused = List[Bool](length=pairs, fill=False)
     var flags = refused.unsafe_ptr()
@@ -1055,6 +1059,7 @@ def laned_alignments(
     var settled_ptr = settled.unsafe_ptr()
     var cost_ptr = costs.unsafe_ptr()
     var path_ptr = paths.unsafe_ptr()
+    var spell_workers = max(min(workers, pairs // 4096), 1)
 
     def spell_share(
         share: Int,
@@ -1064,7 +1069,7 @@ def laned_alignments(
         imm found,
         imm eqx,
         imm pairs,
-        imm workers,
+        imm spell_workers,
         imm budget,
         imm settled_ptr,
         imm cost_ptr,
@@ -1073,7 +1078,7 @@ def laned_alignments(
     }:
         """Spells the CIGAR of each pair of share `share` the lanes traced, and unsettles any the searches
         could have split."""
-        for index in range(pairs * share // workers, pairs * (share + 1) // workers):
+        for index in range(pairs * share // spell_workers, pairs * (share + 1) // spell_workers):
             if not settled_ptr[unsafe_offset=index]:
                 continue
             var cost = cost_ptr[unsafe_offset=index].value()
@@ -1089,7 +1094,7 @@ def laned_alignments(
             var cigar = cigar_of(firsts[index], seconds[index], moves^, cost, found, eqx)
             alignments_out[unsafe_offset=index] = Alignment(-score, score, cigar^, 0, columns, 0, rows)
 
-    spread(spell_share, workers, workers)
+    spread(spell_share, spell_workers, spell_workers)
     return settled^
 
 
@@ -1142,8 +1147,8 @@ struct CodedBatch(Movable):
     @staticmethod
     def of(firsts: List[String], seconds: List[String], alphabet: String, threads: Int) -> Self:
         """Every pair in `alphabet`'s codes, translated over `threads` threads (see `short_workers`)."""
-        var workers = short_workers(threads)
         var pairs = len(firsts)
+        var workers = max(min(short_workers(threads), pairs // 4096), 1)
         var starts = List[Int](capacity=2 * pairs + 1)
         var total = 0
         for text in firsts:

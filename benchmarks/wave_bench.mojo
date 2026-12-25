@@ -8,10 +8,13 @@ from karan import (
     Placement,
     Scoring,
     Seed,
+    LongAligner,
+    LongPreset,
     align,
     alignments,
     distance,
     distances,
+    scores,
     search,
 )
 from karan.gotoh import AffineGapCosts
@@ -34,6 +37,40 @@ def make_dna_bytes(length: Int, seed_val: UInt64) -> List[UInt8]:
     for _ in range(length):
         state = state * 6364136223846793005 + 1442695040888963407
         out.append(LETTERS.as_bytes()[Int(state >> 62)])
+    return out^
+
+
+
+
+def make_nt4_bytes(length: Int, seed_val: UInt64) -> List[UInt8]:
+    var out = List[UInt8](capacity=length)
+    var state = seed_val
+    for _ in range(length):
+        state = state * 6364136223846793005 + 1442695040888963407
+        out.append(UInt8(state >> 62))
+    return out^
+
+
+def mutate_nt4_bytes(src: List[UInt8], start: Int, length: Int, every: Int, seed_val: UInt64) -> List[UInt8]:
+    var out = List[UInt8](capacity=length)
+    var state = seed_val
+    for i in range(length):
+        var b = src[start + i]
+        if every > 0 and i % every == every // 2:
+            state = state * 6364136223846793005 + 1442695040888963407
+            var alt = UInt8((state >> 2) & 3)
+            out.append(alt if alt != b else UInt8(((state >> 2) + 1) & 3))
+        else:
+            out.append(b)
+    return out^
+
+
+def rc_nt4_bytes(src: List[UInt8]) -> List[UInt8]:
+    var n = len(src)
+    var out = List[UInt8](capacity=n)
+    for i in range(n - 1, -1, -1):
+        var c = src[i]
+        out.append(3 - c if c < 4 else 4)
     return out^
 
 
@@ -191,3 +228,106 @@ def main() raises:
     var sd = aligner.align_seeded(Span(ref_b), Span(qry_b), Span(seeds), Costs.two_piece(6, 6, 2, 24, 1), Mode.GLOBAL)
     t1 = perf_counter_ns()
     emit("seeded_global_1mb_1t", Float64(t1 - t0) * 1e-6, sd.value().cost if sd else -1)
+
+    # 7. Seeded workspace reuse (10x on 1 Mb SV pair)
+    t0 = perf_counter_ns()
+    var sd_sink = 0
+    for _ in range(10):
+        var sd_r = aligner.align_seeded(Span(ref_b), Span(qry_b), Span(seeds), Costs.two_piece(6, 6, 2, 24, 1), Mode.GLOBAL)
+        sd_sink += sd_r.value().cost if sd_r else -1
+    t1 = perf_counter_ns()
+    emit("seeded_reuse_1mb_10x", Float64(t1 - t0) * 1e-6, sd_sink)
+
+    # 8. EditSpace (Profile + Frontier) reuse (50x alternating DNA & extended 10 kbp)
+    var u_ref_ext = make_dna(10_000, 1111)
+    var u_qry_ext = mutate_dna(u_ref_ext, 25, 2222)
+    var u_ref_n_b = make_dna_bytes(10_000, 1111)
+    var u_qry_n_b = make_dna_bytes(10_000, 2222)
+    u_ref_n_b[500] = UInt8(ord("N"))
+    u_qry_n_b[700] = UInt8(ord("N"))
+    var u_ref_n = String(unsafe_from_utf8=u_ref_n_b)
+    var u_qry_n = String(unsafe_from_utf8=u_qry_n_b)
+    var edit_al = Aligner(warm=False)
+    t0 = perf_counter_ns()
+    var e_sink = 0
+    for it in range(50):
+        if (it & 1) == 0:
+            e_sink += edit_al.distance(u_ref_ext, u_qry_ext)
+        else:
+            e_sink += edit_al.distance(u_ref_n, u_qry_n)
+    t1 = perf_counter_ns()
+    emit("edit_reuse_10k_50x", Float64(t1 - t0) * 1e-6, e_sink)
+
+    # 9. Large scoring linear_path (8 kbp) 1T vs 18T
+    var sc_r8 = make_dna(8_000, 7777)
+    var sc_q8 = mutate_dna(sc_r8, 14, 8888)
+    t0 = perf_counter_ns()
+    var lin8_1 = align(sc_r8, sc_q8, scoring, Mode.GLOBAL, placement=Placement.on_cpu(1), max_memory=1024)
+    t1 = perf_counter_ns()
+    emit("scoring_linear_8k_1t", Float64(t1 - t0) * 1e-6, lin8_1.score)
+
+    t0 = perf_counter_ns()
+    var lin8_18 = align(sc_r8, sc_q8, scoring, Mode.GLOBAL, placement=Placement.on_cpu(18), max_memory=1024)
+    t1 = perf_counter_ns()
+    emit("scoring_linear_8k_18t", Float64(t1 - t0) * 1e-6, lin8_18.score)
+
+    # 10. Local scores batch (20k x 150 bp) 1T vs 18T
+    var sc_dna = Scoring.dna()
+    t0 = perf_counter_ns()
+    var bl1 = scores(s_refs, s_qrys, sc_dna, Mode.local(), placement=Placement.on_cpu(1))
+    t1 = perf_counter_ns()
+    emit("batch_local_20k_1t", Float64(t1 - t0) * 1e-6, bl1[0])
+
+    t0 = perf_counter_ns()
+    var bl18 = scores(s_refs, s_qrys, sc_dna, Mode.local(), placement=Placement.on_cpu(18))
+    t1 = perf_counter_ns()
+    emit("batch_local_20k_18t", Float64(t1 - t0) * 1e-6, bl18[0])
+
+    # 11. LongAligner batch (36 x 10 kbp, forward & reverse) 1T vs 18T
+    var la_ref = make_nt4_bytes(100_000, 31415)
+    var la_qrys = List[List[UInt8]](capacity=36)
+    var la_seeds = List[List[Seed]](capacity=36)
+    for qi in range(36):
+        var rstart = (qi * 2_000) % 85_000
+        var qfwd = mutate_nt4_bytes(la_ref, rstart, 10_000, 40, UInt64(40_000 + qi))
+        var is_rc = (qi & 1) == 1
+        var s_list = List[Seed](capacity=200)
+        for pos in range(0, 10_000 - 15, 50):
+            var ok = True
+            for k in range(15):
+                if qfwd[pos + k] != la_ref[rstart + pos + k]:
+                    ok = False
+                    break
+            if ok:
+                var qpos = (10_000 - pos - 15) if is_rc else pos
+                s_list.append(Seed(rstart + pos, qpos, 15, is_rc, False))
+        la_qrys.append(rc_nt4_bytes(qfwd) if is_rc else qfwd^)
+        la_seeds.append(s_list^)
+    var preset = LongPreset.map_ont()
+    t0 = perf_counter_ns()
+    var la1 = LongAligner.align_batch(Span(la_ref), la_qrys, la_seeds, preset, threads=1)
+    t1 = perf_counter_ns()
+    emit("long_align_batch_1t", Float64(t1 - t0) * 1e-6, len(la1[0]))
+
+    t0 = perf_counter_ns()
+    var la18 = LongAligner.align_batch(Span(la_ref), la_qrys, la_seeds, preset, threads=18)
+    t1 = perf_counter_ns()
+    emit("long_align_batch_18t", Float64(t1 - t0) * 1e-6, len(la18[0]))
+
+    # 12. Large short-read batch (200k x 150 bp) 1T vs 18T
+    comptime N_LARGE = 200_000
+    var l_refs = List[String](capacity=N_LARGE)
+    var l_qrys = List[String](capacity=N_LARGE)
+    for i in range(N_LARGE):
+        var idx = i % N_SHORT
+        l_refs.append(s_refs[idx])
+        l_qrys.append(s_qrys[idx])
+    t0 = perf_counter_ns()
+    var bd200_1 = distances(l_refs, l_qrys, Costs.edit(), Mode.GLOBAL, threads=1)
+    t1 = perf_counter_ns()
+    emit("batch_unit_dist_200k_1t", Float64(t1 - t0) * 1e-6, bd200_1[0].value())
+
+    t0 = perf_counter_ns()
+    var bd200_18 = distances(l_refs, l_qrys, Costs.edit(), Mode.GLOBAL, threads=18)
+    t1 = perf_counter_ns()
+    emit("batch_unit_dist_200k_18t", Float64(t1 - t0) * 1e-6, bd200_18[0].value())

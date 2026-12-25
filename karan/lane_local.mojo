@@ -168,16 +168,23 @@ def local_stage[
     # first so similar row lengths pack into the same SIMD groups AND the heaviest groups run first.
     var eligible = List[Int](capacity=pairs)
     var hit_pos = max(costs.hit, 0)
+    var total_cells: Int64 = 0
     for index in range(pairs):
-        if not settled[unsafe_offset=index] and hit_pos * min(references.length(index), queries.length(index)) < LIMIT:
-            eligible.append(index)
+        if not settled[unsafe_offset=index]:
+            var rlen = references.length(index)
+            var qlen = queries.length(index)
+            if hit_pos * min(rlen, qlen) < LIMIT:
+                eligible.append(index)
+                total_cells += Int64(rlen) * Int64(qlen)
     var held_pairs = len(eligible)
     if held_pairs == 0:
         return 0
+    comptime LOCAL_ORDER_PAIRS_PER_WORKER = 32_768
+    comptime LOCAL_CELLS_PER_WORKER: Int64 = 16_000_000
     var order = List[Int](capacity=held_pairs)
     if held_pairs > 2048 and workers > 1:
         comptime CLASSES = 8 * 62
-        var stretches = max(min(short_workers(workers), held_pairs // CLASSES), 1)
+        var stretches = max(min(short_workers(workers), held_pairs // LOCAL_ORDER_PAIRS_PER_WORKER), 1)
         var classes = List[Int](unsafe_uninit_length=held_pairs)
         order.resize(unsafe_uninit_length=held_pairs)
         var starts = List[Int](length=stretches * CLASSES, fill=0)
@@ -206,14 +213,20 @@ def local_stage[
                 order_out_ptr[unsafe_offset=next[unsafe_offset=found]] = eligible_ptr[unsafe_offset=slot]
                 next[unsafe_offset=found] += 1
 
-        spread(count_rows, stretches, stretches)
+        if stretches == 1:
+            count_rows(0)
+        else:
+            spread(count_rows, stretches, stretches)
         var placed = 0
         for found in range(CLASSES):
             for stretch in range(stretches):
                 var counted = starts[stretch * CLASSES + found]
                 starts[stretch * CLASSES + found] = placed
                 placed += counted
-        spread(place_rows, stretches, stretches)
+        if stretches == 1:
+            place_rows(0)
+        else:
+            spread(place_rows, stretches, stretches)
     else:
         comptime MAX_R = (1 << 30) - 1
         var keys = List[Int](capacity=held_pairs)
@@ -226,7 +239,8 @@ def local_stage[
     var order_ptr = order.unsafe_ptr()
     var groups = ceildiv(held_pairs, WIDTH)
     var taken = Atomic[Int64](0)
-    var group_workers = min(short_workers(workers), groups)
+    var cell_workers = Int(total_cells // LOCAL_CELLS_PER_WORKER)
+    var group_workers = max(min(short_workers(workers), min(groups, cell_workers)), 1)
     var skipped_by_worker = List[Int](length=group_workers, fill=0)
     var skipped_ptr = skipped_by_worker.unsafe_ptr()
 
@@ -284,7 +298,10 @@ def local_stage[
                     scores_out[unsafe_offset=member] = Int32(best[lane])
                     settled[unsafe_offset=member] = True
 
-    spread(sweep, group_workers, group_workers)
+    if group_workers == 1:
+        sweep(0)
+    else:
+        spread(sweep, group_workers, group_workers)
     var skipped = 0
     for worker in range(group_workers):
         skipped += skipped_by_worker[worker]

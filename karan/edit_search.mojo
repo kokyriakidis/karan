@@ -9,7 +9,7 @@ from std.math import ceildiv
 
 from .band import check_margin, checkpoints_passed
 from .cigar import reversed_list
-from .bit_parallel import ALL_ONES, BAND_COLUMNS, Frontier, Profile, WORD_BITS, word_value
+from .bit_parallel import ALL_ONES, BAND_COLUMNS, Frontier, Profile, Sweep, WORD_BITS, word_value
 from .diagonal import PROBE_MARGIN
 from .errors import AlignmentError
 from .modes import Ties
@@ -41,6 +41,16 @@ def last_row_scores[
     or the bound covers every row and the band the whole matrix. `first_bound` is the first guess,
     the distance itself when a caller already knows it.
     """
+    var frontier = Frontier()
+    return last_row_scores[free_start](profile, frontier, latest, first_bound)
+
+
+def last_row_scores[
+    free_start: Bool
+](mut profile: Profile, mut frontier: Frontier, latest: Bool = False, first_bound: Int = SEARCH_START) -> Tuple[
+    Int, Int
+]:
+    """`last_row_scores`, reusing `frontier`'s edge buffers across retries and calls."""
     if profile.rows == 0:
         # The last row is the top: free, every column scoring nothing, or the border, the first alone.
         return (0, profile.columns if free_start and latest else 0)
@@ -50,7 +60,7 @@ def last_row_scores[
     profile.build_planes()
     var bound = max(first_bound, 1)
     while True:
-        var found = banded_last_row[free_start](profile, bound, latest)
+        var found = banded_last_row[free_start](profile, frontier, bound, latest)
         if found[0] <= bound or bound >= profile.rows:
             return (found[0], found[1])
         # A try a checkpoint gave up on aims past the distance its climb projected, as the global
@@ -62,7 +72,93 @@ def last_row_scores[
         bound = next_bound
 
 
-def banded_last_row[free_start: Bool](mut profile: Profile, bound: Int, latest: Bool = False) -> Tuple[Int, Int, Int]:
+@fieldwise_init
+struct LastRow(ImplicitlyCopyable, TrivialRegisterPassable):
+    """Hoisted masks and tie settings for stepping the pattern's last word."""
+
+    var last: Int
+    var row_low: UInt64
+    var row_high: UInt64
+    var row_extra: UInt64
+    var bit: UInt64
+    var extended: Bool
+    var latest: Bool
+
+    def __init__(out self, sweep: Sweep, last: Int, rows: Int, extended: Bool, latest: Bool):
+        self.last = last
+        self.row_low = sweep.row_low[unsafe_offset=last]
+        self.row_high = sweep.row_high[unsafe_offset=last]
+        self.row_extra = sweep.row_extra[unsafe_offset=last] if extended else UInt64(0)
+        self.bit = UInt64((rows - 1) % WORD_BITS)
+        self.extended = extended
+        self.latest = latest
+
+
+@always_inline
+def sweep_last_word(
+    sweep: Sweep,
+    last_row: LastRow,
+    first_column: Int,
+    end_column: Int,
+    mut score: Int,
+    mut best: Int,
+    mut best_column: Int,
+):
+    """Advances the pattern's last word across columns `[first_column, end_column)` with Hyyrö's block
+    step, updating `score`, `best` and `best_column` at the pattern's last row bit."""
+    var last = last_row.last
+    var vertical_plus = sweep.vertical_plus[unsafe_offset=last]
+    var vertical_minus = sweep.vertical_minus[unsafe_offset=last]
+    for column in range(first_column, end_column):
+        var matches = (sweep.column_low[unsafe_offset=column] ^ last_row.row_low) & (
+            sweep.column_high[unsafe_offset=column] ^ last_row.row_high
+        )
+        if last_row.extended:
+            matches &= sweep.column_extra[unsafe_offset=column] ^ last_row.row_extra
+        var incoming_plus = sweep.horizontal_plus[unsafe_offset=column]
+        var incoming_minus = sweep.horizontal_minus[unsafe_offset=column]
+        var crossing = matches | vertical_minus
+        # Myers' step takes no `-1` entering from above; Hyyrö folds one in as a match at the top.
+        if incoming_minus != 0:
+            matches |= 1
+        var horizontal = (((matches & vertical_plus) + vertical_plus) ^ vertical_plus) | matches
+        var plus = vertical_minus | ~(horizontal | vertical_plus)
+        var minus = vertical_plus & horizontal
+        score += Int((plus >> last_row.bit) & 1) - Int((minus >> last_row.bit) & 1)
+        if score < best or (last_row.latest and score == best):
+            best = score
+            best_column = column + 1
+        plus = (plus << 1) | incoming_plus
+        minus = (minus << 1) | incoming_minus
+        vertical_plus = minus | ~(crossing | plus)
+        vertical_minus = plus & crossing
+    sweep.vertical_plus[unsafe_offset=last] = vertical_plus
+    sweep.vertical_minus[unsafe_offset=last] = vertical_minus
+
+
+@always_inline
+def scan_right_edge(
+    frontier: Frontier, top: Int, end_word: Int, rows: Int, start_score: Int, tight: Int
+) -> Tuple[Int, Int]:
+    """Walks words `[top, end_word)` down a tile's right edge from `start_score`, returning `(least, reach)`:
+    a lower bound on the minimum score down the edge and the deepest row whose word may hold a score
+    within `tight`."""
+    var running = start_score
+    var least = running
+    var reach = 0
+    for word in range(top, end_word):
+        var word_top = running
+        running += word_value(frontier.vertical_plus[word], frontier.vertical_minus[word])
+        var word_least = (word_top + running - WORD_BITS) // 2
+        least = min(least, max(word_least, 0))
+        if word_least <= tight:
+            reach = min((word + 1) * WORD_BITS, rows)
+    return (least, reach)
+
+
+def banded_last_row[
+    free_start: Bool
+](mut profile: Profile, mut frontier: Frontier, bound: Int, latest: Bool = False) -> Tuple[Int, Int, Int]:
     """`last_row_scores` swept only where a score within `bound` can still lie, Ukkonen's cutoff: its
     least score and first column, or with `latest` its last, when that score is within the bound, else
     some score above it; and -1, or the distance a checkpoint projected when it gave the try up.
@@ -92,15 +188,9 @@ def banded_last_row[free_start: Bool](mut profile: Profile, bound: Int, latest: 
     var rows = profile.rows
     var words = profile.words
     var last = words - 1
-    var frontier = Frontier(columns, words)
-    comptime if free_start:
-        for column in range(columns):
-            frontier.horizontal_plus[column] = 0
+    frontier.reset(columns, words, free_top=free_start)
     var sweep = frontier.sweep(profile)
-    var bit = UInt64((rows - 1) % WORD_BITS)
-    var row_low = sweep.row_low[unsafe_offset=last]
-    var row_high = sweep.row_high[unsafe_offset=last]
-    var row_extra = sweep.row_extra[unsafe_offset=last] if profile.extended else UInt64(0)
+    var last_row = LastRow(sweep, last, rows, profile.extended, latest)
     # The pattern's last row scores `rows` at the first column, before any of the text.
     var score = rows
     var best = score
@@ -152,33 +242,7 @@ def banded_last_row[free_start: Bool](mut profile: Profile, bound: Int, latest: 
         if fast_end > top:
             sweep.words(profile.symbols(first_column, end_column), top, fast_end, first_column, end_column)
         if end_word == words:
-            var vertical_plus = frontier.vertical_plus[last]
-            var vertical_minus = frontier.vertical_minus[last]
-            for column in range(first_column, end_column):
-                var matches = (sweep.column_low[unsafe_offset=column] ^ row_low) & (
-                    sweep.column_high[unsafe_offset=column] ^ row_high
-                )
-                if profile.extended:
-                    matches &= sweep.column_extra[unsafe_offset=column] ^ row_extra
-                var incoming_plus = frontier.horizontal_plus[column]
-                var incoming_minus = frontier.horizontal_minus[column]
-                var crossing = matches | vertical_minus
-                # Myers' step takes no `-1` entering from above; Hyyrö folds one in as a match at the top.
-                if incoming_minus != 0:
-                    matches |= 1
-                var horizontal = (((matches & vertical_plus) + vertical_plus) ^ vertical_plus) | matches
-                var plus = vertical_minus | ~(horizontal | vertical_plus)
-                var minus = vertical_plus & horizontal
-                score += Int((plus >> bit) & 1) - Int((minus >> bit) & 1)
-                if score < best or (latest and score == best):
-                    best = score
-                    best_column = column + 1
-                plus = (plus << 1) | incoming_plus
-                minus = (minus << 1) | incoming_minus
-                vertical_plus = minus | ~(crossing | plus)
-                vertical_minus = plus & crossing
-            frontier.vertical_plus[last] = vertical_plus
-            frontier.vertical_minus[last] = vertical_minus
+            sweep_last_word(sweep, last_row, first_column, end_column, score, best, best_column)
         # Down the right edge, each word's top and bottom scores bound its least, the rows a step
         # apart: at least `(top + bottom - 64) / 2`. The band reaches the last word that may hold
         # a score within the bound.
@@ -186,19 +250,12 @@ def banded_last_row[free_start: Bool](mut profile: Profile, bound: Int, latest: 
         if top == 0:
             anchor = first_column
         anchor += end_column - first_column
-        var running = anchor if not free_start else 0
-        var least = running
         # Tighten dynamically once a match within `bound` is found: keeping cells <= min(bound, best)
         # still preserves every optimal alignment (including rightmost ties when `latest` is True).
         var tight = min(bound, best)
-        reach = 0
-        for word in range(top, end_word):
-            var word_top = running
-            running += word_value(frontier.vertical_plus[word], frontier.vertical_minus[word])
-            var word_least = (word_top + running - WORD_BITS) // 2
-            least = min(least, max(word_least, 0))
-            if word_least <= tight:
-                reach = min((word + 1) * WORD_BITS, rows)
+        var edge = scan_right_edge(frontier, top, end_word, rows, anchor if not free_start else 0, tight)
+        var least = edge[0]
+        reach = edge[1]
         deepest = max(deepest, reach)
         comptime if not free_start:
             # Nothing on the right edge within the bound: every later cell is reached across it, so none
@@ -234,25 +291,26 @@ def edit_search(
     rather than a genome.
     """
     var length = len(text)
+    var frontier = Frontier()
     if ties == Ties.RIGHT and not prefix:
         # The first start: the last end of both reversed, then the first end from that start.
         var text_back = reversed_list(text)
         var pattern_back = reversed_list(pattern)
         var backward = Profile(Span(text_back), Span(pattern_back))
-        var found = last_row_scores[True](backward, True)
+        var found = last_row_scores[True](backward, frontier, True)
         var start = length - found[1]
         var forward = Profile(text[start:], pattern)
-        var end_found = last_row_scores[False](forward, first_bound=found[0])
+        var end_found = last_row_scores[False](forward, frontier, first_bound=found[0])
         return EditHit(found[0], start, start + end_found[1])
     var forward = Profile(text, pattern)
     var latest = ties == Ties.LEFT
     if prefix:
-        var found = last_row_scores[False](forward, latest)
+        var found = last_row_scores[False](forward, frontier, latest)
         return EditHit(found[0], 0, found[1])
-    var found = last_row_scores[True](forward, True)
+    var found = last_row_scores[True](forward, frontier, True)
     var end = found[1]
     var text_back = reversed_list(text[0:end])
     var pattern_back = reversed_list(pattern)
     var backward = Profile(Span(text_back), Span(pattern_back))
-    var start_found = last_row_scores[False](backward, first_bound=found[0])
+    var start_found = last_row_scores[False](backward, frontier, first_bound=found[0])
     return EditHit(found[0], end - start_found[1], end)
