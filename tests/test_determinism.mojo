@@ -1195,6 +1195,209 @@ def test_device_edit_distances_tier_parity() raises:
         assert_equal(gpu_hl[i], cpu_hl[i], String("highlevel_mixed_tier i=", i))
 
 
+def test_ksw2_ties_batch_thread_determinism() raises:
+    """1T vs 4T vs 18T determinism for batched `alignments(..., ties=Ties.KSW2)` in GLOBAL and INFIX
+    across 1-piece, 2-piece (normal & swapped), and asymmetric costs with near/over-saturation pairs."""
+    var state: UInt64 = 0xA5A5F0F012345678
+    var refs = List[String]()
+    var qs = List[String]()
+    var edges = [
+        ("", ""),
+        ("A", ""),
+        ("", "C"),
+        ("A", "A"),
+        ("A", "C"),
+        ("AAAA", "AAAAAA"),
+        ("ACGACGACG", "CGACGACGA"),
+    ]
+    for e in edges:
+        refs.append(String(e[0]))
+        qs.append(String(e[1]))
+    while len(refs) < 168:
+        var idx = len(refs)
+        var n = 8 + (idx * 17) % 380
+        var r = make_dna(n, state)
+        var q = make_dna(max(1, n - (idx % 7)), state) if idx % 6 == 0 else mutate_dna(
+            r, 1 + (idx % 12), idx % 5, state
+        )
+        if idx % 5 == 0:
+            refs.append(String("TTTTTT", r, "GGGGGG"))
+            qs.append(q)
+        elif idx % 4 == 0:
+            var h = "A" * (16 + (idx % 64))
+            refs.append(h)
+            qs.append("A" * (16 + ((idx + 3) % 64)))
+        else:
+            refs.append(r)
+            qs.append(q)
+
+    var models = List[Costs]()
+    var model_names = List[String]()
+    models.append(Costs.edit())
+    model_names.append("edit")
+    models.append(Costs.affine(4, 6, 2))
+    model_names.append("affine")
+    models.append(Costs.affine(1, 6, 2))
+    model_names.append("affine_sat")
+    models.append(Costs.two_piece(4, 4, 2, 24, 1))
+    model_names.append("two_piece_norm")
+    models.append(Costs.two_piece(4, 24, 1, 4, 2))
+    model_names.append("two_piece_swap")
+    models.append(Costs.affine(4, 6, 2).with_deletions(3, 1))
+    model_names.append("asym_del")
+
+    var modes = List[Mode]()
+    var mode_names = List[String]()
+    modes.append(Mode.GLOBAL)
+    mode_names.append("GLOBAL")
+    modes.append(Mode.INFIX)
+    mode_names.append("INFIX")
+
+    for c_idx in range(len(models)):
+        for m_idx in range(len(modes)):
+            var base = alignments(refs, qs, models[c_idx], modes[m_idx], ties=Ties.KSW2, threads=1)
+            for t in thread_counts():
+                var got = alignments(refs, qs, models[c_idx], modes[m_idx], ties=Ties.KSW2, threads=t)
+                assert_equal(len(got), len(base))
+                for i in range(len(base)):
+                    assert_same_alignment(
+                        got[i],
+                        base[i],
+                        String("ksw2_det ", model_names[c_idx], " ", mode_names[m_idx], " t=", t, " i=", i),
+                    )
+
+
+def test_search_local_u8_thread_determinism() raises:
+    """1T vs 4T vs 18T determinism for `search(..., Mode.local(2))` exercising 64-lane u8 SWIPE,
+    multi-worker cell dispatch (>16M cells), and both adaptive gate branches."""
+    var state: UInt64 = 0x3C6EF372FE94F82B
+    var query = make_dna(200, state)
+    # 512 refs of ~200 bp => ~20.5M cells (>16M LOCAL_CELLS_PER_WORKER) -> multi-threaded u8 SWIPE.
+    var db_stay = List[String](capacity=512)
+    var db_fall = List[String](capacity=512)
+    for i in range(512):
+        if i % 2 == 0:
+            # Low similarity (<255 -> settles in u8).
+            db_stay.append(make_dna(180 + (i % 41), state))
+        else:
+            # High similarity (>=255 -> saturates in u8).
+            db_stay.append(mutate_dna(query, 2 + (i % 5), i % 2, state))
+        if i % 4 == 0:
+            db_fall.append(make_dna(200, state))
+        else:
+            db_fall.append(mutate_dna(query, 1 + (i % 4), 0, state))
+    # Add short boundary refs so tail groups also mix lengths.
+    db_stay.append("")
+    db_stay.append("A")
+    db_stay.append(String(query[byte=0:127]))
+    db_stay.append(String(query[byte=0:128]))
+
+    var models = List[Costs]()
+    var model_names = List[String]()
+    models.append(Costs.affine(4, 6, 2))
+    model_names.append("aff_1p")
+    models.append(Costs.two_piece(4, 4, 2, 24, 1))
+    model_names.append("tp_2p")
+
+    for c_idx in range(len(models)):
+        var mode = Mode.local(2)
+        var base_stay = search(db_stay, query, models[c_idx], mode, threads=1)
+        var base_fall = search(db_fall, query, models[c_idx], mode, threads=1)
+        var base_aln = search(db_stay, query, models[c_idx], mode, best=20, aligned=True, threads=1)
+        for t in thread_counts():
+            var got_stay = search(db_stay, query, models[c_idx], mode, threads=t)
+            var got_fall = search(db_fall, query, models[c_idx], mode, threads=t)
+            var got_aln = search(db_stay, query, models[c_idx], mode, best=20, aligned=True, threads=t)
+            assert_same_hits(got_stay, base_stay, String("u8_stay ", model_names[c_idx], " t=", t))
+            assert_same_hits(got_fall, base_fall, String("u8_fall ", model_names[c_idx], " t=", t))
+            assert_same_hits(got_aln, base_aln, String("u8_aln ", model_names[c_idx], " t=", t))
+
+
+def test_long_aligner_exact_stretch_and_max_sw_mat_determinism() raises:
+    """1T vs 4T vs 18T determinism for `LongAligner.align_batch` on exact-match ACGT inter-anchor
+    stretches (hitting the fast path), stretches with ambiguous N (fallback), and `max_sw_mat` cap."""
+    var state: UInt64 = 0x7F4A7C159E3779B9
+    var ref_str = make_dna(8_000, state)
+    var ref_enc = encode_nt4(ref_str.as_bytes())
+
+    var queries = List[List[UInt8]]()
+    var all_seeds = List[List[Seed]]()
+    var hashes = List[UInt32]()
+    var repeats = List[Int]()
+
+    var k = 19
+    var anchors: List[Int] = [0, 300, 600, 920, 1220]
+    for idx in range(24):
+        var r_start = 400 + (idx % 6) * 600
+        var q_len = 1_260
+        var q = List[UInt8](capacity=q_len)
+        for i in range(q_len):
+            q.append(ref_enc[r_start + i])
+        if idx % 3 == 1:
+            # Put an ambiguous N base (4) inside one inter-anchor stretch so `_is_exact_acgt_match` is False.
+            q[450] = UInt8(4)
+        elif idx % 3 == 2:
+            # Put a small substitution in the last stretch while keeping earlier stretches exact ACGT.
+            q[1_050] = UInt8((Int(q[1_050]) + 1) % 4)
+        var seeds = List[Seed]()
+        for a in anchors:
+            seeds.append(Seed(r_start + a, a, k, False, False))
+        queries.append(q^)
+        all_seeds.append(seeds^)
+        hashes.append(name_hash(String("exact_stretch_", idx)))
+        repeats.append(idx * 3)
+
+    # 1. Default max_sw_mat (100_000_000): exact 281-bp and 301-bp ACGT stretches take fast path.
+    var preset_uncapped = LongPreset.map_hifi()
+    var base_u = LongAligner.align_batch(Span(ref_enc), queries, all_seeds, preset_uncapped, hashes, repeats, threads=1)
+    var saw_hit = False
+    for i in range(len(base_u)):
+        if len(base_u[i]) > 0:
+            saw_hit = True
+    assert_true(saw_hit, "expected uncapped exact-stretch batch to emit alignments")
+    for t in thread_counts():
+        var got_u = LongAligner.align_batch(
+            Span(ref_enc), queries, all_seeds, preset_uncapped, hashes, repeats, threads=t
+        )
+        assert_equal(len(got_u), len(base_u))
+        for i in range(len(base_u)):
+            assert_equal(len(got_u[i]), len(base_u[i]), String("long_exact uncapped t=", t, " q=", i, " len"))
+            for j in range(len(base_u[i])):
+                assert_same_long_alignment(
+                    got_u[i][j], base_u[i][j], String("long_exact uncapped t=", t, " q=", i, " h=", j)
+                )
+
+    # 2. Tight max_sw_mat=50_000: 281*281 = 78_961 > 50_000 blocks fast path and Z-drops in align_pair.
+    var preset_capped = LongPreset.map_hifi()
+    preset_capped.max_sw_mat = 50_000
+    var base_c = LongAligner.align_batch(Span(ref_enc), queries, all_seeds, preset_capped, hashes, repeats, threads=1)
+    for t in thread_counts():
+        var got_c = LongAligner.align_batch(
+            Span(ref_enc), queries, all_seeds, preset_capped, hashes, repeats, threads=t
+        )
+        assert_equal(len(got_c), len(base_c))
+        for i in range(len(base_c)):
+            assert_equal(len(got_c[i]), len(base_c[i]), String("long_exact capped t=", t, " q=", i, " len"))
+            for j in range(len(base_c[i])):
+                assert_same_long_alignment(
+                    got_c[i][j], base_c[i][j], String("long_exact capped t=", t, " q=", i, " h=", j)
+                )
+
+    # 3. Exact boundary max_sw_mat=78_961 (= 281*281 allows 281-bp exact stretches, blocks 301*301=90_601).
+    var preset_edge = LongPreset.map_hifi()
+    preset_edge.max_sw_mat = 78_961
+    var base_e = LongAligner.align_batch(Span(ref_enc), queries, all_seeds, preset_edge, hashes, repeats, threads=1)
+    for t in thread_counts():
+        var got_e = LongAligner.align_batch(Span(ref_enc), queries, all_seeds, preset_edge, hashes, repeats, threads=t)
+        assert_equal(len(got_e), len(base_e))
+        for i in range(len(base_e)):
+            assert_equal(len(got_e[i]), len(base_e[i]), String("long_exact edge t=", t, " q=", i, " len"))
+            for j in range(len(base_e[i])):
+                assert_same_long_alignment(
+                    got_e[i][j], base_e[i][j], String("long_exact edge t=", t, " q=", i, " h=", j)
+                )
+
+
 # endregion Determinism Tests
 
 

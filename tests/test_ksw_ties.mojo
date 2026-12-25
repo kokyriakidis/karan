@@ -6,7 +6,7 @@ writes must be `ksw_extd2`'s, itself minimap2's C byte for byte (see `test_ksw2.
 from std.random import random_ui64, seed
 from std.testing import assert_equal, assert_true, TestSuite
 
-from karan import Aligner, Band, Costs, Mode, Ties, align
+from karan import Aligner, Alignment, Band, Costs, Mode, Ties, align, alignments
 from karan.cigar import run_length, run_letter, runs_of
 from karan.ksw2 import KswBuffers, KswResult, ksw_extd2
 from karan.ksw_ties import TieBuffers, ksw_cigar
@@ -337,6 +337,247 @@ def test_anti_diagonals_match_rows() raises:
         var rows = _text(ksw_cigar(Span(t), Span(q), costs, Span(g), buf, low, high, by_rows=True))
         var diagonals = _text(ksw_cigar(Span(t), Span(q), costs, Span(g), buf, low, high))
         assert_equal(diagonals, rows, String("pair ", k, " model ", k % len(models), " reach ", reach))
+
+
+def _assert_same_ksw_alignment(got: Alignment, want: Alignment, label: String) raises:
+    assert_equal(got.cost, want.cost, String(label, " cost"))
+    assert_equal(got.reference_start, want.reference_start, String(label, " reference_start"))
+    assert_equal(got.reference_end, want.reference_end, String(label, " reference_end"))
+    assert_equal(got.query_start, want.query_start, String(label, " query_start"))
+    assert_equal(got.query_end, want.query_end, String(label, " query_end"))
+    assert_equal(got.cigar, want.cigar, String(label, " cigar"))
+
+
+def _make_mismatch_pair(length: Int, mismatches: Int) -> Tuple[String, String]:
+    """Equal-length ACGT pair whose unique cheapest alignment has exactly `mismatches` substitutions."""
+    var r = List[UInt8](capacity=length)
+    var q = List[UInt8](capacity=length)
+    var tail = "GT".as_bytes()
+    for i in range(length):
+        if i < mismatches:
+            r.append(UInt8(ord("A")))
+            q.append(UInt8(ord("C")))
+        else:
+            var b = tail[(i - mismatches) % 2]
+            r.append(b)
+            q.append(b)
+    return (String(unsafe_from_utf8=r), String(unsafe_from_utf8=q))
+
+
+def _build_ksw2_batch_corpus() -> Tuple[List[String], List[String]]:
+    """220+ diverse pairs: empty, 1-bp, homopolymers, tandem repeats, saturation-adjacent, and random."""
+    var refs = List[String]()
+    var qs = List[String]()
+
+    # Empty and 1-bp edge cases.
+    var edges = [
+        ("", ""),
+        ("A", ""),
+        ("", "C"),
+        ("A", "A"),
+        ("A", "C"),
+        ("AC", "A"),
+        ("A", "AC"),
+        ("ACG", ""),
+        ("", "ACG"),
+        ("G", "GGGGG"),
+        ("GGGGG", "G"),
+        ("T", "AAAAATAAAAA"),
+        ("AAAAATAAAAA", "T"),
+    ]
+    for e in edges:
+        refs.append(String(e[0]))
+        qs.append(String(e[1]))
+
+    # Homopolymers (equal, unequal, single-base edits at start/middle/end).
+    var h_lens = [3, 8, 15, 29, 30, 64, 65, 90]
+    for i in range(len(h_lens)):
+        var n = h_lens[i]
+        refs.append("A" * n)
+        qs.append("A" * (n + (i % 5) - 2 if n > 2 else n))
+        var m = List[UInt8](("C" * n).as_bytes())
+        if i % 3 == 0:
+            m[0] = UInt8(ord("G"))
+        elif i % 3 == 1:
+            m[n // 2] = UInt8(ord("G"))
+        else:
+            m[n - 1] = UInt8(ord("G"))
+        refs.append("C" * n)
+        qs.append(String(unsafe_from_utf8=m))
+
+    # Tandem repeats (shifted, inserted/deleted unit, mutated unit).
+    var units = ["AC", "ACG", "CGTA", "AATGC", "TTAGGG"]
+    for u_idx in range(len(units)):
+        var u = units[u_idx]
+        for reps in [2, 4, 7, 12]:
+            var base = u * reps
+            refs.append(base)
+            qs.append(u * (reps + 1))
+            refs.append(u * (reps + 1))
+            qs.append(base)
+            refs.append(String(u[byte=1:], base))
+            qs.append(base)
+            var mut_b = List[UInt8](base.as_bytes())
+            mut_b[len(mut_b) // 2] = UInt8(ord("T")) if mut_b[len(mut_b) // 2] != UInt8(ord("T")) else UInt8(ord("A"))
+            refs.append(base)
+            qs.append(String(unsafe_from_utf8=mut_b))
+
+    # Exact mismatch counts spanning KSW2 uint8 saturation neighborhoods.
+    var sat_mm = [60, 61, 62, 63, 64, 228, 229, 230, 231, 232, 247, 248, 249, 250, 255, 256, 260]
+    for mm in sat_mm:
+        var p = _make_mismatch_pair(mm + 16, mm)
+        refs.append(p[0])
+        qs.append(p[1])
+
+    # Random repeat/homopolymer-rich DNA pairs across lengths 1..420 and error rates 0..35%.
+    seed(2026)
+    var rates = [0, 15, 40, 80, 150, 250, 350]
+    while len(refs) < 224:
+        var p = _piece(1 + _draw(420), rates[len(refs) % len(rates)])
+        var t = p[0].copy()
+        var q = p[1].copy()
+        if len(refs) % 9 == 0 and len(t) > 16:
+            # Pad reference for INFIX / ends_free overhang coverage.
+            var host = String("TTTTTT", String(unsafe_from_utf8=t), "GGGGGG")
+            refs.append(host)
+            qs.append(String(unsafe_from_utf8=q))
+        else:
+            refs.append(String(unsafe_from_utf8=t))
+            qs.append(String(unsafe_from_utf8=q))
+
+    return (refs^, qs^)
+
+
+def test_batched_ksw2_parity_torture() raises:
+    """Batched `alignments(..., ties=Ties.KSW2)` matches single-pair `align(..., ties=Ties.KSW2)`
+    exactly across 224 diverse pairs, 1-piece/2-piece (normal & swapped)/asymmetric costs,
+    GLOBAL/INFIX/ends_free modes, and `eqx=True/False`."""
+    var corpus = _build_ksw2_batch_corpus()
+    ref refs = corpus[0]
+    ref qs = corpus[1]
+    assert_true(len(refs) >= 220, "expected 220+ torture pairs")
+
+    var models = List[Costs]()
+    var model_names = List[String]()
+    models.append(Costs.edit())
+    model_names.append("edit")
+    models.append(Costs.affine(4, 6, 2))
+    model_names.append("affine_4_6_2")
+    models.append(Costs.affine(1, 6, 2))
+    model_names.append("affine_1_6_2")
+    models.append(Costs.two_piece(4, 4, 2, 24, 1))
+    model_names.append("two_piece_norm")
+    models.append(Costs.two_piece(4, 24, 1, 4, 2))
+    model_names.append("two_piece_swap")
+    models.append(Costs.two_piece(12, 8, 6, 48, 4))
+    model_names.append("ava_ont_norm")
+    models.append(Costs.two_piece(12, 48, 4, 8, 6))
+    model_names.append("ava_ont_swap")
+    models.append(Costs.affine(4, 6, 2).with_deletions(3, 1))
+    model_names.append("asym_del_cheap")
+    models.append(Costs.affine(4, 3, 1).with_deletions(9, 2))
+    model_names.append("asym_del_dear")
+    models.append(Costs.two_piece(4, 20, 1, 4, 2).with_deletions(3, 3, 18, 1))
+    model_names.append("two_piece_asym_swap")
+
+    var modes = List[Mode]()
+    var mode_names = List[String]()
+    modes.append(Mode.GLOBAL)
+    mode_names.append("GLOBAL")
+    modes.append(Mode.INFIX)
+    mode_names.append("INFIX")
+    modes.append(Mode.ends_free(reference_start=8, reference_end=8))
+    mode_names.append("ends_free_ref")
+    modes.append(Mode.ends_free(reference_start=12, query_end=12))
+    mode_names.append("ends_free_overlap")
+
+    var checked = 0
+    for c_idx in range(len(models)):
+        var costs = models[c_idx]
+        for m_idx in range(len(modes)):
+            var mode = modes[m_idx]
+            for eqx_flag in [True, False]:
+                var batch = alignments(refs, qs, costs, mode, ties=Ties.KSW2, eqx=eqx_flag, threads=1)
+                assert_equal(len(batch), len(refs))
+                for i in range(len(refs)):
+                    var single = align(refs[i], qs[i], costs, mode, ties=Ties.KSW2, eqx=eqx_flag)
+                    _assert_same_ksw_alignment(
+                        batch[i],
+                        single,
+                        String(model_names[c_idx], " ", mode_names[m_idx], " eqx=", eqx_flag, " pair=", i),
+                    )
+                    checked += 1
+    assert_true(checked > 10_000, "expected >10k exact parity checks")
+
+
+def test_batched_ksw2_saturation_boundaries() raises:
+    """Exact KSW2 uint8 saturation guard boundary checks: `cost + max_open_only == 254`,
+    `== 255`, `== 256`, `> 255`, plus `max_open_only >= 254` in mixed 70-pair batches (full 64-lane
+    group + tail group) for GLOBAL, INFIX, and ends_free."""
+    var configs = List[Tuple[Costs, Int, String]]()
+    # (costs, max_open_only, name)
+    configs.append((Costs.affine(1, 6, 2), 6, "aff_1_6_2"))
+    configs.append((Costs.two_piece(1, 24, 1, 4, 2), 24, "tp_swap_1_24_1_4_2"))
+    configs.append((Costs.affine(1, 6, 2).with_deletions(24, 1), 24, "asym_1_6_2_del24"))
+    configs.append((Costs.linear(1, 2), 0, "lin_1_2"))
+    configs.append((Costs.affine(1, 254, 1), 254, "open_254"))
+    configs.append((Costs.affine(1, 255, 1), 255, "open_255"))
+
+    var modes = List[Mode]()
+    modes.append(Mode.GLOBAL)
+    modes.append(Mode.INFIX)
+    modes.append(Mode.ends_free(reference_start=6, reference_end=6))
+
+    for cfg in configs:
+        var costs = cfg[0]
+        var max_open = cfg[1]
+        var name = cfg[2]
+        var refs = List[String]()
+        var qs = List[String]()
+        var target_sums = [252, 253, 254, 255, 256, 258, 270]
+        var saw_254 = False
+        var saw_255 = False
+        var saw_gt_255 = False
+        for k in range(72):
+            var s = target_sums[k % len(target_sums)]
+            var mm = s - max_open
+            if mm < 0:
+                mm = k % 12
+            if mm + max_open == 254:
+                saw_254 = True
+            elif mm + max_open == 255:
+                saw_255 = True
+            elif mm + max_open > 255:
+                saw_gt_255 = True
+            var p = _make_mismatch_pair(mm + 12, mm)
+            if k % 5 == 0:
+                refs.append(String("TTTTTT", p[0], "GGGGGG"))
+                qs.append(p[1])
+            else:
+                refs.append(p[0])
+                qs.append(p[1])
+        if max_open < 254:
+            assert_true(saw_254 and saw_255 and saw_gt_255, String(name, " must hit 254, 255, and >255"))
+
+        for m_idx in range(len(modes)):
+            var mode = modes[m_idx]
+            for eqx_flag in [True, False]:
+                var batch = alignments(refs, qs, costs, mode, ties=Ties.KSW2, eqx=eqx_flag, threads=1)
+                for i in range(len(refs)):
+                    var single = align(refs[i], qs[i], costs, mode, ties=Ties.KSW2, eqx=eqx_flag)
+                    _assert_same_ksw_alignment(
+                        batch[i],
+                        single,
+                        String("sat ", name, " m=", m_idx, " eqx=", eqx_flag, " pair=", i),
+                    )
+                if m_idx == 0 and eqx_flag and max_open < 254:
+                    # Confirm exact costs for mismatch-only GLOBAL pairs (indices 1..4 avoid overhang padding).
+                    var c254 = align(refs[2], qs[2], costs, Mode.GLOBAL, ties=Ties.KSW2).cost
+                    var c255 = align(refs[3], qs[3], costs, Mode.GLOBAL, ties=Ties.KSW2).cost
+                    var c256 = align(refs[4], qs[4], costs, Mode.GLOBAL, ties=Ties.KSW2).cost
+                    assert_equal(c254 + max_open, 254, String(name, " cost+open==254"))
+                    assert_equal(c255 + max_open, 255, String(name, " cost+open==255"))
+                    assert_equal(c256 + max_open, 256, String(name, " cost+open==256"))
 
 
 def main() raises:

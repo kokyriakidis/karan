@@ -1329,13 +1329,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w19-validation",
       "created_at": "2026-12-25T23:21:47+00:00",
-      "updated_at": "2026-12-25T23:21:47+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T23:40:54+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T23:40:54+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10035.949 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9393.696 ] 17 tests run: 17 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 555.834 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 8841.595 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nok    test_long  [ 470.022 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 392.576 ] 13 tests run: 13 passed , 0 failed , 0 skipped \nok    test_seeded  [ 19.667 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 14s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added 6 Round 5 validation tests across test_ksw_ties.mojo (+2: 224-pair batched vs single Ties.KSW2 parity across 10 cost models incl. normal/swapped 2-piece & asymmetric, GLOBAL/INFIX/ends_free, eqx=True/False; exact cost+max_open==254/255/256 & open>=254 saturation boundaries), test_redteam.mojo (+1: lane_local u8 SWIPE exact 0/1/253/254/255/256/500 & hit=2 0/2/253/254/255/256/500 boundaries, adaptive group-0 gate 0/31/32/64 branches, 1p/2p costs, 0xFE/0xFF sentinel refusal in gated & non-gated u8), and test_determinism.mojo (+3: 1T/4T/18T Ties.KSW2 GLOBAL+INFIX, search Mode.local(2) >16M-cell u8 SWIPE both gate branches, LongAligner exact-match ACGT stretch + N fallback + max_sw_mat cap/edge). All 7 suites pass 182/182 under tests/run.sh and 182/182 under -D ASSERT=all -Werror with 0 warnings.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T23:40:54+00:00"
     }
   ]
 }

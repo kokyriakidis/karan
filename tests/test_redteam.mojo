@@ -30,7 +30,10 @@ from karan import (
     search,
 )
 from karan.cigar import cigar_runs
+from karan.common import FIRST_SENTINEL, SECOND_SENTINEL
 from karan.engines import spelled_from_lanes
+from karan.lane_local import LocalCosts, lane_local_scores
+from karan.lanes import ByteTexts, StringTexts
 from karan.errors import AlignmentError
 from karan.penalties import ALIGNED, penalties_of
 from karan.search_space import SearchSpace
@@ -1696,6 +1699,285 @@ def test_spelled_from_lanes_and_ksw_rewrite_torture() raises:
                 var lbl = String("direct ", diag_cnames[c_idx], " p=", p_idx, " eqx=", eqx_flag)
                 _assert_same_aln(got, want, lbl)
     assert_true(saw_eq_threshold, "expected custom costs hitting exact 1D+1I == 2X threshold")
+
+
+def _repeat_byte(b: UInt8, n: Int) -> List[UInt8]:
+    var out = List[UInt8](capacity=n)
+    for _ in range(n):
+        out.append(b)
+    return out^
+
+
+def _pack_byte_texts(items: List[List[UInt8]]) -> Tuple[List[UInt8], List[Int]]:
+    var buf = List[UInt8]()
+    var starts = List[Int](capacity=len(items) + 1)
+    starts.append(0)
+    for i in range(len(items)):
+        for b in items[i]:
+            buf.append(b)
+        starts.append(len(buf))
+    return (buf^, starts^)
+
+
+def _verify_lane_local_batch(
+    refs: List[String],
+    qs: List[String],
+    costs: LocalCosts,
+    api_costs: Costs,
+    match_score: Int,
+    label: String,
+) raises:
+    var n = len(refs)
+    var scores_out = List[Int32](length=n, fill=-1)
+    var settled = List[Bool](length=n, fill=False)
+    var count = lane_local_scores(
+        n,
+        StringTexts.of(refs),
+        StringTexts.of(qs),
+        costs,
+        (FIRST_SENTINEL, SECOND_SENTINEL),
+        1,
+        scores_out.unsafe_ptr(),
+        settled.unsafe_ptr(),
+    )
+    assert_equal(count, n, String(label, " settled count"))
+    var mode = Mode.local(match_score)
+    for i in range(n):
+        assert_true(settled[i], String(label, " settled[", i, "]"))
+        var want = score(refs[i], qs[i], api_costs, mode)
+        assert_equal(Int(scores_out[i]), want, String(label, " i=", i))
+
+
+def _make_exact_score_pair(target_score: Int, hit: Int) -> Tuple[String, String]:
+    """Build an ACGT pair whose optimal local score under `Costs.edit()`/`Costs.affine(1,6,2)` is exact."""
+    if target_score == 0:
+        return ("AAAA", "CCCC")
+    if hit == 1:
+        var s = "A" * target_score
+        return (s, s)
+    # hit == 2 with mismatch == 1 (open+ext >= 7 so no gap beats a mismatch or stop):
+    # even 2k: k exact matches; odd 2k+1: (k) matches + 1 mismatch + 1 match = 2k - 1 + 2 = 2k + 1.
+    if target_score % 2 == 0:
+        var s = "A" * (target_score // 2)
+        return (s, s)
+    var left_n = (target_score - 1) // 2
+    if left_n == 0:
+        # With hit=2 and mismatch=1, minimum positive local score is 2 (no pair scores 1).
+        return ("AAAA", "CCCC")
+    var r = String("A" * left_n, "C", "A")
+    var q = String("A" * left_n, "G", "A")
+    return (r, q)
+
+
+def test_lane_local_u8_boundary_and_gate_torture() raises:
+    """Torture-tests `lane_local` unsigned 8-bit SWIPE: exact scores 0/1/253/254/255/256/500,
+    both adaptive group-0 gate branches (<50% vs >=50% settling, including exact 31/64 vs 32/64),
+    1-piece and 2-piece local costs, and 0xFE/0xFF sentinel refusal in the uint8 stage."""
+    # 1. Exact boundary scores: 0, 1, 253, 254 (exact u8), 255, 256, 500 (int16 fallback).
+    var boundary_targets: List[Int] = [0, 1, 253, 254, 255, 256, 500]
+    var c_edit = Costs.edit()
+    var lc_edit = LocalCosts.of(c_edit, 1)
+    var b_refs = List[String]()
+    var b_qs = List[String]()
+    for t in boundary_targets:
+        var p = _make_exact_score_pair(t, 1)
+        b_refs.append(p[0])
+        b_qs.append(p[1])
+    # Also include empty pair.
+    b_refs.append("")
+    b_qs.append("")
+    _verify_lane_local_batch(b_refs, b_qs, lc_edit, c_edit, 1, "u8_boundary_hit1")
+    for idx in range(len(boundary_targets)):
+        assert_equal(
+            score(b_refs[idx], b_qs[idx], c_edit, Mode.local(1)),
+            boundary_targets[idx],
+            String("expected exact target score ", boundary_targets[idx]),
+        )
+
+    # Same boundaries under hit=2, mismatch=1, affine gap (exact 0, 2, 253, 254, 255, 256, 500).
+    var c_aff = Costs.affine(1, 6, 2)
+    var lc_aff = LocalCosts.of(c_aff, 2)
+    var aff_targets: List[Int] = [0, 2, 253, 254, 255, 256, 500]
+    var a_refs = List[String]()
+    var a_qs = List[String]()
+    for t in aff_targets:
+        var p = _make_exact_score_pair(t, 2)
+        a_refs.append(p[0])
+        a_qs.append(p[1])
+    _verify_lane_local_batch(a_refs, a_qs, lc_aff, c_aff, 2, "u8_boundary_hit2")
+    for idx in range(len(aff_targets)):
+        assert_equal(
+            score(a_refs[idx], a_qs[idx], c_aff, Mode.local(2)),
+            aff_targets[idx],
+            String("expected exact hit=2 target score ", aff_targets[idx]),
+        )
+
+    # 2. Adaptive group-0 gate branches: exact 31/64 (<50% -> early fallthrough to int16)
+    #    vs 32/64 (>=50% -> continues sweeping group 1 in u8), for BOTH 1-piece and 2-piece costs.
+    var c_two = Costs.two_piece(4, 4, 2, 24, 1)
+    var lc_two = LocalCosts.of(c_two, 2)
+    var c_two_asym = Costs.two_piece(4, 6, 2, 16, 1).with_deletions(4, 1, 14, 1)
+    var lc_two_asym = LocalCosts.of(c_two_asym, 2)
+
+    var g_models: List[Tuple[Costs, LocalCosts, Int, String]] = [
+        (c_edit, lc_edit, 1, "edit_1p"),
+        (c_aff, lc_aff, 2, "aff_1p"),
+        (c_two, lc_two, 2, "two_piece_sym"),
+        (c_two_asym, lc_two_asym, 2, "two_piece_asym"),
+    ]
+    for m in g_models:
+        var api_c = m[0]
+        var lc = m[1]
+        var ms = m[2]
+        var mname = m[3]
+        var long_len = 260 if ms == 1 else 160  # ensures min(r, q) * hit >= 255 triggers gate
+        for g0_settle_count in [0, 31, 32, 64]:
+            var refs = List[String]()
+            var qs = List[String]()
+            # First 64 pairs all share ref length `long_len` so they occupy group 0 after sorting.
+            for i in range(64):
+                if i < g0_settle_count:
+                    if i % 3 == 0:
+                        refs.append("A" * long_len)
+                        qs.append("C" * long_len)
+                    else:
+                        # Mix short matching queries so g0 settles both 0 and positive <255 scores.
+                        var q_len = 1 + (i % (200 // ms))
+                        refs.append(String("A" * q_len, "T" * (long_len - q_len)))
+                        qs.append("A" * q_len)
+                else:
+                    # Saturating pair (>= 255).
+                    refs.append("G" * long_len)
+                    qs.append("G" * long_len)
+            # Group 1: 64 shorter pairs spanning exact boundaries and 2-piece internal gaps.
+            for j in range(64):
+                var t = boundary_targets[j % len(boundary_targets)] if ms == 1 else aff_targets[j % len(aff_targets)]
+                if j % 8 == 7:
+                    # Long internal deletion/insertion favoring piece 2.
+                    var flank = String(unsafe_from_utf8=_pseudo_dna(30, UInt64(1000 + j)))
+                    var tail = String(unsafe_from_utf8=_pseudo_dna(30, UInt64(2000 + j)))
+                    var ins = "T" * 24
+                    if j % 16 == 7:
+                        refs.append(String(flank, ins, tail))
+                        qs.append(String(flank, tail))
+                    else:
+                        refs.append(String(flank, tail))
+                        qs.append(String(flank, ins, tail))
+                elif t <= 200:
+                    var p = _make_exact_score_pair(t, ms)
+                    refs.append(p[0])
+                    qs.append(p[1])
+                else:
+                    var s = String(unsafe_from_utf8=_pseudo_dna(80, UInt64(3000 + j)))
+                    refs.append(s)
+                    qs.append(s)
+            _verify_lane_local_batch(refs, qs, lc, api_c, ms, String("gate ", mname, " g0_settle=", g0_settle_count))
+            # Also exercise `search(..., Mode.local(ms))` end-to-end on a 2-piece + boundary query.
+            if g0_settle_count == 31 or g0_settle_count == 32:
+                var q_search = "A" * 130
+                var hits = search(refs, q_search, api_c, Mode.local(ms), threads=1)
+                assert_equal(len(hits), len(refs))
+                for h in hits:
+                    var want_s = score(refs[h.index], q_search, api_c, Mode.local(ms))
+                    assert_equal(h.score, want_s, String("search ", mname, " g0=", g0_settle_count, " idx=", h.index))
+
+    # 3. 0xFE / 0xFF sentinel refusal in the uint8 stage (both non-gated and gated group 0).
+    for gated in [False, True]:
+        var ref_bytes = List[List[UInt8]]()
+        var qry_bytes = List[List[UInt8]]()
+        var is_sentinel = List[Bool]()
+        var expected = List[Int]()
+        var base_len = 160 if gated else 40
+        for i in range(64):
+            if i == 0 or i == 17:
+                # 0xFE in ref & query at same position (naive u8 eq would score > 0 and settle!).
+                var r = _repeat_byte(UInt8(ord("A")), 10)
+                var q = _repeat_byte(UInt8(ord("A")), 10)
+                r[5] = FIRST_SENTINEL
+                q[5] = FIRST_SENTINEL
+                ref_bytes.append(r^)
+                qry_bytes.append(q^)
+                is_sentinel.append(True)
+                expected.append(-1)
+            elif i == 1 or i == 33:
+                # 0xFF in ref & query at same position.
+                var r = _repeat_byte(UInt8(ord("C")), 10)
+                var q = _repeat_byte(UInt8(ord("C")), 10)
+                r[3] = SECOND_SENTINEL
+                q[3] = SECOND_SENTINEL
+                ref_bytes.append(r^)
+                qry_bytes.append(q^)
+                is_sentinel.append(True)
+                expected.append(-1)
+            elif i == 2:
+                # 0xFE in ref only.
+                var r = _repeat_byte(UInt8(ord("G")), base_len)
+                r[0] = FIRST_SENTINEL
+                var q = _repeat_byte(UInt8(ord("T")), base_len)
+                ref_bytes.append(r^)
+                qry_bytes.append(q^)
+                is_sentinel.append(True)
+                expected.append(-1)
+            elif i == 3:
+                # 0xFF in query only.
+                var r = _repeat_byte(UInt8(ord("A")), base_len)
+                var q = _repeat_byte(UInt8(ord("A")), base_len)
+                q[base_len - 1] = SECOND_SENTINEL
+                ref_bytes.append(r^)
+                qry_bytes.append(q^)
+                is_sentinel.append(True)
+                expected.append(-1)
+            elif i < 34:
+                # Clean settling pairs (< 255).
+                var n_clean = 10 + (i % 15)
+                var s = _repeat_byte(UInt8(ord("A")), n_clean)
+                ref_bytes.append(s.copy())
+                qry_bytes.append(s^)
+                is_sentinel.append(False)
+                expected.append(n_clean * 2)
+            else:
+                # Clean saturating (if gated) or matching (if not gated) pairs.
+                var s = _repeat_byte(UInt8(ord("G")), base_len)
+                ref_bytes.append(s.copy())
+                qry_bytes.append(s^)
+                is_sentinel.append(False)
+                expected.append(base_len * 2)
+        var rp = _pack_byte_texts(ref_bytes)
+        var qp = _pack_byte_texts(qry_bytes)
+        var r_texts = ByteTexts(
+            rp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+            rp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        )
+        var q_texts = ByteTexts(
+            qp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+            qp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        )
+        var s_out = List[Int32](length=64, fill=-1)
+        var s_done = List[Bool](length=64, fill=False)
+        var settled_n = lane_local_scores(
+            64,
+            r_texts,
+            q_texts,
+            lc_aff,
+            (FIRST_SENTINEL, SECOND_SENTINEL),
+            1,
+            s_out.unsafe_ptr(),
+            s_done.unsafe_ptr(),
+        )
+        _ = rp[0][0]
+        _ = rp[1][0]
+        _ = qp[0][0]
+        _ = qp[1][0]
+        var clean_n = 0
+        for i in range(64):
+            if is_sentinel[i]:
+                assert_true(not s_done[i], String("sentinel must not settle gated=", gated, " i=", i))
+                assert_equal(Int(s_out[i]), -1, String("sentinel score untouched gated=", gated, " i=", i))
+            else:
+                clean_n += 1
+                assert_true(s_done[i], String("clean pair must settle gated=", gated, " i=", i))
+                assert_equal(Int(s_out[i]), expected[i], String("clean score gated=", gated, " i=", i))
+        assert_equal(settled_n, clean_n, String("settled count equals clean count gated=", gated))
 
 
 def main() raises:
