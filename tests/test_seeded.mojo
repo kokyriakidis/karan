@@ -6,6 +6,19 @@ from std.time import perf_counter_ns
 from karan import Aligner, Band, Costs, ErrorKind, Mode, Seed, Ties, align
 from karan.cigar import cigar_runs, run_letter, run_length
 from karan.errors import AlignmentError
+from karan.search_space import SearchSpace
+from karan.seeded import (
+    DEFAULT_MAX_GAP_WFA,
+    _CHAIN_WINDOW,
+    _SV_JUMP_PENALTY,
+    _Anchor,
+    _emit_seeded_body,
+    _fenwick_chain,
+    _local_cand,
+    _merge_chain,
+    _min_gap_cost,
+)
+from karan.wavefront import HISTORY_LIMIT
 
 
 def _verify_cigar(
@@ -640,6 +653,423 @@ def test_seeded_space_reuse_torture() raises:
     _assert_seeded_matches_fresh(
         aligner, Span(ref8), Span(qry8), Span(seeds8), Costs.affine(5, 8, 2), Mode.GLOBAL, "step8_sv_global_again"
     )
+
+
+def _naive_oracle_chain(
+    anchors: List[_Anchor],
+    costs: Costs,
+    is_infix: Bool,
+    max_cost: Int,
+) -> Tuple[List[Int], List[Int], Int, Bool]:
+    """Brute-force O(N^2) oracle matching `_fenwick_chain` semantics with zero Fenwick or ceiling skips.
+
+    Returns `(dp, pred, best_last, had_internal_fenwick_tie)` where `had_internal_fenwick_tie` flags whether
+    multiple strictly non-overlapping predecessors shared the exact maximum `dp[j]` when selected by the
+    non-local step (since BIT query order can differ from `(r_end, j)` scan order on equal `dp[j]`).
+    """
+    var n = len(anchors)
+    var dp = List[Int](length=n, fill=0)
+    var pred = List[Int](length=n, fill=-1)
+    var best_score = 0
+    var best_last = -1
+    var had_internal_tie = False
+
+    for i in range(n):
+        var ai = anchors[i]
+        var best = ai.span
+        var best_p = -1
+
+        # Brute-force strictly non-overlapping scan (Fenwick-before-local tie-break order).
+        var f_sc = 0
+        var f_idx = -1
+        var f_tie = False
+        for j in range(i):
+            var aj = anchors[j]
+            var re = aj.r + aj.span
+            var qe = aj.q + aj.span
+            if re <= ai.r and qe <= ai.q and dp[j] > 0:
+                if dp[j] > f_sc:
+                    f_sc = dp[j]
+                    f_idx = j
+                    f_tie = False
+                elif dp[j] == f_sc:
+                    f_tie = True
+                    var af = anchors[f_idx]
+                    var f_re = af.r + af.span
+                    if re < f_re:
+                        f_idx = j
+
+        var used_f = False
+        if f_idx >= 0:
+            var af = anchors[f_idx]
+            var f_dr = ai.r - (af.r + af.span)
+            var f_dq = ai.q - (af.q + af.span)
+            if not (is_infix and max_cost >= 0 and _min_gap_cost(costs, f_dr, f_dq) > max_cost):
+                var f_ddiff = abs(f_dr - f_dq)
+                var f_pen = _SV_JUMP_PENALTY + (f_ddiff // 256 if is_infix else f_ddiff // 1024)
+                var f_cand = f_sc + ai.span - f_pen
+                if f_cand > best:
+                    best = f_cand
+                    best_p = f_idx
+                    used_f = True
+
+        # Local window scan (strict `>` preserves Fenwick-before-local tie-breaking).
+        var diag_i = ai.r - ai.q
+        var lo = max(0, i - _CHAIN_WINDOW)
+        var local_won = False
+        for j in range(i - 1, lo - 1, -1):
+            var cand = _local_cand(anchors[j], ai, dp[j], diag_i, costs, is_infix, max_cost)
+            if cand > best:
+                best = cand
+                best_p = j
+                local_won = True
+
+        if used_f and not local_won and f_tie:
+            had_internal_tie = True
+
+        dp[i] = best
+        pred[i] = best_p
+        if best > best_score:
+            best_score = best
+            best_last = i
+
+    return (dp^, pred^, best_last, had_internal_tie)
+
+
+def _assert_chain_matches_oracle(
+    anchors: List[_Anchor],
+    costs: Costs,
+    is_infix: Bool,
+    max_cost: Int,
+    label: String,
+    reference: Span[UInt8, _] = Span[UInt8, MutAnyOrigin](),
+    query: Span[UInt8, _] = Span[UInt8, MutAnyOrigin](),
+    check_cigar: Bool = False,
+    require_no_internal_tie: Bool = True,
+) raises:
+    var space = SearchSpace()
+    var got_last = _fenwick_chain(anchors, costs, is_infix, max_cost, space.seeded)
+    var oracle = _naive_oracle_chain(anchors, costs, is_infix, max_cost)
+    ref o_dp = oracle[0]
+    ref o_pred = oracle[1]
+    var o_last = oracle[2]
+    var had_tie = oracle[3]
+
+    var n = len(anchors)
+    assert_equal(len(space.seeded.dp), n, String(label, " dp len"))
+    assert_equal(len(space.seeded.pred), n, String(label, " pred len"))
+    for i in range(n):
+        assert_equal(space.seeded.dp[i], o_dp[i], String(label, " dp[", i, "]"))
+    if require_no_internal_tie:
+        assert_false(had_tie, String(label, " unexpected internal Fenwick score tie"))
+    if not had_tie:
+        for i in range(n):
+            assert_equal(space.seeded.pred[i], o_pred[i], String(label, " pred[", i, "]"))
+        assert_equal(got_last, o_last, String(label, " best_last"))
+
+    if check_cigar:
+        var got_chain = _merge_chain(anchors, space.seeded, got_last)
+        var got_space = SearchSpace()
+        var got_aln = _emit_seeded_body(
+            got_space,
+            reference,
+            query,
+            got_chain,
+            costs,
+            is_infix,
+            DEFAULT_MAX_GAP_WFA,
+            max_cost,
+            Ties.KSW2,
+            True,
+            HISTORY_LIMIT,
+            False,
+        )
+        var o_space = SearchSpace()
+        o_space.seeded.pred = o_pred.copy()
+        var o_chain = _merge_chain(anchors, o_space.seeded, o_last)
+        var o_aln = _emit_seeded_body(
+            o_space,
+            reference,
+            query,
+            o_chain,
+            costs,
+            is_infix,
+            DEFAULT_MAX_GAP_WFA,
+            max_cost,
+            Ties.KSW2,
+            True,
+            HISTORY_LIMIT,
+            False,
+        )
+        assert_equal(Bool(got_aln), Bool(o_aln), String(label, " alignment presence"))
+        if Bool(got_aln) and Bool(o_aln):
+            var g = got_aln.value().copy()
+            var o = o_aln.value().copy()
+            assert_equal(g.cost, o.cost, String(label, " cigar cost"))
+            assert_equal(g.reference_start, o.reference_start, String(label, " ref_start"))
+            assert_equal(g.reference_end, o.reference_end, String(label, " ref_end"))
+            assert_equal(g.query_start, o.query_start, String(label, " qry_start"))
+            assert_equal(g.query_end, o.query_end, String(label, " qry_end"))
+            assert_equal(g.cigar, o.cigar, String(label, " cigar"))
+            _verify_cigar(reference, query, g.reference_start, g.reference_end, g.cigar)
+
+
+def _copy_slice(mut dst: List[UInt8], dst_off: Int, src: Span[UInt8, _], src_off: Int, length: Int):
+    for k in range(length):
+        dst[dst_off + k] = src[src_off + k]
+
+
+def _make_seqs_for_anchors(
+    rlen: Int, qlen: Int, anchors: List[_Anchor], seed: UInt64
+) -> Tuple[List[UInt8], List[UInt8]]:
+    """Builds `(reference, query)` bytes where non-overlapping anchor slices are exact matches."""
+    var ref_seq = _pseudo_dna(rlen, seed)
+    var qry_seq = _pseudo_dna(qlen, seed ^ 0xA5A5A5A5)
+    for a in anchors:
+        _copy_slice(qry_seq, a.q, Span(ref_seq), a.r, a.span)
+    return (ref_seq^, qry_seq^)
+
+
+def test_fenwick_chain_matches_naive_oracle() raises:
+    """Bit-for-bit oracle parity for `_fenwick_chain` covering collinear chains, overlapping minimizers,
+    SV jumps with diagonal drift, exact `f_cand == cand1` ties (global and infix), `is_infix` + `max_cost`
+    pruning, boundary `f_cand == ai.span`, and final CIGAR parity."""
+    var edit = Costs.edit()
+    var affine = Costs.affine(4, 6, 2)
+    var two_piece = Costs.two_piece(4, 2, 2, 6, 1)
+
+    # 1. Collinear chain spanning > 2 * _CHAIN_WINDOW anchors (tests both local window and Fenwick updates).
+    var col_anchors = List[_Anchor]()
+    for i in range(150):
+        col_anchors.append(_Anchor(i * 10, i * 10, 8))
+    var col_seqs = _make_seqs_for_anchors(1600, 1600, col_anchors, 1101)
+    _assert_chain_matches_oracle(
+        col_anchors, edit, False, -1, "collinear_global_edit", Span(col_seqs[0]), Span(col_seqs[1]), True
+    )
+    _assert_chain_matches_oracle(
+        col_anchors, affine, True, -1, "collinear_infix_affine", Span(col_seqs[0]), Span(col_seqs[1]), True
+    )
+    _assert_chain_matches_oracle(
+        col_anchors, two_piece, False, -1, "collinear_global_twopiece", Span(col_seqs[0]), Span(col_seqs[1]), True
+    )
+
+    # 2. Overlapping minimizers on same and nearby diagonals (tests overlap step trimming & _merge_chain).
+    var ov_anchors = List[_Anchor]()
+    for i in range(100):
+        var r = i * 6
+        var q = i * 6 + (i % 3) - 1
+        if q < 0:
+            q = 0
+        ov_anchors.append(_Anchor(r, q, 19))
+    var ov_rlen = 700
+    var ov_ref = _pseudo_dna(ov_rlen, 1202)
+    var ov_qry = ov_ref.copy()
+    ov_qry[50] = _other_base(ov_qry[50])
+    ov_qry[320] = _other_base(ov_qry[320])
+    var ov_verified = List[_Anchor]()
+    for a in ov_anchors:
+        var ok = True
+        for k in range(a.span):
+            if ov_ref[a.r + k] != ov_qry[a.q + k]:
+                ok = False
+                break
+        if ok:
+            ov_verified.append(a)
+    assert_true(len(ov_verified) > 20, "expected overlapping verified anchors")
+    _assert_chain_matches_oracle(ov_verified, affine, False, -1, "overlapping_global", Span(ov_ref), Span(ov_qry), True)
+    _assert_chain_matches_oracle(ov_verified, affine, True, -1, "overlapping_infix", Span(ov_ref), Span(ov_qry), True)
+
+    # 3. SV jumps with diagonal drift beyond _CHAIN_WINDOW (both insertion and deletion jumps).
+    var sv_anchors = List[_Anchor]()
+    for i in range(20):
+        sv_anchors.append(_Anchor(i * 25, i * 25, 20))
+    # Off-diagonal distractors with q >= B[0].q (1100) so B[0] must jump back to A[19] via Fenwick.
+    for i in range(_CHAIN_WINDOW + 10):
+        sv_anchors.append(_Anchor(520 + i * 8, 1_150 + (i % 5) * 3, 2))
+    for i in range(10):
+        sv_anchors.append(_Anchor(2_600 + i * 30, 1_100 + i * 30, 20))
+    for i in range(10):
+        sv_anchors.append(_Anchor(3_000 + i * 30, 2_400 + i * 30, 20))
+    var sv_seqs = _make_seqs_for_anchors(3_500, 3_000, sv_anchors, 1303)
+    var sv_g_space = SearchSpace()
+    var sv_g_last = _fenwick_chain(sv_anchors, affine, False, -1, sv_g_space.seeded)
+    assert_true(sv_g_last == len(sv_anchors) - 1, "SV chain should reach final segment")
+    var saw_sv_jump = False
+    for i in range(len(sv_anchors)):
+        var p = sv_g_space.seeded.pred[i]
+        if p >= 0 and i - p > _CHAIN_WINDOW:
+            saw_sv_jump = True
+    assert_true(saw_sv_jump, "expected at least one Fenwick jump beyond _CHAIN_WINDOW")
+    _assert_chain_matches_oracle(
+        sv_anchors, affine, False, -1, "sv_drift_global", Span(sv_seqs[0]), Span(sv_seqs[1]), True
+    )
+    _assert_chain_matches_oracle(
+        sv_anchors, affine, True, -1, "sv_drift_infix", Span(sv_seqs[0]), Span(sv_seqs[1]), True
+    )
+
+    # 4. Exact `f_cand == cand1` local-vs-Fenwick score tie (BOTH global and infix!).
+    # Global:
+    #   Anchor 0: (0, 0, 200)   -> dp[0] = 200
+    #   Anchor 1: (200, 0, 145) -> aj.q >= ai.q rejects 0, dp[1] = 145
+    #   Anchor 2: (350, 250, 80):
+    #     Fenwick from 0: f_dr=150, f_dq=50, f_ddiff=100, f_pen=64 -> 200+80-64 = 216
+    #     Local from 1:   dr=150, dq=250, ddiff=100, base_pen=9   -> 145+80-9  = 216
+    var tie_global = List[_Anchor]()
+    tie_global.append(_Anchor(0, 0, 200))
+    tie_global.append(_Anchor(200, 0, 145))
+    tie_global.append(_Anchor(350, 250, 80))
+    var g_f_cand = 200 + 80 - (_SV_JUMP_PENALTY + abs(150 - 50) // 1024)
+    var g_cand1 = _local_cand(tie_global[1], tie_global[2], 145, 350 - 250, edit, False, -1)
+    assert_equal(g_f_cand, g_cand1, "global tie fixture must satisfy f_cand == cand1")
+    assert_true(g_cand1 > tie_global[2].span, "global tie fixture must satisfy cand1 > ai.span")
+    var tg_ref = _pseudo_dna(500, 1404)
+    _copy_slice(tg_ref, 200, Span(tg_ref.copy()), 0, 145)
+    var tg_qry = _pseudo_dna(400, 1405)
+    _copy_slice(tg_qry, 0, Span(tg_ref), 0, 200)
+    _copy_slice(tg_qry, 250, Span(tg_ref), 350, 80)
+    var tg_space = SearchSpace()
+    var tg_last = _fenwick_chain(tie_global, edit, False, -1, tg_space.seeded)
+    assert_equal(tg_space.seeded.pred[2], 0, "global f_cand == cand1 must select Fenwick predecessor 0")
+    assert_equal(tg_last, 2)
+    _assert_chain_matches_oracle(tie_global, edit, False, -1, "tie_f_eq_cand1_global", Span(tg_ref), Span(tg_qry), True)
+
+    # Infix (f_ddiff = 256 so infix penalty 64 + 256//256 = 65 differs from global 64):
+    #   Anchor 0: (0, 0, 200)   -> dp[0] = 200
+    #   Anchor 1: (200, 0, 141) -> dp[1] = 141
+    #   Anchor 2: (506, 250, 80):
+    #     Fenwick from 0: f_dr=306, f_dq=50, f_ddiff=256, f_pen=65 -> 200+80-65 = 215
+    #     Local from 1:   dr=306, dq=250, ddiff=56, pen=6         -> 141+80-6  = 215
+    var tie_infix = List[_Anchor]()
+    tie_infix.append(_Anchor(0, 0, 200))
+    tie_infix.append(_Anchor(200, 0, 141))
+    tie_infix.append(_Anchor(506, 250, 80))
+    var i_f_cand = 200 + 80 - (_SV_JUMP_PENALTY + abs(306 - 50) // 256)
+    var i_cand1 = _local_cand(tie_infix[1], tie_infix[2], 141, 506 - 250, edit, True, -1)
+    assert_equal(i_f_cand, i_cand1, "infix tie fixture must satisfy f_cand == cand1")
+    assert_true(i_cand1 > tie_infix[2].span, "infix tie fixture must satisfy cand1 > ai.span")
+    var ti_ref = _pseudo_dna(650, 1406)
+    _copy_slice(ti_ref, 200, Span(ti_ref.copy()), 0, 141)
+    var ti_qry = _pseudo_dna(400, 1407)
+    _copy_slice(ti_qry, 0, Span(ti_ref), 0, 200)
+    _copy_slice(ti_qry, 250, Span(ti_ref), 506, 80)
+    var ti_space = SearchSpace()
+    var ti_last = _fenwick_chain(tie_infix, edit, True, -1, ti_space.seeded)
+    assert_equal(ti_space.seeded.pred[2], 0, "infix f_cand == cand1 must select Fenwick predecessor 0")
+    assert_equal(ti_last, 2)
+    _assert_chain_matches_oracle(tie_infix, edit, True, -1, "tie_f_eq_cand1_infix", Span(ti_ref), Span(ti_qry), True)
+
+    # 5. Boundary `f_cand == ai.span` (both via `need_fenwick == False` skip AND via drift inside `_fenwick_query`).
+    # Place `_CHAIN_WINDOW` off-diagonal distractors (with q > target.q) so anchor 0 is only reachable via Fenwick.
+    var bnd_skip = List[_Anchor]()
+    bnd_skip.append(_Anchor(0, 0, _SV_JUMP_PENALTY))
+    for i in range(_CHAIN_WINDOW):
+        bnd_skip.append(_Anchor(70 + i, 500 + i, 1))
+    var bnd_target = len(bnd_skip)
+    bnd_skip.append(_Anchor(200, 200, 50))
+    var bnd_skip_seqs = _make_seqs_for_anchors(300, 600, bnd_skip, 1501)
+    var bs_space = SearchSpace()
+    _ = _fenwick_chain(bnd_skip, edit, False, -1, bs_space.seeded)
+    assert_equal(bs_space.seeded.pred[bnd_target], -1, "f_cand == ai.span must NOT beat fresh anchor (-1)")
+    assert_equal(bs_space.seeded.dp[bnd_target], 50)
+    _assert_chain_matches_oracle(
+        bnd_skip,
+        edit,
+        False,
+        -1,
+        "boundary_f_eq_span_skip",
+        Span(bnd_skip_seqs[0]),
+        Span(bnd_skip_seqs[1]),
+        False,
+    )
+
+    # f_sc = _SV_JUMP_PENALTY + 1 -> f_cand == ai.span + 1 MUST beat -1.
+    var bnd_plus1 = List[_Anchor]()
+    bnd_plus1.append(_Anchor(0, 0, _SV_JUMP_PENALTY + 1))
+    for i in range(_CHAIN_WINDOW):
+        bnd_plus1.append(_Anchor(70 + i, 500 + i, 1))
+    bnd_plus1.append(_Anchor(200, 200, 50))
+    var bp_space = SearchSpace()
+    _ = _fenwick_chain(bnd_plus1, edit, False, -1, bp_space.seeded)
+    assert_equal(bp_space.seeded.pred[bnd_target], 0, "f_cand == ai.span + 1 must select Fenwick predecessor 0")
+    assert_equal(bp_space.seeded.dp[bnd_target], 51)
+    _assert_chain_matches_oracle(bnd_plus1, edit, False, -1, "boundary_f_eq_span_plus1")
+
+    # Drift-reduced boundary: f_ub > ai.span (so _fenwick_query executes), drift drops f_cand to exact ai.span.
+    # For anchor 0 (end r=65, q=65) -> target (456, 200, span=50): f_dr=391, f_dq=135, f_ddiff=256 -> f_pen=65.
+    var bnd_drift = List[_Anchor]()
+    bnd_drift.append(_Anchor(0, 0, _SV_JUMP_PENALTY + 1))
+    for i in range(_CHAIN_WINDOW):
+        bnd_drift.append(_Anchor(70 + i, 500 + i, 1))
+    bnd_drift.append(_Anchor(456, 200, 50))
+    var bd_space = SearchSpace()
+    _ = _fenwick_chain(bnd_drift, edit, True, -1, bd_space.seeded)
+    assert_equal(bd_space.seeded.pred[bnd_target], -1, "drift-reduced f_cand == ai.span must NOT beat -1")
+    assert_equal(bd_space.seeded.dp[bnd_target], 50)
+    _assert_chain_matches_oracle(bnd_drift, edit, True, -1, "boundary_f_eq_span_drift_infix")
+
+    # 6. `is_infix` + `max_cost` pruning (compare pruned infix vs unpruned global on identical anchors).
+    var prune_anchors = List[_Anchor]()
+    prune_anchors.append(_Anchor(0, 0, 120))
+    for i in range(_CHAIN_WINDOW + 4):
+        prune_anchors.append(_Anchor(140 + i * 6, 140 + i * 6, 1))
+    prune_anchors.append(_Anchor(1_100, 600, 40))
+    var pr_seqs = _make_seqs_for_anchors(1_200, 700, prune_anchors, 1601)
+    var pr_infix = SearchSpace()
+    var pr_global = SearchSpace()
+    var last_idx = len(prune_anchors) - 1
+    _ = _fenwick_chain(prune_anchors, edit, True, 50, pr_infix.seeded)
+    _ = _fenwick_chain(prune_anchors, edit, False, 50, pr_global.seeded)
+    assert_equal(pr_infix.seeded.pred[last_idx], -1, "infix max_cost must prune high-drift Fenwick jump")
+    assert_true(pr_global.seeded.pred[last_idx] >= 0, "global mode must NOT apply infix max_cost pruning")
+    _assert_chain_matches_oracle(
+        prune_anchors, edit, True, 50, "prune_infix_max50", Span(pr_seqs[0]), Span(pr_seqs[1]), False
+    )
+    _assert_chain_matches_oracle(
+        prune_anchors, edit, False, 50, "prune_global_max50", Span(pr_seqs[0]), Span(pr_seqs[1]), True
+    )
+    _assert_chain_matches_oracle(prune_anchors, affine, True, 100, "prune_infix_affine_max100")
+    _assert_chain_matches_oracle(prune_anchors, affine, True, 1200, "prune_infix_affine_max1200")
+
+    # 7. Deterministic pseudo-random stress corpus across densities, overlaps, SV jumps, modes, costs, max_cost.
+    var rng = UInt64(0xCAFEBABE12345678)
+    var cost_list: List[Costs] = [edit, affine, two_piece]
+    var max_costs: List[Int] = [-1, 20, 80, 300]
+    for trial in range(24):
+        rng = rng * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+        var n_a = 1 + Int((rng >> 32) % 130)
+        var raw = List[_Anchor](capacity=n_a)
+        var r_cur = 0
+        var q_cur = 0
+        for _ in range(n_a):
+            rng = rng * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+            var step_r = Int((rng >> 20) % 40)
+            var step_q = Int((rng >> 28) % 40)
+            var span_v = 1 + Int((rng >> 36) % 90)
+            if (rng & 7) == 0:
+                step_r += Int((rng >> 44) % 400)
+            if (rng & 15) == 0:
+                step_q += Int((rng >> 50) % 400)
+            r_cur += step_r
+            q_cur += step_q
+            raw.append(_Anchor(r_cur, q_cur, span_v))
+        var anchors = List[_Anchor](capacity=len(raw))
+        for a in raw:
+            if len(anchors) > 0 and anchors[len(anchors) - 1].r == a.r and anchors[len(anchors) - 1].q == a.q:
+                if a.span > anchors[len(anchors) - 1].span:
+                    anchors[len(anchors) - 1] = a
+                continue
+            anchors.append(a)
+        var c = cost_list[trial % len(cost_list)]
+        var is_inf = (trial & 1) == 1
+        var mc = max_costs[trial % len(max_costs)]
+        _assert_chain_matches_oracle(
+            anchors,
+            c,
+            is_inf,
+            mc,
+            String("rand_trial_", trial),
+            require_no_internal_tie=False,
+        )
 
 
 def main() raises:

@@ -37,7 +37,8 @@ from karan import (
     scores,
     search,
 )
-from karan.common import SubstitutionDType, SymbolDType
+from karan.common import DeviceScope, SubstitutionDType, SymbolDType
+from karan.device_edit import device_edit_distances
 from karan.gotoh import AffineGapCosts, Rectangle, RowPath, linear_path
 from max.gpu.host import DeviceContext
 from mm2_seeds import Mm2Index, mm2_seeds
@@ -1049,6 +1050,149 @@ def test_infix_and_ends_free_ties_batch_determinism() raises:
                         )
 
     assert_true(saw_tie_diff, "expected corpus to trigger at least one LEFT vs RIGHT tie difference")
+
+
+def _make_seq_with_alphabet(length: Int, alphabet: String, mut state: UInt64) -> String:
+    var alpha = alphabet.as_bytes()
+    var k = len(alpha)
+    var out = List[UInt8](capacity=length)
+    for _ in range(length):
+        out.append(alpha[Int(lcg_next(state) % UInt64(k))])
+    return String(unsafe_from_utf8=out)
+
+
+def _mutate_with_alphabet_det(src: String, alphabet: String, sub_pct: Int, indel_pct: Int, mut state: UInt64) -> String:
+    var alpha = alphabet.as_bytes()
+    var k = len(alpha)
+    var bytes = src.as_bytes()
+    var out = List[UInt8](capacity=len(bytes) + len(bytes) // 4 + 4)
+    for i in range(len(bytes)):
+        var roll = Int(lcg_next(state) % 100)
+        if roll < indel_pct // 2:
+            out.append(alpha[Int(lcg_next(state) % UInt64(k))])
+            out.append(bytes[i])
+        elif roll < indel_pct:
+            continue
+        elif roll < indel_pct + sub_pct:
+            var cur = bytes[i]
+            var next_b = alpha[Int(lcg_next(state) % UInt64(k))]
+            if next_b == cur and k > 1:
+                next_b = alpha[(Int(lcg_next(state) % UInt64(k - 1)) + 1) % k]
+            out.append(next_b)
+        else:
+            out.append(bytes[i])
+    return String(unsafe_from_utf8=out)
+
+
+def _assert_device_tier_batch(
+    scope: DeviceScope,
+    patterns: List[String],
+    texts: List[String],
+    label: String,
+    threads: Int = 1,
+) raises:
+    var got = device_edit_distances(scope, patterns, texts, threads)
+    var want = distances(patterns, texts, Costs.edit(), Mode.GLOBAL, threads=1)
+    assert_equal(len(got), len(want), String(label, " len"))
+    for i in range(len(want)):
+        assert_equal(
+            got[i],
+            want[i],
+            String(label, " i=", i, " plen=", patterns[i].byte_length(), " tlen=", texts[i].byte_length()),
+        )
+
+
+def _append_tier_cases(
+    mut patterns: List[String],
+    mut texts: List[String],
+    lengths: List[Int],
+    mut state: UInt64,
+):
+    for idx in range(len(lengths)):
+        var plen = lengths[idx]
+        var extra = 0 if idx % 3 == 0 else (1 + Int(lcg_next(state) % UInt64(min(plen, 37))))
+        var alpha = "ACGTN" if idx % 4 == 0 else DNA
+        var pat = _make_seq_with_alphabet(plen, alpha, state)
+        var txt = _make_seq_with_alphabet(plen + extra, alpha, state) if idx % 5 == 0 else pat
+        if idx % 5 != 0:
+            if idx % 2 == 1:
+                txt = _mutate_with_alphabet_det(pat, alpha, 15, 8, state)
+                if txt.byte_length() < plen:
+                    txt += _make_seq_with_alphabet(plen - txt.byte_length() + extra, alpha, state)
+            elif extra > 0:
+                txt += _make_seq_with_alphabet(extra, alpha, state)
+        patterns.append(pat^)
+        texts.append(txt^)
+        # Exact identical pair at every boundary length.
+        var eq = _make_seq_with_alphabet(plen, DNA, state)
+        patterns.append(eq)
+        texts.append(eq^)
+        # High-divergence / homopolymer mismatch stress.
+        var all_a = "A" * plen
+        var all_t = "T" * (plen + (idx % 3))
+        patterns.append(all_a^)
+        texts.append(all_t^)
+
+
+def test_device_edit_distances_tier_parity() raises:
+    """Metal/GPU `device_edit_distances` tier-crossing parity against CPU exact `distances(...)`:
+    exercises all 3 `myers_kernel` tiers (`W=4`: <=256 bp, `W=16`: 257..1024 bp, `W=64`: 1025..1500 bp),
+    exact boundary lengths (1, 64, 65, 256, 257, 1024, 1025 bp), and mixed-tier batches."""
+    if DeviceContext.number_of_devices() <= 0 or not gpu_available():
+        print("    skipped: no GPU device available")
+        return
+
+    var scope = DeviceScope(0)
+    var state = UInt64(0x51A7BEEF90123456)
+
+    # Tier W=4 (max_words <= 4, pattern <= 256 bp).
+    var w4_lens: List[Int] = [1, 2, 63, 64, 65, 128, 192, 255, 256]
+    var w4_p = List[String]()
+    var w4_t = List[String]()
+    _append_tier_cases(w4_p, w4_t, w4_lens, state)
+    _assert_device_tier_batch(scope, w4_p, w4_t, "tier_W4_t1", threads=1)
+    _assert_device_tier_batch(scope, w4_p, w4_t, "tier_W4_t4", threads=4)
+
+    # Tier W=16 (5 <= max_words <= 16, pattern 257..1024 bp).
+    var w16_lens: List[Int] = [257, 300, 512, 768, 1023, 1024]
+    var w16_p = List[String]()
+    var w16_t = List[String]()
+    _append_tier_cases(w16_p, w16_t, w16_lens, state)
+    _assert_device_tier_batch(scope, w16_p, w16_t, "tier_W16_t1", threads=1)
+    _assert_device_tier_batch(scope, w16_p, w16_t, "tier_W16_t4", threads=4)
+
+    # Tier W=64 (17 <= max_words <= 64, pattern 1025..1500 bp).
+    var w64_lens: List[Int] = [1025, 1088, 1200, 1400, 1500]
+    var w64_p = List[String]()
+    var w64_t = List[String]()
+    _append_tier_cases(w64_p, w64_t, w64_lens, state)
+    _assert_device_tier_batch(scope, w64_p, w64_t, "tier_W64_t1", threads=1)
+    _assert_device_tier_batch(scope, w64_p, w64_t, "tier_W64_t4", threads=4)
+
+    # Mixed-tier batch spanning every boundary length and > 32 pairs (triggers `_order_pairs` sorting).
+    var mixed_lens: List[Int] = [1, 64, 65, 256, 257, 1024, 1025, 1500, 1024, 64, 257, 1, 1025, 256, 65]
+    var mix_p = List[String]()
+    var mix_t = List[String]()
+    _append_tier_cases(mix_p, mix_t, mixed_lens, state)
+    assert_true(len(mix_p) > 32, "mixed-tier batch must exceed warp sorting threshold of 32")
+    _assert_device_tier_batch(scope, mix_p, mix_t, "mixed_tier_t1", threads=1)
+    _assert_device_tier_batch(scope, mix_p, mix_t, "mixed_tier_t4", threads=4)
+
+    # High-level GPU `distances(...)` with mixed orientation (both ref <= qry and ref > qry).
+    var hl_r = List[String]()
+    var hl_q = List[String]()
+    for i in range(len(mix_p)):
+        if i % 2 == 0:
+            hl_r.append(mix_p[i])
+            hl_q.append(mix_t[i])
+        else:
+            hl_r.append(mix_t[i])
+            hl_q.append(mix_p[i])
+    var gpu_hl = distances(hl_r, hl_q, Costs.edit(), Mode.GLOBAL, placement=Placement.on_gpu(0, 4))
+    var cpu_hl = distances(hl_r, hl_q, Costs.edit(), Mode.GLOBAL, threads=1)
+    assert_equal(len(gpu_hl), len(cpu_hl))
+    for i in range(len(cpu_hl)):
+        assert_equal(gpu_hl[i], cpu_hl[i], String("highlevel_mixed_tier i=", i))
 
 
 # endregion Determinism Tests

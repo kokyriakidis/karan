@@ -30,7 +30,11 @@ from karan import (
     search,
 )
 from karan.cigar import cigar_runs
+from karan.engines import spelled_from_lanes
 from karan.errors import AlignmentError
+from karan.penalties import ALIGNED, penalties_of
+from karan.search_space import SearchSpace
+from karan.wavefront import HISTORY_LIMIT
 from oracle import ENDS, Model, check_alignment, optimum, priced, rule_span
 
 
@@ -1502,6 +1506,196 @@ def test_band_doubling_reuse_torture() raises:
 
     # 6. Empty pair after heavy multi-round reuse.
     _assert_edit_matches_fresh(aligner, "".as_bytes(), "".as_bytes(), Mode.GLOBAL, no_band, "bd_step6_empty")
+
+
+def _assert_same_aln(got: Alignment, want: Alignment, label: String) raises:
+    assert_equal(got.cost, want.cost, String(label, " cost"))
+    assert_equal(got.score, want.score, String(label, " score"))
+    assert_equal(got.reference_start, want.reference_start, String(label, " ref_start"))
+    assert_equal(got.reference_end, want.reference_end, String(label, " ref_end"))
+    assert_equal(got.query_start, want.query_start, String(label, " qry_start"))
+    assert_equal(got.query_end, want.query_end, String(label, " qry_end"))
+    assert_equal(got.cigar, want.cigar, String(label, " cigar"))
+
+
+def test_spelled_from_lanes_and_ksw_rewrite_torture() raises:
+    """Torture-tests `spelled_from_lanes` / `ksw_rewrite` unique-path guards and fallbacks:
+    0-edit exact matches, 0-indel pairs with `cost < gap(1,T)+gap(1,F)` and `cost >= gap(1,T)+gap(1,F)`
+    (including custom costs where `1D+1I == 2X`), asymmetric gap costs, multi-indel ties, and
+    `Mode.INFIX` / `Mode.ends_free` / `Mode.GLOBAL` under `KSW2` / `LEFT` / `RIGHT`, asserting exact
+    parity between batched `alignments(...)`, single-pair `align(...)`, and direct `spelled_from_lanes`."""
+    var refs = List[String]()
+    var qs = List[String]()
+
+    # Exact match (0 edits)
+    refs.append("ACGTACGTACGTACGT")
+    qs.append("ACGTACGTACGTACGT")
+    # 1 mismatch (0 indels, cost < gap(1,T)+gap(1,F))
+    refs.append("ACGTACGTACGTACGT")
+    qs.append("ACGTACGCACGTACGT")
+    # 2 mismatches where 1D+1I competes directly with 2X (AC vs CA flanked by anchors)
+    refs.append("GGACGG")
+    qs.append("GGCAGG")
+    refs.append("ACGTACGTACGTACGT")
+    qs.append("ACGTACGTAGTCACGT")
+    # 3 mismatches (cost > gap(1,T)+gap(1,F))
+    refs.append("ACGTACGTACGTACGT")
+    qs.append("ATGTACGCACGTACAT")
+    # Multi-indel ties: homopolymer & tandem repeat shifts
+    refs.append("AAAAAAAACCCCCCCC")
+    qs.append("AAAAAAACCCCCCC")
+    refs.append("ATATATATATATATAT")
+    qs.append("ATATATATATAT")
+    refs.append("ACACACACACACACAC")
+    qs.append("ACACACACGTACACAC")
+    # Mixed indels & swaps with flanking sequence for INFIX / ends_free
+    refs.append("TTTTGGGGACGTACGTAAAACCCC")
+    qs.append("ACGTGCATACGT")
+    refs.append("CCCGTTACACGTTACGGAAACCC")
+    qs.append("TTAGCACGTACG")
+    # Asymmetric indel-rich pair
+    refs.append("ACGTACGTACGTACGTACGT")
+    qs.append("ACGTTACGTTACG")
+    refs.append("ACGTTACGTTACG")
+    qs.append("ACGTACGTACGTACGTACGT")
+    # Multiple spaced 2X swaps
+    refs.append("TTACGGTTACGGTACGTT")
+    qs.append("TTGCAGTTGCAAGTACTT")
+    # Short boundary pairs
+    refs.append("AC")
+    qs.append("CA")
+    refs.append("A")
+    qs.append("A")
+    refs.append("A")
+    qs.append("C")
+
+    var cost_names: List[String] = [
+        "edit",
+        "lin_4_4_2eq2x",
+        "aff_4_2_2_2eq2x",
+        "aff_3_1_2_2eq2x",
+        "aff_5_1_4_2eq2x",
+        "tp_4_2_2_6_1_2eq2x",
+        "asym_del_cheap_2eq2x",
+        "asym_ins_cheap_2eq2x",
+        "asym_del_very_cheap",
+        "asym_ins_very_cheap",
+        "asym_5_4_2_d2_1",
+        "asym_twopiece",
+    ]
+    var costs_list: List[Costs] = [
+        Costs.edit(),
+        Costs.linear(4, 4),
+        Costs.affine(4, 2, 2),
+        Costs.affine(3, 1, 2),
+        Costs.affine(5, 1, 4),
+        Costs.two_piece(4, 2, 2, 6, 1),
+        Costs.affine(4, 3, 2).with_deletions(1, 2),
+        Costs.affine(4, 1, 2).with_deletions(3, 2),
+        Costs.affine(6, 5, 2).with_deletions(1, 1),
+        Costs.affine(6, 1, 1).with_deletions(5, 2),
+        Costs.affine(5, 4, 2).with_deletions(2, 1),
+        Costs.two_piece(6, 2, 3, 7, 1).with_deletions(1, 2, 5, 1),
+    ]
+
+    var mode_names: List[String] = [
+        "GLOBAL",
+        "INFIX",
+        "ends_free_6_6_2_2",
+        "ends_free_8_0_0_4",
+    ]
+    var modes: List[Mode] = [
+        Mode.GLOBAL,
+        Mode.INFIX,
+        Mode.ends_free(reference_start=6, reference_end=6, query_start=2, query_end=2),
+        Mode.ends_free(reference_start=8, reference_end=0, query_start=0, query_end=4),
+    ]
+
+    var tie_names: List[String] = ["KSW2", "LEFT", "RIGHT"]
+    var tie_rules: List[Ties] = [Ties.KSW2, Ties.LEFT, Ties.RIGHT]
+
+    for c_idx in range(len(costs_list)):
+        var c = costs_list[c_idx]
+        var cname = cost_names[c_idx]
+        for m_idx in range(len(modes)):
+            var m = modes[m_idx]
+            var mname = mode_names[m_idx]
+            for t_idx in range(len(tie_rules)):
+                var rule = tie_rules[t_idx]
+                var tname = tie_names[t_idx]
+                for eqx_flag in [True, False]:
+                    var b1 = alignments(refs, qs, c, m, ties=rule, eqx=eqx_flag, threads=1)
+                    var b4 = alignments(refs, qs, c, m, ties=rule, eqx=eqx_flag, threads=4)
+                    assert_equal(len(b1), len(refs))
+                    assert_equal(len(b4), len(refs))
+                    for i in range(len(refs)):
+                        var single = align(refs[i], qs[i], c, m, ties=rule, eqx=eqx_flag)
+                        var lbl = String(cname, " ", mname, " ", tname, " eqx=", eqx_flag, " i=", i)
+                        _assert_same_aln(b1[i], single, String("b1 ", lbl))
+                        _assert_same_aln(b4[i], single, String("b4 ", lbl))
+
+    # Direct `spelled_from_lanes` torture for 0-indel diagonal lane moves under `Ties.KSW2`:
+    # verifies exact-match skip, `cost < gap(1,T)+gap(1,F)` unique-path skip, AND that
+    # `cost == gap(1,T)+gap(1,F)` (`1D+1I == 2X`) is NOT wrongly skipped!
+    var diag_pairs_r: List[String] = ["ACGTACGT", "ACGTACGT", "GGACGG", "AC", "ACGTACGT"]
+    var diag_pairs_q: List[String] = ["ACGTACGT", "ACGTGCGT", "GGCAGG", "CA", "ATGCAGGT"]
+    var diag_mismatches: List[Int] = [0, 1, 2, 2, 3]
+    var diag_costs: List[Costs] = [
+        Costs.edit(),
+        Costs.linear(4, 4),
+        Costs.affine(4, 2, 2),
+        Costs.affine(3, 1, 2),
+        Costs.affine(4, 3, 2).with_deletions(1, 2),
+        Costs.affine(4, 1, 2).with_deletions(3, 2),
+        Costs.two_piece(4, 2, 2, 6, 1),
+    ]
+    var diag_cnames: List[String] = [
+        "edit",
+        "lin_4_4",
+        "aff_4_2_2",
+        "aff_3_1_2",
+        "asym_del_2eq2x",
+        "asym_ins_2eq2x",
+        "tp_4_2_2_6_1",
+    ]
+    var space = SearchSpace()
+    var saw_eq_threshold = False
+    for c_idx in range(len(diag_costs)):
+        var c = diag_costs[c_idx]
+        var pen = penalties_of(c)
+        var one_del_ins = c.gap(1, True) + c.gap(1, False)
+        for p_idx in range(len(diag_pairs_r)):
+            var r_s = diag_pairs_r[p_idx]
+            var q_s = diag_pairs_q[p_idx]
+            var n = r_s.byte_length()
+            var mm = diag_mismatches[p_idx]
+            var diag_cost = mm * c.mismatch
+            if diag_cost == one_del_ins and mm == 2:
+                saw_eq_threshold = True
+            for eqx_flag in [True, False]:
+                var moves = List[UInt8](length=n, fill=UInt8(ALIGNED))
+                var span_arr: Array[Int, 4] = [0, n, 0, n]
+                var spelled = spelled_from_lanes(
+                    r_s.as_bytes(),
+                    q_s.as_bytes(),
+                    diag_cost,
+                    moves^,
+                    span_arr.unsafe_ptr(),
+                    pen,
+                    c,
+                    Mode.GLOBAL,
+                    Band(),
+                    Ties.KSW2,
+                    eqx_flag,
+                    HISTORY_LIMIT,
+                    space,
+                )
+                assert_true(Bool(spelled), "spelled_from_lanes should succeed")
+                var got = spelled.value().copy()
+                var want = align(r_s, q_s, c, Mode.GLOBAL, ties=Ties.KSW2, eqx=eqx_flag)
+                var lbl = String("direct ", diag_cnames[c_idx], " p=", p_idx, " eqx=", eqx_flag)
+                _assert_same_aln(got, want, lbl)
+    assert_true(saw_eq_threshold, "expected custom costs hitting exact 1D+1I == 2X threshold")
 
 
 def main() raises:

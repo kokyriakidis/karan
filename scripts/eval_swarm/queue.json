@@ -1146,13 +1146,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w16-validation",
       "created_at": "2026-12-25T22:44:42+00:00",
-      "updated_at": "2026-12-25T22:44:42+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T23:12:20+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T23:12:14+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10362.943 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 8994.793 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 537.246 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 4723.921 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_long  [ 492.403 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 356.544 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_seeded  [ 19.265 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 15s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added 3 Round 4 validation tests: (1) tests/test_seeded.mojo::test_fenwick_chain_matches_naive_oracle (O(N^2) oracle parity for dp/pred/best_last/CIGAR across collinear, overlapping, SV-drift, exact f_cand==cand1 global+infix ties, boundary f_cand==ai.span skip & drift & +1, is_infix+max_cost pruning, 24 random trials); (2) tests/test_redteam.mojo::test_spelled_from_lanes_and_ksw_rewrite_torture (0-edit, 0-indel < and >= gap(1,T)+gap(1,F) incl 1D+1I==2X custom/asymmetric/two-piece costs, multi-indel ties, GLOBAL/INFIX/ends_free under KSW2/LEFT/RIGHT & eqx=T/F, batch vs align + direct spelled_from_lanes); (3) tests/test_determinism.mojo::test_device_edit_distances_tier_parity (GPU W=4/W=16/W=64/mixed-tier + exact boundaries 1,64,65,256,257,1024,1025,1500 bp vs CPU distances, threads=1/4, high-level GPU distances). Formatted 3 owned files. All 7 suites pass (176/176, 0 warnings) in both tests/run.sh (14s) and -D ASSERT=all -Werror (test_alignment 106/106, test_determinism 14/14, test_ksw2 11/11, test_ksw_ties 8/8, test_long 14/14, test_redteam 12/12, test_seeded 11/11).",
+      "review_history": [],
+      "submitted_at": "2026-12-25T23:12:20+00:00"
     }
   ]
 }
