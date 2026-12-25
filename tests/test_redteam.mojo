@@ -2,6 +2,7 @@
 
 from std.testing import TestSuite, assert_equal, assert_true
 
+from karan.cigar import text_of
 from karan import (
     Aligner,
     Alignment,
@@ -391,7 +392,7 @@ def test_sentinel_bytes_refused_everywhere() raises:
     for sv in sentinels:
         var bad_bytes: List[UInt8] = [65, 67, sv, 71, 84]
         var ok_bytes: List[UInt8] = [65, 67, 71, 84, 65]
-        var bad_str = String(unsafe_from_utf8=bad_bytes)
+        var bad_str = text_of(Span(bad_bytes))
         var ok_str = String(unsafe_from_utf8=ok_bytes)
         var bad_refs: List[String] = [ok_str, bad_str]
         var ok_refs: List[String] = [ok_str, ok_str]

@@ -374,6 +374,14 @@ def align(mut self, reference: ImmSpan[UInt8], query: ImmSpan[UInt8], costs: Cos
 
 `align` under a cap over the two sequences' bytes, through this aligner's memory.
 
+#### `align_seeded`
+
+```mojo
+def align_seeded(mut self, reference: ImmSpan[UInt8], query: ImmSpan[UInt8], seeds: ImmSpan[Seed], costs: Costs = Costs.edit(), mode: Mode = Mode.GLOBAL, *, max_gap_wfa: Int = Int(16384), max_cost: Int = Int(-1), band: Band = Band(), ties: Ties = Ties.KSW2, eqx: Bool = True, max_memory: Int = Int(83886080), runs: Bool = False) -> Optional[Alignment]
+```
+
+Seed-anchored alignment for megabase-length alleles (`Mode.GLOBAL`) and SV-tolerant semi-global read placement (`Mode.INFIX`). Chains forward-strand `seeds` in O(N log N) and fills only inter-anchor gaps and ends through this aligner workspace.
+
 ### `Device`
 
 ```mojo
