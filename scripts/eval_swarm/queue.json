@@ -864,13 +864,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w12-validation",
       "created_at": "2026-12-25T22:07:33+00:00",
-      "updated_at": "2026-12-25T22:07:33+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-25T22:34:18+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-25T22:34:13+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9930.892 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9050.439 ] 13 tests run: 13 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 544.490 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 4803.850 ] 8 tests run: 8 passed , 0 failed , 0 skipped \nok    test_long  [ 498.512 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 292.894 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_seeded  [ 12.600 ] 10 tests run: 10 passed , 0 failed , 0 skipped \nTotal wall time: 15s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added 4 Round 3 validation tests across tests/test_ksw2.mojo (+1: test_ksw_extd2_width_parity_all_flags, >4000 checks comparing [16,16] vs [16,32] vs [16,64] across all flags/bands/zdrops/bonuses/empty/1bp/wildcards/swapped gaps), tests/test_determinism.mojo (+1: test_infix_and_ends_free_ties_batch_determinism, 300-pair batch for INFIX and ends_free with Ties.LEFT/RIGHT across 1/4/18T exercising PackedTexts reversal), and tests/test_redteam.mojo (+2: test_multistrip_local_and_reach_back_torture covering narrow Int16 + wide Int32 >32767 multi-strip 4kbp local + planted ties + oracle short cases + asym/empty, and test_band_doubling_reuse_torture on single Aligner(warm=True) vs fresh). All 7 suites pass 173/173 with 0 warnings under both tests/run.sh (15s) and -D ASSERT=all -Werror (51s); /tmp/k_* cleaned.",
+      "review_history": [],
+      "submitted_at": "2026-12-25T22:34:18+00:00"
     }
   ]
 }

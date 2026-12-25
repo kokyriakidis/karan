@@ -896,6 +896,161 @@ def test_linear_path_3k_8k_thread_determinism() raises:
             assert_same_alignment(got, base, String("linear_path_big len=", length, " t=", t))
 
 
+def _make_infix_tie_corpus() -> Tuple[List[String], List[String]]:
+    """Builds a 300-pair batch covering empty, len-1, unequal lengths, homopolymers, and repeats to trigger
+    tie-breaking and exercise flat `PackedTexts` / `ByteTexts` reversal paths across 1/4/18 threads."""
+    var state: UInt64 = 0x9E3779B97F4A7C15
+    var refs = List[String](capacity=300)
+    var qs = List[String](capacity=300)
+
+    # Edge cases at the head of the batch.
+    refs.append("")
+    qs.append("")
+    refs.append("")
+    qs.append("ACGTACGT")
+    refs.append("ACGTACGT")
+    qs.append("")
+    refs.append("A")
+    qs.append("A")
+    refs.append("A")
+    qs.append("C")
+    refs.append("A")
+    qs.append("AAAAACGTAAAA")
+    refs.append("TTTTACGTGGGG")
+    qs.append("T")
+    # Explicit tie-inducing homopolymers and tandem repeats.
+    refs.append("AAAAACAAAAACAAAAA")
+    qs.append("AAAACAAAA")
+    refs.append("GGGGGAAAAACCCCCAAAAAGGGGG")
+    qs.append("AAAAA")
+    refs.append("ATATATATATATATATATATATAT")
+    qs.append("ATATATAT")
+    refs.append("CCCCCATTTTTCCCCCATTTTTCCCCC")
+    qs.append("CCATTTTCC")
+
+    # Fill to 300 pairs with a mix of empty, len-1, unequal, homopolymer-tie, and mutated DNA pairs.
+    while len(refs) < 300:
+        var i = len(refs)
+        var bucket = i % 10
+        if bucket == 0:
+            refs.append("")
+            qs.append(make_dna(1 + (i % 24), state))
+        elif bucket == 1:
+            refs.append(make_dna(1 + (i % 24), state))
+            qs.append("")
+        elif bucket == 2:
+            refs.append("A" * (1 + (i % 2)))
+            qs.append(make_dna(1 + (i % 30), state))
+        elif bucket == 3:
+            # Unequal: short query inside long ref with repeated motif for ties.
+            var unit = "A" * (3 + (i % 5)) + "C"
+            refs.append(unit * 8 + make_dna(20, state) + unit * 6)
+            qs.append(unit * 2)
+        elif bucket == 4:
+            # Unequal: long query vs short ref.
+            var r = make_dna(10 + (i % 15), state)
+            var q = make_dna(40 + (i % 30), state) + r + make_dna(40 + (i % 25), state)
+            refs.append(r^)
+            qs.append(q^)
+        elif bucket == 5:
+            # Homopolymer insertion/deletion ties.
+            var base_c = "A" if (i % 2 == 0) else "G"
+            var alt_c = "C" if (i % 2 == 0) else "T"
+            var left = base_c * (6 + (i % 12))
+            var right = base_c * (6 + ((i * 3) % 12))
+            refs.append(left + alt_c + right)
+            qs.append(base_c * (4 + (i % 8)) + alt_c + base_c * (4 + (i % 8)))
+        elif bucket == 6:
+            # Tandem repeat pairs.
+            var r = make_repeat_dna(60 + (i % 90), 2 + (i % 4), state)
+            var q = mutate_dna(r, 8, 6, state)
+            refs.append(r^)
+            qs.append(q^)
+        else:
+            var rlen = 12 + (i % 140)
+            var r = make_dna(rlen, state)
+            var q = mutate_dna(r, 6 + (i % 12), 5, state)
+            refs.append(r^)
+            qs.append(q^)
+
+    return (refs^, qs^)
+
+
+def test_infix_and_ends_free_ties_batch_determinism() raises:
+    """Torture-tests `Mode.INFIX` and `Mode.ends_free` batch determinism for BOTH `Ties.LEFT` and `Ties.RIGHT`
+    across 1T vs 4T vs 18T (empty, len-1, unequal lengths, homopolymer ties) over flat `PackedTexts` reversal."""
+    var corpus = _make_infix_tie_corpus()
+    ref refs = corpus[0]
+    ref qs = corpus[1]
+    var n = len(refs)
+
+    var mode_names: List[String] = [
+        "INFIX",
+        "ends_free(8,5,3,7)",
+        "ends_free(15,0,6,0)",
+        "ends_free(0,15,0,6)",
+    ]
+    var modes: List[Mode] = [
+        Mode.INFIX,
+        Mode.ends_free(reference_start=8, reference_end=5, query_start=3, query_end=7),
+        Mode.ends_free(reference_start=15, reference_end=0, query_start=6, query_end=0),
+        Mode.ends_free(reference_start=0, reference_end=15, query_start=0, query_end=6),
+    ]
+    var cost_names: List[String] = ["edit", "affine(4,6,2)"]
+    var cost_list: List[Costs] = [Costs.edit(), Costs.affine(4, 6, 2)]
+    var rules: List[Ties] = [Ties.LEFT, Ties.RIGHT]
+    var rule_names: List[String] = ["LEFT", "RIGHT"]
+
+    var saw_tie_diff = False
+    for c_idx in range(len(cost_list)):
+        var cost = cost_list[c_idx]
+        var cname = cost_names[c_idx]
+        for m_idx in range(len(modes)):
+            var mode = modes[m_idx]
+            var mname = mode_names[m_idx]
+            var left_base = alignments(refs, qs, cost, mode, ties=Ties.LEFT, threads=1)
+            var right_base = alignments(refs, qs, cost, mode, ties=Ties.RIGHT, threads=1)
+            assert_equal(len(left_base), n)
+            assert_equal(len(right_base), n)
+
+            for i in range(n):
+                if (
+                    left_base[i].reference_start != right_base[i].reference_start
+                    or left_base[i].query_start != right_base[i].query_start
+                    or left_base[i].cigar != right_base[i].cigar
+                ):
+                    saw_tie_diff = True
+                assert_equal(
+                    left_base[i].cost,
+                    right_base[i].cost,
+                    String("left!=right cost ", cname, " ", mname, " i=", i),
+                )
+
+            for r_idx in range(len(rules)):
+                var rule = rules[r_idx]
+                var rname = rule_names[r_idx]
+                ref base = left_base if r_idx == 0 else right_base
+                for t in thread_counts():
+                    var got = alignments(refs, qs, cost, mode, ties=rule, threads=t)
+                    assert_equal(len(got), n)
+                    for i in range(n):
+                        var lbl = String(cname, " ", mname, " ties=", rname, " t=", t, " i=", i)
+                        assert_same_alignment(got[i], base[i], lbl)
+                        var spans = cigar_spans(got[i].cigar)
+                        assert_equal(spans[0], got[i].reference_end - got[i].reference_start, String(lbl, " rspan"))
+                        assert_equal(spans[1], got[i].query_end - got[i].query_start, String(lbl, " qspan"))
+                        assert_true(
+                            0 <= got[i].reference_start and got[i].reference_end <= refs[i].byte_length(),
+                            String(lbl, " rbounds"),
+                        )
+                        assert_true(
+                            0 <= got[i].query_start and got[i].query_end <= qs[i].byte_length(),
+                            String(lbl, " qbounds"),
+                        )
+
+    assert_true(saw_tie_diff, "expected corpus to trigger at least one LEFT vs RIGHT tie difference")
+
+
 # endregion Determinism Tests
 
 

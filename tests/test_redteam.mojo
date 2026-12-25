@@ -1227,5 +1227,282 @@ def test_long_aligner_reuse_torture() raises:
     _assert_long_aligns_equal(r7_got, r7_want, "step7_rev_after_chains")
 
 
+def _score_acgt_cigar(
+    ref_b: Span[UInt8, _],
+    qry_b: Span[UInt8, _],
+    al: Alignment,
+    mat: Span[Int8, _],
+    opening: Int,
+    extension: Int,
+) -> Int:
+    """Independently rescores an ACGT affine-gap alignment from its raw CIGAR and bounds."""
+    var ri = al.reference_start
+    var qi = al.query_start
+    var runs = cigar_runs(al.cigar)
+    var ops = runs[0].copy()
+    var lens = runs[1].copy()
+    var total = 0
+    for k in range(len(ops)):
+        var op = ops[k]
+        var count = lens[k]
+        if op == UInt8(ord("=")) or op == UInt8(ord("X")) or op == UInt8(ord("M")):
+            for _ in range(count):
+                var a = _acgt_idx(ref_b[ri])
+                var b = _acgt_idx(qry_b[qi])
+                total += Int(mat[a * 4 + b])
+                ri += 1
+                qi += 1
+        elif op == UInt8(ord("D")):
+            total += opening + count * extension
+            ri += count
+        elif op == UInt8(ord("I")):
+            total += opening + count * extension
+            qi += count
+    if ri != al.reference_end or qi != al.query_end:
+        return Int.min
+    return total
+
+
+def _acgt_idx(b: UInt8) -> Int:
+    if b == UInt8(ord("A")):
+        return 0
+    if b == UInt8(ord("C")):
+        return 1
+    if b == UInt8(ord("G")):
+        return 2
+    return 3
+
+
+def _check_local_scoring_case(
+    ref_s: String,
+    qry_s: String,
+    scoring: Scoring,
+    mat: Span[Int8, _],
+    opening: Int,
+    extension: Int,
+    label: String,
+    check_oracle: Bool = False,
+) raises:
+    var ref_b = ref_s.as_bytes()
+    var qry_b = qry_s.as_bytes()
+    var al = align(ref_s, qry_s, scoring, Mode.local())
+    var sc = score(ref_s, qry_s, scoring, Mode.local())
+    assert_equal(al.score, sc, String(label, " al.score==score"))
+    assert_equal(-al.cost, al.score, String(label, " -al.cost==al.score"))
+    assert_true(0 <= al.reference_start and al.reference_start <= al.reference_end, String(label, " r_order"))
+    assert_true(al.reference_end <= len(ref_b), String(label, " r_end"))
+    assert_true(0 <= al.query_start and al.query_start <= al.query_end, String(label, " q_order"))
+    assert_true(al.query_end <= len(qry_b), String(label, " q_end"))
+    assert_equal(
+        _score_acgt_cigar(ref_b, qry_b, al, mat, opening, extension),
+        al.score,
+        String(label, " cigar_rescore"),
+    )
+    if al.score == 0:
+        assert_equal(al.cigar, "", String(label, " zero_score_empty_cigar"))
+        assert_equal(al.reference_start, al.reference_end, String(label, " zero_score_rspan"))
+        assert_equal(al.query_start, al.query_end, String(label, " zero_score_qspan"))
+    if check_oracle:
+        var m = _model_for_scoring(scoring, Mode.local(), len(ref_b), len(qry_b))
+        var want = optimum(m, ref_s, qry_s).value()
+        assert_equal(sc, want, String(label, " oracle_score"))
+        var chk = check_alignment(
+            m, ref_s, qry_s, al.cigar, al.reference_start, al.reference_end, al.query_start, al.query_end
+        )
+        assert_equal(chk.score, want, String(label, " oracle_check_score"))
+
+
+def test_multistrip_local_and_reach_back_torture() raises:
+    """Torture-tests multi-strip `Scoring` local alignment and `reach_back` tie-breaking across both
+    Int16 (narrow) and Int32 (wide) non-uniform substitution matrices, short oracle cases, 4,000 bp
+    multi-strip pairs with planted identical islands, asymmetric lengths, and empty sequences."""
+    var ab = "ACGT"
+    # Narrow (Int16) non-uniform asymmetric matrix.
+    var mat_narrow: List[Int8] = [
+        6,
+        -2,
+        -5,
+        -3,
+        -2,
+        7,
+        -6,
+        -3,
+        -5,
+        -6,
+        5,
+        -2,
+        -3,
+        -3,
+        -2,
+        8,
+    ]
+    var sc_narrow = Scoring.tabulated(ab, mat_narrow.copy(), opening=-4, extension=-2)
+
+    # Wide (Int32) non-uniform matrix: at 4,000 bp high-scoring matches exceed Int16.max (32,767).
+    var mat_wide: List[Int8] = [
+        120,
+        -90,
+        -110,
+        -85,
+        -90,
+        125,
+        -105,
+        -95,
+        -110,
+        -105,
+        118,
+        -88,
+        -85,
+        -95,
+        -88,
+        127,
+    ]
+    var sc_wide = Scoring.tabulated(ab, mat_wide.copy(), opening=-30, extension=-15)
+
+    # 1. Short cases checked directly against exact oracle DP.
+    var short_cases = List[Tuple[String, String]]()
+    short_cases.append(("", ""))
+    short_cases.append(("", "ACGT"))
+    short_cases.append(("ACGT", ""))
+    short_cases.append(("A", "A"))
+    short_cases.append(("A", "C"))
+    short_cases.append(("AAAA", "TTTT"))
+    # Identical high-scoring islands forcing reach_back and end-cell ties.
+    var island_s = "ACGTACGTCCGG"
+    short_cases.append(("TTTT" + island_s + "TTTT" + island_s + "TTTT", "GGGG" + island_s + "GGGG"))
+    short_cases.append((island_s + "TT" + island_s, "CC" + island_s + "AA" + island_s))
+    for i in range(len(short_cases)):
+        var rs = short_cases[i][0]
+        var qs = short_cases[i][1]
+        _check_local_scoring_case(rs, qs, sc_narrow, Span(mat_narrow), -4, -2, String("short_n_", i), True)
+        _check_local_scoring_case(rs, qs, sc_wide, Span(mat_wide), -30, -15, String("short_w_", i), True)
+
+    # 2. 4,000 bp multi-strip pairs (4+ strips for Int16, 7+ strips for Int32).
+    var r4k = _pseudo_dna(4_000, 77001)
+    var q4k_div = _mutated_bytes(r4k, 77002, sub_pct=20, indel_pct=6)
+    var r4k_s = text_of(Span(r4k))
+    var q4k_div_s = text_of(Span(q4k_div))
+    _check_local_scoring_case(r4k_s, q4k_div_s, sc_narrow, Span(mat_narrow), -4, -2, "4k_div_narrow")
+    _check_local_scoring_case(r4k_s, q4k_div_s, sc_wide, Span(mat_wide), -30, -15, "4k_div_wide")
+
+    # Plant two identical 220 bp islands in distinct strips (rows 620 and 2,520) so reach_back and
+    # swept_cells must break exact multi-strip ties consistently.
+    var island = _pseudo_dna(220, 77003)
+    var r_tie = _pseudo_dna(4_000, 77004)
+    var q_tie = _pseudo_dna(4_000, 77005)
+    for k in range(220):
+        r_tie[620 + k] = island[k]
+        r_tie[2_520 + k] = island[k]
+        q_tie[900 + k] = island[k]
+        q_tie[2_900 + k] = island[k]
+    var r_tie_s = text_of(Span(r_tie))
+    var q_tie_s = text_of(Span(q_tie))
+    _check_local_scoring_case(r_tie_s, q_tie_s, sc_narrow, Span(mat_narrow), -4, -2, "4k_tie_narrow")
+    _check_local_scoring_case(r_tie_s, q_tie_s, sc_wide, Span(mat_wide), -30, -15, "4k_tie_wide")
+
+    # High-score 4,000 bp near-identical pair guarantees Int32 overflow-avoiding wide multi-strip path (> 32,767).
+    var q4k_hi = _mutated_bytes(r4k, 77006, sub_pct=1, indel_pct=0)
+    var q4k_hi_s = text_of(Span(q4k_hi))
+    var al_hi_w = align(r4k_s, q4k_hi_s, sc_wide, Mode.local())
+    assert_true(al_hi_w.score > 32_767, String("expected >Int16.max wide local score, got ", al_hi_w.score))
+    _check_local_scoring_case(r4k_s, q4k_hi_s, sc_wide, Span(mat_wide), -30, -15, "4k_hi_wide")
+
+    # Verify cross-path consistency (1 vs 4 CPU threads, max_memory=1024).
+    var al_w1 = align(r_tie_s, q_tie_s, sc_narrow, Mode.local(), placement=Placement.on_cpu(1))
+    var al_f1 = align(r_tie_s, q_tie_s, sc_narrow, Mode.local(), placement=Placement.on_cpu(4))
+    assert_equal(al_w1.score, al_f1.score)
+    assert_equal(al_w1.reference_start, al_f1.reference_start)
+    assert_equal(al_w1.reference_end, al_f1.reference_end)
+    assert_equal(al_w1.query_start, al_f1.query_start)
+    assert_equal(al_w1.query_end, al_f1.query_end)
+    assert_equal(al_w1.cigar, al_f1.cigar)
+    var al_mem = align(r_tie_s, q_tie_s, sc_narrow, Mode.local(), max_memory=1024)
+    assert_equal(al_mem.score, al_f1.score)
+    assert_equal(al_mem.reference_start, al_f1.reference_start)
+    assert_equal(al_mem.reference_end, al_f1.reference_end)
+    assert_equal(al_mem.query_start, al_f1.query_start)
+    assert_equal(al_mem.query_end, al_f1.query_end)
+    assert_equal(al_mem.cigar, al_f1.cigar)
+
+    var batch_r: List[String] = [r_tie_s, r4k_s]
+    var batch_q: List[String] = [q_tie_s, q4k_hi_s]
+    var b1 = alignments(batch_r, batch_q, sc_wide, Mode.local(), placement=Placement.on_cpu(1))
+    var b4 = alignments(batch_r, batch_q, sc_wide, Mode.local(), placement=Placement.on_cpu(4))
+    for idx in range(2):
+        assert_equal(b4[idx].score, b1[idx].score)
+        assert_equal(b4[idx].reference_start, b1[idx].reference_start)
+        assert_equal(b4[idx].reference_end, b1[idx].reference_end)
+        assert_equal(b4[idx].query_start, b1[idx].query_start)
+        assert_equal(b4[idx].query_end, b1[idx].query_end)
+        assert_equal(b4[idx].cigar, b1[idx].cigar)
+
+    # 3. Asymmetric lengths & empty sequences against 4,000 bp.
+    var s600 = text_of(Span(_pseudo_dna(600, 77007)))
+    var all_a = "A" * 4_000
+    var all_t = "T" * 4_000
+    _check_local_scoring_case(r4k_s, s600, sc_narrow, Span(mat_narrow), -4, -2, "asym_4k_600_n")
+    _check_local_scoring_case(s600, r4k_s, sc_narrow, Span(mat_narrow), -4, -2, "asym_600_4k_n")
+    _check_local_scoring_case(r4k_s, s600, sc_wide, Span(mat_wide), -30, -15, "asym_4k_600_w")
+    _check_local_scoring_case(s600, r4k_s, sc_wide, Span(mat_wide), -30, -15, "asym_600_4k_w")
+    _check_local_scoring_case(r4k_s, "G", sc_narrow, Span(mat_narrow), -4, -2, "asym_4k_1_n")
+    _check_local_scoring_case("G", r4k_s, sc_narrow, Span(mat_narrow), -4, -2, "asym_1_4k_n")
+    _check_local_scoring_case(r4k_s, "", sc_narrow, Span(mat_narrow), -4, -2, "asym_4k_0_n")
+    _check_local_scoring_case("", r4k_s, sc_narrow, Span(mat_narrow), -4, -2, "asym_0_4k_n")
+    _check_local_scoring_case(all_a, all_t, sc_narrow, Span(mat_narrow), -4, -2, "all_mismatch_4k_n")
+    _check_local_scoring_case(all_a, all_t, sc_wide, Span(mat_wide), -30, -15, "all_mismatch_4k_w")
+
+
+def test_band_doubling_reuse_torture() raises:
+    """Tortures `band_doubling` reuse of `EditSpace.frontier` and `EditSpace.bounds` on a single
+    `Aligner(warm=True)`, alternating 1% divergent 20 kbp -> 25% divergent 10 kbp -> extended alphabet
+    with N/X -> 1 bp -> 20 kbp, asserting bit-exact equivalence against fresh `Aligner(warm=False)`."""
+    var aligner = Aligner(warm=True)
+    var dna = "ACGT".as_bytes()
+    var dna_nx = "ACGTNX".as_bytes()
+    var no_band = Band()
+
+    # 1. 1% divergent 20 kbp DNA.
+    var r1 = _pseudo_dna(20_000, 88001)
+    var q1 = _mutate_with_alphabet(Span(r1), 88002, dna, 6, 4)
+    _assert_edit_matches_fresh(aligner, Span(r1), Span(q1), Mode.GLOBAL, no_band, "bd_step1_20k_1pct")
+
+    # 2. 25% divergent 10 kbp DNA (forces multi-round band_doubling, growing frontier & bounds).
+    var r2 = _pseudo_dna(10_000, 88003)
+    var q2 = _mutate_with_alphabet(Span(r2), 88004, dna, 180, 70)
+    _assert_edit_matches_fresh(aligner, Span(r2), Span(q2), Mode.GLOBAL, no_band, "bd_step2_10k_25pct")
+
+    # 3. Extended alphabet with N/X (short and medium).
+    var r3a = _pseudo_alphabet_bytes(2_500, 88005, dna_nx)
+    var q3a = _mutate_with_alphabet(Span(r3a), 88006, dna_nx, 120, 50)
+    _assert_edit_matches_fresh(aligner, Span(r3a), Span(q3a), Mode.GLOBAL, no_band, "bd_step3a_2500_nx")
+
+    var r3b = "ACGTNXACGTNX".as_bytes()
+    var q3b = "ACGXNTACGNXT".as_bytes()
+    _assert_edit_matches_fresh(aligner, r3b, q3b, Mode.GLOBAL, no_band, "bd_step3b_12_nx")
+
+    # 4. 1 bp sequences (match, mismatch, extended symbol).
+    _assert_edit_matches_fresh(aligner, "A".as_bytes(), "A".as_bytes(), Mode.GLOBAL, no_band, "bd_step4a_1bp_eq")
+    _assert_edit_matches_fresh(aligner, "A".as_bytes(), "C".as_bytes(), Mode.GLOBAL, no_band, "bd_step4b_1bp_ne")
+    _assert_edit_matches_fresh(aligner, "N".as_bytes(), "X".as_bytes(), Mode.GLOBAL, no_band, "bd_step4c_1bp_nx")
+
+    # 5. Back to 20 kbp DNA (1% divergent, then tail-clustered errors forcing retry on reused buffers).
+    var r5 = _pseudo_dna(20_000, 88007)
+    var q5 = _mutate_with_alphabet(Span(r5), 88008, dna, 6, 4)
+    _assert_edit_matches_fresh(aligner, Span(r5), Span(q5), Mode.GLOBAL, no_band, "bd_step5a_20k_1pct")
+
+    var r5b = _pseudo_dna(20_000, 88009)
+    var q5b = r5b.copy()
+    var tail_mut = _mutate_with_alphabet(Span(r5b)[17_500:20_000], 88010, dna, 220, 80)
+    var q5b_tail = List[UInt8](capacity=17_500 + len(tail_mut))
+    for i in range(17_500):
+        q5b_tail.append(q5b[i])
+    for b in tail_mut:
+        q5b_tail.append(b)
+    _assert_edit_matches_fresh(aligner, Span(r5b), Span(q5b_tail), Mode.GLOBAL, no_band, "bd_step5b_20k_tail")
+
+    # 6. Empty pair after heavy multi-round reuse.
+    _assert_edit_matches_fresh(aligner, "".as_bytes(), "".as_bytes(), Mode.GLOBAL, no_band, "bd_step6_empty")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

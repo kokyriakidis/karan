@@ -11,7 +11,18 @@ from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from std.random import random_ui64, seed
 
-from karan.ksw2 import KSW_EZ_APPROX_MAX, KswBuffers, KswResult, ksw_extd2
+from karan.ksw2 import (
+    KSW_EZ_APPROX_DROP,
+    KSW_EZ_APPROX_MAX,
+    KSW_EZ_EXTZ_ONLY,
+    KSW_EZ_GENERIC_SC,
+    KSW_EZ_REV_CIGAR,
+    KSW_EZ_RIGHT,
+    KSW_EZ_SCORE_ONLY,
+    KswBuffers,
+    KswResult,
+    ksw_extd2,
+)
 from karan.ksw2_lanes import LaneBuffers, ksw_lanes, scores_fit, touches_band
 from std.sys import has_accelerator
 from karan.ksw2_gpu import GpuSegment, collect, submit, GPU_MAX_BAND, LanesGpu, ksw_lanes_gpu
@@ -504,6 +515,246 @@ def test_gpu_half_kernel_divergent_and_dropped_segments() raises:
         assert_true(hi_cigars[0] == hi_cpu[0])
         _ = targets^
         _ = queries^
+
+
+def _assert_same_ez(got: KswResult, want: KswResult, label: String) raises:
+    assert_equal(got.score, want.score, String(label, " score"))
+    assert_equal(got.max, want.max, String(label, " max"))
+    assert_equal(got.max_q, want.max_q, String(label, " max_q"))
+    assert_equal(got.max_t, want.max_t, String(label, " max_t"))
+    assert_equal(got.mte, want.mte, String(label, " mte"))
+    assert_equal(got.mte_q, want.mte_q, String(label, " mte_q"))
+    assert_equal(got.mqe, want.mqe, String(label, " mqe"))
+    assert_equal(got.mqe_t, want.mqe_t, String(label, " mqe_t"))
+    assert_equal(got.zdropped, want.zdropped, String(label, " zdropped"))
+    assert_equal(got.reach_end, want.reach_end, String(label, " reach_end"))
+    assert_equal(len(got.cigar), len(want.cigar), String(label, " cigar_len"))
+    for i in range(len(want.cigar)):
+        assert_equal(got.cigar[i], want.cigar[i], String(label, " cigar[", i, "]"))
+
+
+def _make_ksw_seq(length: Int, seed_val: UInt64, wildcard_every: Int) -> List[UInt8]:
+    var out = List[UInt8](capacity=length)
+    var x = seed_val
+    var i = 0
+    while len(out) < length:
+        x = x * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+        if wildcard_every > 0 and i > 0 and i % wildcard_every == 0:
+            out.append(UInt8(4))
+        elif ((x >> 40) & 7) == 0:
+            var c = UInt8((x >> 33) & 3)
+            var run = 1 + Int((x >> 29) & 3)
+            for _ in range(run):
+                if len(out) < length:
+                    out.append(c)
+        else:
+            out.append(UInt8((x >> 33) & 3))
+        i += 1
+    return out^
+
+
+def _mutate_ksw_seq(src: Span[UInt8, _], seed_val: UInt64, wildcard_every: Int) -> List[UInt8]:
+    var out = List[UInt8](capacity=len(src) + 8)
+    var x = seed_val
+    for i in range(len(src)):
+        x = x * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+        if wildcard_every > 0 and i % wildcard_every == wildcard_every - 1:
+            out.append(UInt8(4))
+            continue
+        var r = Int((x >> 40) & 15)
+        if r == 0:
+            continue
+        elif r == 1:
+            out.append(src[i])
+            out.append(UInt8((x >> 33) & 3))
+        elif r <= 4:
+            out.append(UInt8((x >> 33) & 3))
+        else:
+            out.append(src[i])
+    return out^
+
+
+def test_ksw_extd2_width_parity_all_flags() raises:
+    """Bit-for-bit parity of `ksw_extd2[16, 16]` vs `[16, 32]` vs `[16, 64]` across all flag combinations,
+    zdrops, end bonuses, narrow/wide bands, empty/1-base sequences, wildcards (4), and swapped gap pieces."""
+    # Build two 5x5 matrices: uniform (match=2, mismatch=-4, ambi=-1) and non-uniform generic.
+    var mat_uni = List[Int8](capacity=25)
+    for i in range(5):
+        for j in range(5):
+            if i == 4 or j == 4:
+                mat_uni.append(Int8(-1))
+            elif i == j:
+                mat_uni.append(Int8(2))
+            else:
+                mat_uni.append(Int8(-4))
+    var mat_gen: List[Int8] = [
+        3,
+        -2,
+        -1,
+        -4,
+        -1,
+        -2,
+        4,
+        -3,
+        -1,
+        -2,
+        -1,
+        -3,
+        3,
+        -2,
+        -1,
+        -4,
+        -1,
+        -2,
+        5,
+        -2,
+        -1,
+        -2,
+        -1,
+        -2,
+        -1,
+    ]
+
+    # Build representative sequence pairs covering empty, 1-base, medium, wide, homopolymers, and wildcards (4).
+    var qs = List[List[UInt8]]()
+    var ts = List[List[UInt8]]()
+    # 0: empty / empty
+    qs.append(List[UInt8]())
+    ts.append(List[UInt8]())
+    # 1: empty / non-empty
+    qs.append(List[UInt8]())
+    ts.append(_make_ksw_seq(7, 101, 3))
+    # 2: non-empty / empty
+    qs.append(_make_ksw_seq(7, 102, 3))
+    ts.append(List[UInt8]())
+    # 3: 1-base match
+    var one_a: List[UInt8] = [UInt8(0)]
+    qs.append(one_a.copy())
+    ts.append(one_a.copy())
+    # 4: 1-base wildcard vs base
+    var one_n: List[UInt8] = [UInt8(4)]
+    qs.append(one_n.copy())
+    ts.append(one_a.copy())
+    # 5: 1-base vs multi-base with wildcard
+    var one_c: List[UInt8] = [UInt8(1)]
+    qs.append(one_c.copy())
+    ts.append(_make_ksw_seq(19, 103, 5))
+    # 6: medium with wildcards and repeats (19 x 23)
+    var t6 = _make_ksw_seq(23, 104, 6)
+    var q6 = _mutate_ksw_seq(Span(t6), 105, 7)
+    qs.append(q6^)
+    ts.append(t6^)
+    # 7: crosses 32/64 lane boundaries with wildcards (53 x 49)
+    var t7 = _make_ksw_seq(49, 106, 9)
+    var q7 = _mutate_ksw_seq(Span(t7), 107, 11)
+    qs.append(q7^)
+    ts.append(t7^)
+    # 8: wide multi-block pair with wildcards and homopolymers
+    var t8 = _make_ksw_seq(137, 108, 13)
+    var q8 = _mutate_ksw_seq(Span(t8), 109, 17)
+    qs.append(q8^)
+    ts.append(t8^)
+
+    var score_flags: List[Int] = [0, KSW_EZ_SCORE_ONLY]
+    var right_flags: List[Int] = [0, KSW_EZ_RIGHT]
+    var approx_flags: List[Int] = [0, KSW_EZ_APPROX_MAX]
+    var generic_flags: List[Int] = [0, KSW_EZ_GENERIC_SC]
+    var extra_flags: List[Int] = [0, KSW_EZ_EXTZ_ONLY, KSW_EZ_APPROX_DROP, KSW_EZ_REV_CIGAR]
+    var bands: List[Int] = [4, 24, -1]
+    var zdrops: List[Int] = [-1, 15]
+    var bonuses: List[Int] = [0, 7]
+
+    var b16 = KswBuffers()
+    var b32 = KswBuffers()
+    var b64 = KswBuffers()
+    var e16 = KswResult()
+    var e32 = KswResult()
+    var e64 = KswResult()
+    var checked = 0
+
+    # Full Cartesian product over all flags, bands, zdrops, end_bonuses on all sequence pairs.
+    for p in range(len(qs)):
+        for sf in score_flags:
+            for rf in right_flags:
+                for af in approx_flags:
+                    for gf in generic_flags:
+                        var mat_span = Span(mat_gen) if gf != 0 else Span(mat_uni)
+                        for xf in extra_flags:
+                            var flag = sf | rf | af | gf | xf
+                            # For the largest pair, test a full flag grid on zdrop in {-1, 15} and bonus=7,
+                            # plus narrow/wide bands on core flags to keep runtime snappy.
+                            var is_big = p == 8
+                            for w in bands:
+                                if is_big and xf != 0 and w == 24:
+                                    continue
+                                for zd in zdrops:
+                                    for eb in bonuses:
+                                        if is_big and xf != 0 and eb == 0:
+                                            continue
+                                        var qgap = 4
+                                        var egap = 2
+                                        var q2gap = 24
+                                        var e2gap = 1
+                                        if (p + checked) % 5 == 0:
+                                            # Also exercise swapped gap pieces (q2 + e2 < q + e).
+                                            qgap = 6
+                                            egap = 1
+                                            q2gap = 2
+                                            e2gap = 2
+                                        ksw_extd2[16, 16](
+                                            Span(qs[p]),
+                                            Span(ts[p]),
+                                            5,
+                                            mat_span,
+                                            qgap,
+                                            egap,
+                                            q2gap,
+                                            e2gap,
+                                            w,
+                                            zd,
+                                            eb,
+                                            flag,
+                                            b16,
+                                            e16,
+                                        )
+                                        ksw_extd2[16, 32](
+                                            Span(qs[p]),
+                                            Span(ts[p]),
+                                            5,
+                                            mat_span,
+                                            qgap,
+                                            egap,
+                                            q2gap,
+                                            e2gap,
+                                            w,
+                                            zd,
+                                            eb,
+                                            flag,
+                                            b32,
+                                            e32,
+                                        )
+                                        ksw_extd2[16, 64](
+                                            Span(qs[p]),
+                                            Span(ts[p]),
+                                            5,
+                                            mat_span,
+                                            qgap,
+                                            egap,
+                                            q2gap,
+                                            e2gap,
+                                            w,
+                                            zd,
+                                            eb,
+                                            flag,
+                                            b64,
+                                            e64,
+                                        )
+                                        var lbl = String("p=", p, " f=", flag, " w=", w, " z=", zd, " eb=", eb)
+                                        _assert_same_ez(e32, e16, String(lbl, " [16,32]"))
+                                        _assert_same_ez(e64, e16, String(lbl, " [16,64]"))
+                                        checked += 1
+
+    assert_true(checked > 4000, String("expected extensive parity checks, got ", checked))
 
 
 def main() raises:
