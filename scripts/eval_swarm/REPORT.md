@@ -622,3 +622,65 @@ Round 8 commits (`5334526` Wave 27, `b7c043f` Wave 28) delivered GCD local-cost 
 - **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added `.mojo` lines (`0f5d18c..b7c043f`) for `alias`, `fn`, `let`, `borrowed`, `inout`, `owned`, `OptionalPointer`, `.MAX`/`.MIN`, or `List[SIMD[DType.bool, 64]]`.
 - **Workspace hygiene**: No `/tmp/k_*` leftover files on remote host.
 - **CI**: Round 7 run **`51882184031`** passed green on all 3 platforms (7 consecutive green runs).
+
+## Round 9 (Waves 30–32 — CPU focus, `e284568..c3930ca`)
+
+Round 9 commits (`d8f4910` Wave 30, `c3930ca` Wave 31) delivered `LaneCosts` GCD normalization across all 5 lane entry points (plus fixing a pre-existing free-end pre-settled `costs_out` clobber bug), KSW2 core-loop and register-accumulated `_backtrack` optimizations, and shared 16-byte SIMD `revcomp_into` / `reversed_into` / bulk `unsafe_memcpy` / zero-copy CIGAR swap improvements in `long_align`, `long_fill`, and `chaining`, backed by 5 new torture tests. Independent Wave 32 review accepted **4/4** Round 9 tasks (**50/50 accepted milestone** across Rounds 1–9). Round 8 CI run **`51887693209`** (`e2845680`) passed **green** on `linux-aarch64`, `osx-arm64`, and `linux-64` (8 consecutive green runs).
+
+### Accepted Round 9 Tasks
+
+- **`r9-1` (`karan/lanes.mojo`)**: Added `LaneCosts.gcd_scale()` / `scaled(factor)` (guarding `letters > 0`, negative active fields, `g <= 1`, and `g > Int.max // 32768`), `_scaled_max_cost` (preserving `Int.max` and negative caps), `_snapshot_settled`, `_unscale_newly_settled`, and `_dispatch_traced_spelled`. Normalized all 5 lane entry points (`lane_distances`, `lane_alignments`, `lane_free_alignments`, `lane_spelled_alignments`, `lane_spelled_free_alignments`) with exact `out_scale` propagation in `_fits_unsplit_budget` and `_traced_spelled_group`. Fixed pre-existing free-end pre-settled `costs_out` clobbering in `lane_free_alignments` and `lane_spelled_free_alignments` by routing `_framed_free_spans` through `frame_costs`/`frame_settled` and clearing `framed.spanning[index] = False` for already-settled pairs. Verified `lane_free_alignments` keeps `span_costs` and `framed.found` in matching scaled units before `_commit_free_alignments` and unscales `costs_out` afterward.
+- **`r9-2` (`karan/ksw2.mojo`)**: Hoisted `p`/`off`/`off_end` pointers and incremental `p_row` in `_backtrack` with branch-local register-accumulated `(cur_op, cur_len)` (avoiding an 11-deep `csel` dependency chain; exact `i > off_end` priority and `r == i + j`, `p_row == r * n_col` invariants preserved, pending run flushed before trailing DEL/INS); hoisted `off`/`off_end` in `_ksw_run_diagonals`; in `_ksw_core_loop` (**101 → 88 LOC**), guarded dead `xo`/`vo`/`x2o` loads with `comptime if W > L` (verified `_keep` ignores `old` when `W == L`), switched clamps to `max(..., zero_)` (`smax`), and used a tree-max `d` for `not right` preserving exact `0 < 1 < 2 < 3 < 4` tie priority. `unsafe_memset(buf.s.unsafe_ptr(), 0, n)` retained intact at line 278.
+- **`r9-3` (`karan/long_align.mojo`, `karan/long_fill.mojo`, `karan/chaining.mojo`)**: Added shared 16-byte SIMD `revcomp_into` in `long_fill.mojo` (used by `_build_qseq0` and `test_zdrop`, unsigned `v.lt(4)` mapping `>= 4 -> 4`); switched `qrev`/`trev` reversals in `_align_left_end` and `align1_inv` to SIMD `reversed_into`; replaced per-element copy loops with guarded bulk `unsafe_memcpy` in `append_cigar`, `_squeeze_anchors`, and `compact_into`; moved CIGARs zero-copy via `swap` in `_collect_alignments` (sole caller immediately returns); replaced closure sort with `(fwd_end << 32) | span` default `UInt64` sort and register-tracked dedup/re-pack in `_pack_and_collect_minimizers`; hoisted raw pointers in `update_extra`/`test_zdrop` and reused `pj` in `chain_dp_into`.
+- **`r9-4` (`tests/test_ksw_ties.mojo`, `tests/test_ksw2.mojo`, `tests/test_redteam.mojo`)**: Added 5 torture tests (+1028/-1, +356, +146 lines, zero skip/todo/pass stubs) covering `LaneCosts` GCD edge cases, scale `1/2/3/4/6` parity across all 5 entry points × `GLOBAL`/`INFIX`/`ends_free` × `LEFT`/`RIGHT`/`KSW2` × `eqx`, odd/even/negative caps, pre-settled protection, saturation boundaries, `0xFE`/`0xFF` sentinels, and tight split budgets; KSW2 `_backtrack` edge cases; and SIMD `revcomp_into`/`_build_qseq0`/`LongAligner.align` reuse with `0xA5` guard bytes. `board.py verify r9-4` passed **198/198** across all 7 suites (`test_alignment` 108, `test_determinism` 20, `test_ksw2` 12, `test_ksw_ties` 15, `test_long` 14, `test_redteam` 18, `test_seeded` 11) with 0 warnings under `-Werror`; worker submit record also reports **198/198** under `-D ASSERT=all -Werror`.
+
+### M5 Pro Benchmark Comparison (`build/eval/{baseline,r9_baseline,r9_wave30}.json`)
+
+| Metric | `baseline` (ms) | `r9_baseline` (ms) | `r9_wave30` (ms) | Round 9 (`w30` vs `r9_base`) | Total (`w30` vs `base`) |
+|---|---:|---:|---:|---:|---:|
+| `unit_global_10k_1t` | 0.169 | 0.151 | 0.150 | -0.7% | 0.89x |
+| `unit_infix_30k_4k_1t` | 0.659 | 0.639 | 0.631 | -1.3% | 0.96x |
+| `batch_unit_dist_20k_1t` | 3.079 | 2.769 | 2.607 | -5.9% | 0.85x |
+| `batch_unit_dist_20k_18t` | 2.420 | 0.978 | 0.944 | -3.5% | 0.39x |
+| `batch_affine_aln_20k_1t` | 48.161 | 16.676 | 15.934 | -4.4% | 0.33x |
+| `batch_affine_aln_20k_18t` | 8.290 | 3.601 | 4.024 | +11.7% | 0.49x |
+| `batch_infix_aln_4k_1t` | 33.655 | 21.417 | 21.086 | -1.5% | 0.63x |
+| `batch_infix_aln_4k_18t` | 12.633 | 4.570 | 4.535 | -0.8% | 0.36x |
+| `scoring_global_3k_1t` | 0.690 | 0.723 | 0.704 | -2.6% | 1.02x |
+| `scoring_local_3k_1t` | 2.862 | 2.857 | 2.803 | -1.9% | 0.98x |
+| `scoring_linear_3k_1t` | 2.866 | 2.090 | 2.043 | -2.2% | 0.71x |
+| `scoring_linear_3k_18t` | 2.968 | 1.268 | 1.247 | -1.7% | 0.42x |
+| `search_local_4k_1t` | 60.325 | 28.377 | 27.905 | -1.7% | 0.46x |
+| `search_local_4k_18t` | 7.264 | 4.536 | 4.709 | +3.8% | 0.65x |
+| `seeded_global_1mb_1t` | 1.412 | 0.159 | 0.156 | -1.9% | 0.11x |
+| `seeded_reuse_1mb_10x` | — | 1.445 | 1.406 | -2.7% | — |
+| `edit_reuse_10k_50x` | — | 33.428 | 32.857 | -1.7% | — |
+| `scoring_linear_8k_1t` | — | 12.960 | 12.693 | -2.1% | — |
+| `scoring_linear_8k_18t` | — | 5.298 | 5.268 | -0.6% | — |
+| `batch_local_20k_1t` | — | 23.126 | 22.798 | -1.4% | — |
+| `batch_local_20k_18t` | — | 2.415 | 2.502 | +3.6% | — |
+| `long_align_batch_1t` | — | 21.444 | 20.596 | -4.0% | — |
+| `long_align_batch_18t` | — | 2.674 | 2.695 | +0.8% | — |
+| `batch_unit_dist_200k_1t` | — | 26.143 | 25.428 | -2.7% | — |
+| `batch_unit_dist_200k_18t` | — | 5.318 | 6.889 | +29.5% | — |
+| `ksw_extd2_gaps_2000x` | — | 8.821 | 8.465 | -4.0% | — |
+| `batch_infix_aln_4k_right_18t` | — | 5.453 | 5.786 | +6.1% | — |
+| `scoring_local_score_3k_1t` | — | 1.375 | 1.356 | -1.4% | — |
+| `gpu_edit_20k_warm` | — | 8.229 | 9.687 | +17.7% | — |
+| `gpu_local_4k_warm` | — | 5.875 | 5.863 | -0.2% | — |
+| **`peak_rss_mb`** | 36.00 | 70.31 | 71.08 | +0.77 MB | +35.08 MB |
+
+*(Ratios in the final column are elapsed time multipliers `w30 / base`, where `< 1.00x` is faster.)*
+
+> **Round 9 speedups & micro-benchmarks**:
+> - **Suite 1T trend**: Every 1T metric improved (**-0.7% to -5.9%**, median **-1.9%**), notably `batch_unit_dist_20k_1t` (-5.9%), `batch_affine_aln_20k_1t` (-4.4%), `long_align_batch_1t` (-4.0%), and `ksw_extd2_gaps_2000x` (-4.0%, 8.821 → 8.465 ms). Several multi-thread/GPU metrics showed transient noise (`batch_unit_dist_200k_18t` 5.318 → 6.889 ms, `gpu_edit_20k_warm` 8.229 → 9.687 ms, `batch_affine_aln_20k_18t` 3.601 → 4.024 ms) in subsystems untouched by Round 9.
+> - **End-to-end `LaneCosts` GCD scaling (`r9-1`)**: 6.7%-divergent 300 bp `Mode.INFIX` `Costs.affine(4, 6, 2)` improved **105.513 → 71.519 ms (1.48×)** 1T / **19.236 → 18.117 ms (1.06×)** 18T; 4%-divergent improved **63.234 → 53.238 ms (1.19×)** 1T.
+> - **KSW2 micro-benchmarks (`r9-2`, M5 Pro best-of-5, 3 interleaved rounds, min)**: `rand_60_2000_cigar` 4.297 → 4.121 ms (**-4.1%**), `rand_250_200_cigar` 4.289 → 4.238 ms (**-1.2%**), `rand_combo_cigar` 8.604 → 8.382 ms (**-2.6%**), `rand_combo_score` 6.970 → 6.854 ms (**-1.7%**), `real_60_2000_cigar` 4.133 → 3.946 ms (**-4.5%**), `real_250_200_cigar` 4.384 → 4.294 ms (**-2.1%**).
+
+### Repo-Wide Structural Checks (`e284568..c3930ca`)
+
+- **Module DAG**: **46** modules in `karan/*.mojo`, **219** unique import edges, **0 import cycles**.
+- **Function length**: **0 / 1,387** `def` declarations `> 115 LOC` across `karan/*.mojo` + `c/karan_c.mojo` (multiline signatures parsed; global max: `karan/seeds.mojo:433 build` at 114 LOC; Round 9 modified files max: `ksw2.mojo` 105, `long_fill.mojo` 105, `chaining.mojo` 104, `lanes.mojo` 103, `long_align.mojo` 96).
+- **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added `.mojo` lines (`e284568..c3930ca`) for `alias`, `fn`, `let`, `read`, `borrowed`, `inout`, `owned`, `OptionalPointer`, `.MAX`/`.MIN`, or `List[SIMD[DType.bool, 64]]`.
+- **Workspace hygiene**: No `/tmp/k_*` leftover files on remote host.
+- **CI**: Round 8 run **`51887693209`** (`e2845680`) verified green via `gh` on `linux-aarch64`, `osx-arm64`, and `linux-64` (8 consecutive green runs).

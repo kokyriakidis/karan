@@ -1873,10 +1873,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w30-lane-gcd-costs",
       "created_at": "2026-12-26T03:08:00+00:00",
-      "updated_at": "2026-12-26T03:17:51+00:00",
+      "updated_at": "2026-12-26T03:33:08+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T03:17:39+00:00",
@@ -1891,7 +1891,14 @@
         ]
       },
       "summary": "Added LaneCosts.gcd_scale()/scaled() plus _scaled_max_cost/_snapshot_settled/_unscale_newly_settled helpers in karan/lanes.mojo, normalizing costs across all 5 lane entry points (lane_distances, lane_alignments, lane_free_alignments, lane_spelled_alignments, lane_spelled_free_alignments) with exact out_scale propagation in spelled paths (_fits_unsplit_budget and Alignment cost/score). Extracted _dispatch_traced_spelled to keep max function LOC at 106 (<=115) and 0 DAG cycles. Also fixed pre-existing pre-settled clobbering in lane_free_alignments and lane_spelled_free_alignments (clearing framed.spanning for already-settled pairs and guarding frame_costs/frame_settled). Formatted with mojo format -l 120; temporary parity test covering scales 1/2/3/4/6, 1p/2p sym/asym, GLOBAL/INFIX/ends_free, LEFT/RIGHT/KSW2, eqx, odd/even/negative caps, pre-settled protection, u8/KSW2 saturation boundaries (246*g..256*g), 0xFE/0xFF sentinels, and tight split budgets passed under both -Werror -O3 and -D ASSERT=all -Werror -O2 (0 warnings). board.py verify r9-1 PASS (51s).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Independent audit PASS: LaneCosts.gcd_scale()/scaled() guards letters>0, negative active fields, g<=1, and g>Int.max//32768; _scaled_max_cost preserves Int.max and negative sentinels; all 5 lane entry points normalized with exact out_scale propagation in _fits_unsplit_budget/_traced_spelled_group and _dispatch_traced_spelled helper; lane_free_alignments passes scaled span_costs to _commit_free_alignments matching scaled framed.found before unscaling; pre-existing pre-settled costs_out clobber fixed via frame_costs/frame_settled and framed.spanning clearing. Max fn LOC 103 (<=115), 0 DAG cycles, 0 deprecated syntax, 198/198 tests PASS.",
+          "at": "2026-12-26T03:33:08+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T03:17:51+00:00"
     },
     {
@@ -1905,10 +1912,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_ksw2 test_long test_ksw_ties"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w30-ksw2-core",
       "created_at": "2026-12-26T03:08:00+00:00",
-      "updated_at": "2026-12-26T03:14:51+00:00",
+      "updated_at": "2026-12-26T03:33:08+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T03:14:26+00:00",
@@ -1923,7 +1930,14 @@
         ]
       },
       "summary": "Optimized karan/ksw2.mojo: hoisted p/off/off_end pointers + incremental p_row + branch-local register-accumulated (cur_op, cur_len) in _backtrack (avoiding csel dependency chain on i/j); hoisted off/off_end pointers in _ksw_run_diagonals; guarded dead xo/vo/x2o loads with comptime if W > L, switched clamps to max(a, zero_) / smax, used tree-max for not-right d (0..4) and paired 0x08/0x10/0x20/0x40 masks in _ksw_core_loop. Verified max fn LOC 105 (<=115), 0 DAG cycles (46 modules), 0 warnings under -Werror & -D ASSERT=all -Werror, board.py verify r9-2 PASS (test_ksw2 test_long test_ksw_ties), fuzz-long 300 2 PASS (794 alignments). M5 Pro best-of-5 (3 interleaved rounds, min): rand_60_2000_cigar 4.297->4.121ms (-4.1%), rand_250_200_cigar 4.289->4.238ms (-1.2%), rand_combo_cigar 8.604->8.382ms (-2.6%), rand_combo_score 6.970->6.854ms (-1.7%), real_60_2000_cigar 4.133->3.946ms (-4.5%), real_250_200_cigar 4.384->4.294ms (-2.1%).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Independent audit PASS: _backtrack hoists p/off/off_end pointers, keeps exact i>off_end priority over i<off, simplifies state==0 fallback cleanly, maintains r==i+j and p_row==r*n_col invariants, and flushes branch-local (cur_op, cur_len) before trailing DEL/INS; _ksw_run_diagonals hoists off/off_end pointers; _ksw_core_loop (101->88 LOC) guards dead xo/vo/x2o loads with comptime if W>L (confirmed _keep ignores old when W==L), uses smax clamps, and tree-max d for not-right preserves exact 0<1<2<3<4 tie priority; unsafe_memset(buf.s, 0, n) retained at line 278. Max fn LOC 105 (<=115), 0 DAG cycles, 0 deprecated syntax, 198/198 tests PASS.",
+          "at": "2026-12-26T03:33:08+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T03:14:51+00:00"
     },
     {
@@ -1939,10 +1953,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_long test_ksw2 test_determinism"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w30-long-align-simd",
       "created_at": "2026-12-26T03:08:00+00:00",
-      "updated_at": "2026-12-26T03:12:40+00:00",
+      "updated_at": "2026-12-26T03:33:08+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T03:12:02+00:00",
@@ -1957,7 +1971,14 @@
         ]
       },
       "summary": "SIMD-vectorized NT4 reverse-complement (shared 16-byte revcomp_into in long_fill.mojo used by _build_qseq0 and test_zdrop) with unsafe_memcpy forward copy; switched qrev/trev reversals in _align_left_end and align1_inv to SIMD reversed_into; replaced per-element append loops with bulk unsafe_memcpy in append_cigar, _squeeze_anchors, and compact_into; moved CIGARs zero-copy in _collect_alignments; packed (fwd_end<<32)|span in _pack_and_collect_minimizers for default UInt64 sort and register-tracked dedup; hoisted unsafe_ptr() in update_extra/test_zdrop match loops and reused pj in chain_dp_into. Verified: edge-case parity test (lens 0..35, vals 0..5/255) PASS under -Werror and -D ASSERT=all -Werror; board.py verify r9-3 PASS (test_long, test_ksw2, test_determinism); test_long 14/14 PASS under -D ASSERT=all -Werror; fuzz-long 300 2 PASS (300 cases, 794 alignments, 188 poisoned caught); max LOC: long_align=96, long_fill=107, chaining=106; 0 DAG cycles.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Independent audit PASS: shared 16-byte SIMD revcomp_into handles chunks+tail with unsigned v.lt(4) mapping >=4->4; forward copy uses unsafe_memcpy; _align_left_end/align1_inv use SIMD reversed_into with exact start offsets; append_cigar/_squeeze_anchors/compact_into use guarded bulk unsafe_memcpy; _collect_alignments zero-copy CIGAR swap safe (sole caller returns immediately); _pack_and_collect_minimizers (fwd_end<<32)|span default UInt64 sort + dedup + re-pack preserves exact (pos, span) order. Max fn LOC: chaining=104, long_align=96, long_fill=105 (<=115), 0 DAG cycles, 0 deprecated syntax, 198/198 tests PASS.",
+          "at": "2026-12-26T03:33:08+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T03:12:40+00:00"
     },
     {
@@ -1973,10 +1994,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w31-validation",
       "created_at": "2026-12-26T03:08:00+00:00",
-      "updated_at": "2026-12-26T03:30:29+00:00",
+      "updated_at": "2026-12-26T03:33:08+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T03:29:01+00:00",
@@ -1991,7 +2012,14 @@
         ]
       },
       "summary": "Added 5 Round 9 torture tests across test_ksw_ties.mojo (LaneCosts GCD edge cases, scale=1,2,3,4,6 parity across all 5 lane entry points x GLOBAL/INFIX/ends_free x LEFT/RIGHT/KSW2 x eqx, odd/even max_cost caps, W30-A pre-settled protection, non-KSW2 254*g..256*g and KSW2 246*g..250*g saturation boundaries, 0xFE/0xFF sentinels via text_of, exact tight max_memory split budgets), test_ksw2.mojo (register-accumulated _backtrack across empty/single/alternating M/I/D/long homopolymer+match/trailing del+ins/KSW_EZ_REV_CIGAR/KSW_EZ_RIGHT/KSW_EZ_SCORE_ONLY with zero-length/adjacent-op checks and exact qe_shift score recomputation), and test_redteam.mojo (SIMD revcomp_into with 0xA5 guard bytes, LongAligner._build_qseq0, and fwd/rev LongAligner.align across lengths 0,1,7,15,16,17,31,32,33,35, values 0,1,2,3,4,5,255, and 33->16->0 reuse). All 7 suites pass 198/198 with 0 warnings under both -Werror (board.py verify PASS) and -D ASSERT=all -Werror.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Independent audit PASS: 5 genuine torture tests added (+356 test_ksw2, +1028/-1 test_ksw_ties, +146 test_redteam) with zero skip/todo/pass stubs, covering LaneCosts GCD edge cases/parity across all 5 entry points/caps/pre-settled/saturation/sentinels/split budgets, KSW2 _backtrack edge cases, and revcomp_into/LongAligner._build_qseq0/align reuse with guard bytes. board.py verify r9-4 PASS 198/198 across 7 suites under -Werror; worker also verified 198/198 under -D ASSERT=all -Werror with 0 warnings.",
+          "at": "2026-12-26T03:33:08+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T03:30:29+00:00"
     }
   ]
