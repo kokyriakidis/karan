@@ -51,12 +51,12 @@ from std.sys import llvm_intrinsic, simd_width_of, size_of
 from std.atomic import Atomic
 
 from .ablation import ABLATE_CERTIFIED
-from .cigar import reverse_bytes, reversed_into
+from .cigar import ordered_moves_into_buf, reverse_bytes, reversed_into
 from .substitutions import SHUFFLED_ENTRIES, looked_up
 from .common import FIRST_SENTINEL, short_workers, spread
 from .wavefront import EndsFree
 from .penalties import ALIGNED, ENTRY_MASK, Penalties, FIRST_GAP, SECOND_GAP, gap_layer, layer_bit
-from .modes import Band, Costs, Mode
+from .modes import Alignment, Band, Costs, Mode
 
 
 trait Texts(ImplicitlyCopyable, TrivialRegisterPassable):
@@ -595,6 +595,10 @@ struct LaneSpace[value: DType](Movable):
     var retries: List[List[Int]]
     """The pairs its first bands did not prove, filed by the width of the band that will (see
     `proof`): a pair, its first cost, and that band's lowest and highest diagonal, four numbers a pair."""
+    var cigar_buf: List[UInt8]
+    """Reusable ASCII scratch buffer for fused in-worker CIGAR spelling."""
+    var walk_moves: List[List[UInt8]]
+    """Reusable per-slot move buffers for fused tracebacks (avoids per-pair heap allocation)."""
 
     def __init__(out self):
         self.row_letters = List[UInt8]()
@@ -624,6 +628,8 @@ struct LaneSpace[value: DType](Movable):
         self.group_has_sentinel = False
         self.members = List[Int]()
         self.retries = List[List[Int]]()
+        self.cigar_buf = List[UInt8]()
+        self.walk_moves = List[List[UInt8]]()
         for _ in range(BUCKETS):
             self.retries.append(List[Int]())
 
@@ -2295,6 +2301,27 @@ def traced_bytes[value: DType](rows: Int, span: Int, every: Int, pieces: Int) ->
     return kept + every * span * WIDTH
 
 
+def _trace_walks[
+    value: DType, ksw2: Bool = False
+](mut space: LaneSpace[value], mut walks: List[Walk], low: Int, high: Int, costs: LaneCosts):
+    """Walks each active lane up through stretch-by-stretch recomputed band flags."""
+    var every = space.every
+    var start = ((space.rows - 1) // every) * every
+    while start >= 0:
+        var needed = False
+        for slot in range(len(walks)):
+            needed = needed or walks[slot].row > start
+        if needed:
+            band_flags[value, ksw2](space, low, high, costs, start, min(start + every, space.rows))
+            for slot in range(len(walks)):
+                if walks[slot].row > start:
+                    comptime if ksw2:
+                        _walk_ksw2[value](space, walks[slot], start, low, high)
+                    else:
+                        walked[value](space, walks[slot], start, low, high)
+        start -= every
+
+
 def traced_group[
     T: Texts, value: DType, ksw2: Bool = False
 ](
@@ -2314,21 +2341,7 @@ def traced_group[
     of rows at a time from the last: each stretch's flags swept again from the row kept above it, and
     every walk standing in it taken up through it. Each pair is then settled with its cost and its path's
     moves, right to left; with `left`, traced over both sequences reversed, turned around."""
-    var every = space.every
-    var start = ((space.rows - 1) // every) * every
-    while start >= 0:
-        var needed = False
-        for slot in range(len(walks)):
-            needed = needed or walks[slot].row > start
-        if needed:
-            band_flags[value, ksw2](space, low, high, costs, start, min(start + every, space.rows))
-            for slot in range(len(walks)):
-                if walks[slot].row > start:
-                    comptime if ksw2:
-                        _walk_ksw2[value](space, walks[slot], start, low, high)
-                    else:
-                        walked[value](space, walks[slot], start, low, high)
-        start -= every
+    _trace_walks[value, ksw2](space, walks, low, high, costs)
     for slot in range(len(walks)):
         ref walk = walks[slot]
         if left:
@@ -3041,6 +3054,62 @@ def _commit_free_alignments(
         settled[unsafe_offset=index] = True
 
 
+def _framed_free_spans[
+    T: Texts
+](
+    pairs: Int,
+    references: T,
+    queries: T,
+    costs: LaneCosts,
+    mode: Mode,
+    max_cost: Int,
+    find_right: Bool,
+    workers: Int,
+    costs_out: MutPointer[Optional[Int], _],
+    settled: MutPointer[Bool, _],
+) -> FramedSpans:
+    """Runs `framed_spans` directly or over reversed packed sequences when `find_right` is True."""
+    if not find_right:
+        return framed_spans(pairs, references, queries, costs, mode, max_cost, workers, costs_out, settled)
+    # The rule's frame: both sequences reversed, the free letters swapped end for end.
+    var frame_mode = Mode(
+        Mode.ENDS,
+        mode.reference_end,
+        mode.reference_start,
+        mode.query_end,
+        mode.query_start,
+        0,
+        mode.anchor,
+        -1,
+        -1,
+    )
+    var ref_starts = List[Int](length=pairs + 1, fill=0)
+    var query_starts = List[Int](length=pairs + 1, fill=0)
+    var ref_total = 0
+    var query_total = 0
+    for index in range(pairs):
+        ref_starts[index] = ref_total
+        query_starts[index] = query_total
+        ref_total += references.length(index)
+        query_total += queries.length(index)
+    ref_starts[pairs] = ref_total
+    query_starts[pairs] = query_total
+    var packed = _pack_reversed_pair(pairs, references, queries, ref_starts^, query_starts^, workers)
+    var framed = framed_spans(
+        pairs,
+        packed.firsts.texts(),
+        packed.seconds.texts(),
+        costs,
+        frame_mode,
+        max_cost,
+        workers,
+        costs_out,
+        settled,
+    )
+    _ = packed^
+    return framed^
+
+
 def lane_free_alignments[
     T: Texts
 ](
@@ -3074,46 +3143,9 @@ def lane_free_alignments[
     if pairs == 0:
         return
     var find_right = right and not ksw2
-    var framed: FramedSpans
-    if find_right:
-        # The rule's frame: both sequences reversed, the free letters swapped end for end.
-        var frame_mode = Mode(
-            Mode.ENDS,
-            mode.reference_end,
-            mode.reference_start,
-            mode.query_end,
-            mode.query_start,
-            0,
-            mode.anchor,
-            -1,
-            -1,
-        )
-        var ref_starts = List[Int](length=pairs + 1, fill=0)
-        var query_starts = List[Int](length=pairs + 1, fill=0)
-        var ref_total = 0
-        var query_total = 0
-        for index in range(pairs):
-            ref_starts[index] = ref_total
-            query_starts[index] = query_total
-            ref_total += references.length(index)
-            query_total += queries.length(index)
-        ref_starts[pairs] = ref_total
-        query_starts[pairs] = query_total
-        var packed = _pack_reversed_pair(pairs, references, queries, ref_starts^, query_starts^, workers)
-        framed = framed_spans(
-            pairs,
-            packed.firsts.texts(),
-            packed.seconds.texts(),
-            costs,
-            frame_mode,
-            max_cost,
-            workers,
-            costs_out,
-            settled,
-        )
-        _ = packed^
-    else:
-        framed = framed_spans(pairs, references, queries, costs, mode, max_cost, workers, costs_out, settled)
+    var framed = _framed_free_spans(
+        pairs, references, queries, costs, mode, max_cost, find_right, workers, costs_out, settled
+    )
 
     # The span's global alignment, at the same cost, the tie rule its own way, sliced in place without copying.
     var span_settled = List[Bool](length=pairs, fill=True)
@@ -3136,3 +3168,713 @@ def lane_free_alignments[
         ksw2,
     )
     _commit_free_alignments(pairs, framed, span_settled, span_costs, costs_out, spans_out, settled)
+
+
+def _reuse_walk[
+    T: Texts
+](mut pool: List[List[UInt8]], slot: Int, lane: Int, index: Int, cost: Int, references: T, queries: T) -> Walk:
+    """Reuses `pool[slot]` as a `Walk`'s move buffer, growing the pool or buffer only when needed."""
+    while len(pool) <= slot:
+        pool.append(List[UInt8]())
+    var rows = references.length(index)
+    var columns = queries.length(index)
+    var needed = rows + columns
+    var moves = List[UInt8]()
+    swap(moves, pool[slot])
+    moves.clear()
+    if moves.capacity() < needed:
+        moves.reserve(needed)
+    return Walk(lane, index, cost, rows, columns, ALIGNED, moves^)
+
+
+@always_inline
+def _fits_unsplit_budget(cost: Int, first_len: Int, second_len: Int, scale: Int, limit: Int) -> Bool:
+    """True when the wavefront search would not split this pair under `limit`."""
+    var units = cost // scale
+    return 2 * (units + 1) * (first_len + second_len + 1) <= limit
+
+
+def _traced_spelled_group[
+    T: Texts, value: DType, ksw2: Bool = False
+](
+    mut space: LaneSpace[value],
+    mut walks: List[Walk],
+    low: Int,
+    high: Int,
+    costs: LaneCosts,
+    references: T,
+    queries: T,
+    left: Bool,
+    scale: Int,
+    limit: Int,
+    eqx: Bool,
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+    spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]] = None,
+):
+    """Traces `walks` and spells each CIGAR directly into `alignments_out` using `space.cigar_buf`,
+    returning every move buffer to `space.walk_moves` with zero per-pair heap move-list allocation."""
+    _trace_walks[value, ksw2](space, walks, low, high, costs)
+    for slot in range(len(walks)):
+        ref walk = walks[slot]
+        var first_len = references.length(walk.index)
+        var second_len = queries.length(walk.index)
+        if _fits_unsplit_budget(walk.cost, first_len, second_len, scale, limit):
+            if not left:
+                # Swept forward (right-to-left traceback): reverse once to left-to-right.
+                reverse_bytes(walk.moves.unsafe_ptr(), len(walk.moves))
+            var first_span = Span(unsafe_ptr=references.letters(walk.index), length=first_len) if eqx else ImmSpan[
+                UInt8, ImmUntrackedOrigin
+            ](unsafe_ptr=references.letters(walk.index), length=0)
+            var second_span = Span(unsafe_ptr=queries.letters(walk.index), length=second_len) if eqx else ImmSpan[
+                UInt8, ImmUntrackedOrigin
+            ](unsafe_ptr=queries.letters(walk.index), length=0)
+            var cigar = ordered_moves_into_buf(
+                first_span, second_span, walk.moves.unsafe_ptr(), len(walk.moves), eqx, space.cigar_buf
+            )
+            var first_start = 0
+            var first_end = first_len
+            var second_start = 0
+            var second_end = second_len
+            if spans:
+                var sp = spans.value().unsafe_offset(4 * walk.index)
+                first_start = sp[unsafe_offset=0]
+                first_end = sp[unsafe_offset=1]
+                second_start = sp[unsafe_offset=2]
+                second_end = sp[unsafe_offset=3]
+            alignments_out[unsafe_offset=walk.index] = Optional(
+                Alignment(walk.cost, -walk.cost, cigar^, first_start, first_end, second_start, second_end)
+            )
+            settled[unsafe_offset=walk.index] = True
+        var recycled = List[UInt8]()
+        swap(recycled, walk.moves)
+        swap(recycled, space.walk_moves[slot])
+
+
+@always_inline
+def _queue_spelled_walk[
+    T: Texts, value: DType
+](
+    mut space: LaneSpace[value],
+    mut walks: List[Walk],
+    lane: Int,
+    index: Int,
+    cost: Int,
+    references: T,
+    queries: T,
+    scale: Int,
+    limit: Int,
+    ksw2: Bool,
+    ksw2_limit: Int,
+    expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+):
+    """Appends a reusable walk for `index` if it passes KSW2, free-end cost, and split-budget guards."""
+    if ksw2 and cost >= ksw2_limit:
+        return
+    if expected_costs:
+        var expected = expected_costs.value()[unsafe_offset=index]
+        if not expected or expected.value() != cost:
+            return
+    var first_len = references.length(index)
+    var second_len = queries.length(index)
+    if not _fits_unsplit_budget(cost, first_len, second_len, scale, limit):
+        return
+    var slot = len(walks)
+    walks.append(_reuse_walk(space.walk_moves, slot, lane, index, cost, references, queries))
+
+
+@always_inline
+def _spelled_first_group[
+    T: Texts, value: DType
+](
+    mut space: LaneSpace[value],
+    mut walks: List[Walk],
+    references: T,
+    queries: T,
+    costs: LaneCosts,
+    band: Band,
+    max_cost: Int,
+    left: Bool,
+    budget: Int,
+    scale: Int,
+    limit: Int,
+    eqx: Bool,
+    group: Int,
+    placed: Int,
+    order_ptr: ImmPointer[Int, _],
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+    ksw2: Bool,
+    spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
+    expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+):
+    """Sweeps, traces, and spells one first-pass fused alignment group."""
+    comptime WIDTH = lanes_of[value]()
+    space.members.clear()
+    var low = 0
+    var high = 0
+    var rows = 0
+    for slot in range(group * WIDTH, min(placed, (group + 1) * WIDTH)):
+        var index = order_ptr[unsafe_offset=slot]
+        space.members.append(index)
+        var end = queries.length(index) - references.length(index)
+        low = min(low, min(0, end) - 1)
+        high = max(high, max(0, end) + 1)
+        rows = max(rows, references.length(index))
+    low, high = _clamp_band(low, high, band)
+    if low > high:
+        return
+    var every = stretch_rows[value](rows, costs.pieces)
+    if traced_bytes[value](rows, high - low + 1, every, costs.pieces) > budget:
+        return
+    var found = band_costs[T, T, value](references, queries, space, low, high, costs, left, every)
+    var check_sentinels = space.group_has_sentinel
+    var ksw2_limit = far_of[value]() - _ksw2_max_opening(costs)
+    walks.clear()
+    for lane in range(len(space.members)):
+        var index = space.members[lane]
+        if check_sentinels and pair_has_sentinel(references, queries, index):
+            continue
+        var cost = Int(found[lane])
+        var verdict = proof[value, True](
+            index,
+            cost,
+            references.length(index),
+            queries.length(index),
+            low,
+            high,
+            band,
+            costs,
+            max_cost,
+            space.retries,
+        )
+        if verdict == PROVEN and cost <= max_cost:
+            _queue_spelled_walk(
+                space, walks, lane, index, cost, references, queries, scale, limit, ksw2, ksw2_limit, expected_costs
+            )
+        elif not expected_costs and (verdict == PROVEN or verdict == REFUSED):
+            alignments_out[unsafe_offset=index] = None
+            settled[unsafe_offset=index] = True
+    if len(walks) > 0:
+        if ksw2:
+            _traced_spelled_group[T, value, True](
+                space,
+                walks,
+                low,
+                high,
+                costs,
+                references,
+                queries,
+                left,
+                scale,
+                limit,
+                eqx,
+                alignments_out,
+                settled,
+                spans,
+            )
+        else:
+            _traced_spelled_group[T, value, False](
+                space,
+                walks,
+                low,
+                high,
+                costs,
+                references,
+                queries,
+                left,
+                scale,
+                limit,
+                eqx,
+                alignments_out,
+                settled,
+                spans,
+            )
+
+
+@always_inline
+def _spelled_retry_group[
+    T: Texts, value: DType
+](
+    mut space: LaneSpace[value],
+    mut walks: List[Walk],
+    references: T,
+    queries: T,
+    costs: LaneCosts,
+    max_cost: Int,
+    left: Bool,
+    budget: Int,
+    scale: Int,
+    limit: Int,
+    eqx: Bool,
+    group: Int,
+    unproven: Int,
+    retry_ptr: ImmPointer[Int, _],
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+    ksw2: Bool,
+    spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
+    expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+):
+    """Sweeps, traces, and spells one wide-band retry fused alignment group."""
+    var low, high = _fill_retry_group[value](space.members, retry_ptr, group, unproven)
+    var rows = 0
+    for index in space.members:
+        rows = max(rows, references.length(index))
+    var every = stretch_rows[value](rows, costs.pieces)
+    if traced_bytes[value](rows, high - low + 1, every, costs.pieces) > budget:
+        return
+    var found = band_costs[T, T, value](references, queries, space, low, high, costs, left, every)
+    var check_sentinels = space.group_has_sentinel
+    var ksw2_limit = far_of[value]() - _ksw2_max_opening(costs)
+    walks.clear()
+    for lane in range(len(space.members)):
+        var index = space.members[lane]
+        if check_sentinels and pair_has_sentinel(references, queries, index):
+            continue
+        var cost = Int(found[lane])
+        if cost <= max_cost:
+            _queue_spelled_walk(
+                space, walks, lane, index, cost, references, queries, scale, limit, ksw2, ksw2_limit, expected_costs
+            )
+        elif not expected_costs:
+            alignments_out[unsafe_offset=index] = None
+            settled[unsafe_offset=index] = True
+    if len(walks) > 0:
+        if ksw2:
+            _traced_spelled_group[T, value, True](
+                space,
+                walks,
+                low,
+                high,
+                costs,
+                references,
+                queries,
+                left,
+                scale,
+                limit,
+                eqx,
+                alignments_out,
+                settled,
+                spans,
+            )
+        else:
+            _traced_spelled_group[T, value, False](
+                space,
+                walks,
+                low,
+                high,
+                costs,
+                references,
+                queries,
+                left,
+                scale,
+                limit,
+                eqx,
+                alignments_out,
+                settled,
+                spans,
+            )
+
+
+def _run_spelled_first_pass[
+    T: Texts, value: DType
+](
+    references: T,
+    queries: T,
+    costs: LaneCosts,
+    band: Band,
+    max_cost: Int,
+    left: Bool,
+    budget: Int,
+    scale: Int,
+    limit: Int,
+    eqx: Bool,
+    placed: Int,
+    order_ptr: ImmPointer[Int, _],
+    workers: Int,
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+    ksw2: Bool,
+    spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
+    expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+) -> List[Int]:
+    """Runs the first narrow-band fused alignment pass across workers and returns gathered retry tuples."""
+    comptime WIDTH = lanes_of[value]()
+    var groups = ceildiv(placed, WIDTH)
+    var taken = Atomic[Int64](0)
+    var first_workers = max(min(short_workers(workers), groups // FIRST_ALN_GROUPS_PER_WORKER), 1)
+    var all_retries = _retry_buckets(first_workers)
+    var retry_slots = all_retries.unsafe_ptr()
+
+    def first_pass(
+        worker: Int,
+    ) {
+        mut taken,
+        imm references,
+        imm queries,
+        imm costs,
+        imm band,
+        imm max_cost,
+        imm left,
+        imm budget,
+        imm scale,
+        imm limit,
+        imm eqx,
+        imm groups,
+        imm first_workers,
+        imm placed,
+        imm order_ptr,
+        imm alignments_out,
+        imm settled,
+        imm retry_slots,
+        imm ksw2,
+        imm spans,
+        imm expected_costs,
+    }:
+        var space = LaneSpace[value]()
+        space.stop = _initial_stop[value](max_cost)
+        var walks = List[Walk]()
+        while True:
+            var share = _lane_share(taken, groups, first_workers)
+            if share[0] >= groups:
+                swap(retry_slots[unsafe_offset=worker], space.retries)
+                return
+            for group in range(share[0], share[1]):
+                _spelled_first_group[T, value](
+                    space,
+                    walks,
+                    references,
+                    queries,
+                    costs,
+                    band,
+                    max_cost,
+                    left,
+                    budget,
+                    scale,
+                    limit,
+                    eqx,
+                    group,
+                    placed,
+                    order_ptr,
+                    alignments_out,
+                    settled,
+                    ksw2,
+                    spans,
+                    expected_costs,
+                )
+
+    if first_workers == 1:
+        first_pass(0)
+    else:
+        spread(first_pass, first_workers, first_workers)
+    return widest_first(all_retries, first_workers)
+
+
+def _run_spelled_second_pass[
+    T: Texts, value: DType
+](
+    references: T,
+    queries: T,
+    costs: LaneCosts,
+    max_cost: Int,
+    left: Bool,
+    budget: Int,
+    scale: Int,
+    limit: Int,
+    eqx: Bool,
+    retries: List[Int],
+    workers: Int,
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+    ksw2: Bool,
+    spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
+    expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+):
+    """Runs the wide-band retry fused alignment pass across workers."""
+    comptime WIDTH = lanes_of[value]()
+    var unproven = len(retries) // 4
+    var retry_ptr = retries.unsafe_ptr().as_imm()
+    var retry_groups = ceildiv(unproven, WIDTH)
+    var retaken = Atomic[Int64](0)
+    var second_workers = max(min(short_workers(workers), retry_groups // RETRY_ALN_GROUPS_PER_WORKER), 1)
+
+    def second_pass(
+        worker: Int,
+    ) {
+        mut retaken,
+        imm references,
+        imm queries,
+        imm costs,
+        imm max_cost,
+        imm left,
+        imm budget,
+        imm scale,
+        imm limit,
+        imm eqx,
+        imm retry_groups,
+        imm second_workers,
+        imm unproven,
+        imm retry_ptr,
+        imm alignments_out,
+        imm settled,
+        imm ksw2,
+        imm spans,
+        imm expected_costs,
+    }:
+        var space = LaneSpace[value]()
+        space.stop = _initial_stop[value](max_cost)
+        var walks = List[Walk]()
+        while True:
+            var share = _lane_share(retaken, retry_groups, second_workers)
+            if share[0] >= retry_groups:
+                return
+            for group in range(share[0], share[1]):
+                _spelled_retry_group[T, value](
+                    space,
+                    walks,
+                    references,
+                    queries,
+                    costs,
+                    max_cost,
+                    left,
+                    budget,
+                    scale,
+                    limit,
+                    eqx,
+                    group,
+                    unproven,
+                    retry_ptr,
+                    alignments_out,
+                    settled,
+                    ksw2,
+                    spans,
+                    expected_costs,
+                )
+
+    if second_workers == 1:
+        second_pass(0)
+    else:
+        spread(second_pass, second_workers, second_workers)
+
+
+def _lane_spelled_alignment_stage[
+    T: Texts, value: DType
+](
+    pairs: Int,
+    references: T,
+    queries: T,
+    costs: LaneCosts,
+    reference_band: Band,
+    max_cost: Int,
+    left: Bool,
+    workers: Int,
+    budget: Int,
+    scale: Int,
+    limit: Int,
+    eqx: Bool,
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+    ksw2: Bool,
+    spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
+    expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+):
+    """Fused `lane_alignment_stage` spelling CIGARs directly into `alignments_out` inside workers."""
+    if pairs == 0:
+        return
+    var sweep_left = False if ksw2 else left
+    var lane_band = Band(-reference_band.high, -reference_band.low)
+    var band = Band() if sweep_left else lane_band
+    var order = dealt[T, T, value](
+        pairs,
+        references,
+        queries,
+        costs,
+        workers,
+        settled,
+        lane_band if sweep_left else Band(),
+        True,
+        MAX_ALIGNMENT_LANE_LENGTH,
+    )
+    var placed = len(order)
+    if placed == 0:
+        return
+    var lane_costs = _ksw2_ordered_costs(costs) if ksw2 else costs
+    if ksw2 and _ksw2_max_opening(lane_costs) >= far_of[value]():
+        return
+    var retries = _run_spelled_first_pass[T, value](
+        references,
+        queries,
+        lane_costs,
+        band,
+        max_cost,
+        sweep_left,
+        budget,
+        scale,
+        limit,
+        eqx,
+        placed,
+        order.unsafe_ptr().as_imm(),
+        workers,
+        alignments_out,
+        settled,
+        ksw2,
+        spans,
+        expected_costs,
+    )
+    if len(retries) < 4:
+        return
+    _run_spelled_second_pass[T, value](
+        references,
+        queries,
+        lane_costs,
+        max_cost,
+        sweep_left,
+        budget,
+        scale,
+        limit,
+        eqx,
+        retries,
+        workers,
+        alignments_out,
+        settled,
+        ksw2,
+        spans,
+        expected_costs,
+    )
+
+
+def lane_spelled_alignments[
+    T: Texts
+](
+    pairs: Int,
+    references: T,
+    queries: T,
+    costs: LaneCosts,
+    reference_band: Band,
+    max_cost: Int,
+    left: Bool,
+    workers: Int,
+    budget: Int,
+    scale: Int,
+    limit: Int,
+    eqx: Bool,
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+    ksw2: Bool = False,
+    spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]] = None,
+) -> Int:
+    """Global lane alignments with fused zero-alloc in-worker CIGAR spelling directly into `alignments_out`.
+    Returns the number of pairs newly settled."""
+    var before = 0
+    for index in range(pairs):
+        before += Int(settled[unsafe_offset=index])
+    var lane_costs = _ksw2_ordered_costs(costs) if ksw2 else costs
+    var sweep_left = False if ksw2 else left
+    if lane_costs.fits_bytes() and (not ksw2 or _ksw2_max_opening(lane_costs) < far_of[DType.uint8]()):
+        _lane_spelled_alignment_stage[T, DType.uint8](
+            pairs,
+            references,
+            queries,
+            lane_costs,
+            reference_band,
+            max_cost,
+            sweep_left,
+            workers,
+            budget,
+            scale,
+            limit,
+            eqx,
+            alignments_out,
+            settled,
+            ksw2,
+            spans,
+            None,
+        )
+    var after = 0
+    for index in range(pairs):
+        after += Int(settled[unsafe_offset=index])
+    return after - before
+
+
+def lane_spelled_free_alignments[
+    T: Texts
+](
+    pairs: Int,
+    references: T,
+    queries: T,
+    costs: LaneCosts,
+    mode: Mode,
+    max_cost: Int,
+    right: Bool,
+    workers: Int,
+    budget: Int,
+    scale: Int,
+    limit: Int,
+    eqx: Bool,
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+    ksw2: Bool = False,
+) -> Int:
+    """Free-ends lane alignments with fused zero-alloc in-worker CIGAR spelling directly into `alignments_out`.
+    Returns the number of pairs newly settled."""
+    if pairs == 0:
+        return 0
+    var before = 0
+    var frame_settled = List[Bool](length=pairs, fill=False)
+    for index in range(pairs):
+        var done = settled[unsafe_offset=index]
+        frame_settled[index] = done
+        before += Int(done)
+    var frame_costs = List[Optional[Int]](length=pairs, fill=None)
+    var find_right = right and not ksw2
+    var framed = _framed_free_spans(
+        pairs,
+        references,
+        queries,
+        costs,
+        mode,
+        max_cost,
+        find_right,
+        workers,
+        frame_costs.unsafe_ptr(),
+        frame_settled.unsafe_ptr(),
+    )
+    for index in range(pairs):
+        if not settled[unsafe_offset=index] and frame_settled[index] and not frame_costs[index]:
+            alignments_out[unsafe_offset=index] = None
+            settled[unsafe_offset=index] = True
+    var span_settled = List[Bool](length=pairs, fill=True)
+    _prepare_frame_spans(pairs, references, queries, find_right, framed, span_settled)
+    var span_view = framed.spans.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var expected_view = framed.found.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var lane_costs = _ksw2_ordered_costs(costs) if ksw2 else costs
+    var sweep_left = False if ksw2 else not find_right
+    if lane_costs.fits_bytes() and (not ksw2 or _ksw2_max_opening(lane_costs) < far_of[DType.uint8]()):
+        _lane_spelled_alignment_stage[SlicedTexts[T], DType.uint8](
+            pairs,
+            SlicedTexts[T](references, span_view, 0),
+            SlicedTexts[T](queries, span_view, 2),
+            lane_costs,
+            Band(),
+            max_cost,
+            sweep_left,
+            workers,
+            budget,
+            scale,
+            limit,
+            eqx,
+            alignments_out,
+            span_settled.unsafe_ptr(),
+            ksw2,
+            Optional(span_view),
+            Optional(expected_view),
+        )
+    for index in range(pairs):
+        if framed.spanning[index] and span_settled[index]:
+            settled[unsafe_offset=index] = True
+    _ = framed^
+    var after = 0
+    for index in range(pairs):
+        after += Int(settled[unsafe_offset=index])
+    return after - before

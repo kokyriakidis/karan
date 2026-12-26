@@ -4,6 +4,9 @@ together from pieces (see `api`, `scored`). Writing one from traceback moves is 
 (see `traceback.cigar_string`).
 """
 
+from std.bit import count_trailing_zeros
+from std.memory import bitcast
+
 
 def cigar_runs(cigar: String) -> Tuple[List[UInt8], List[Int]]:
     """A CIGAR's letters and run lengths."""
@@ -264,3 +267,180 @@ struct CigarWriter:
         var text = String()
         swap(text, self.text)
         return text^
+
+
+@always_inline
+def _write_cigar_run(dst: MutPointer[UInt8, _], mut used: Int, letter: UInt8, length: Int):
+    """Appends one run's decimal length and letter to `out` at `used`, advancing `used`."""
+    var digits = 1
+    var power = 10
+    while power <= length:
+        digits += 1
+        power *= 10
+    var at = used
+    used += digits + 1
+    var rest = length
+    for place in range(digits - 1, -1, -1):
+        dst[unsafe_offset=at + place] = UInt8(ord("0") + rest % 10)
+        rest //= 10
+    dst[unsafe_offset=at + digits] = letter
+
+
+@always_inline
+def _flush_pending_run(dst: MutPointer[UInt8, _], mut used: Int, mut pending_letter: UInt8, mut pending_len: Int):
+    """Flushes any buffered run into `out`."""
+    if pending_len > 0:
+        _write_cigar_run(dst, used, pending_letter, pending_len)
+        pending_len = 0
+
+
+@always_inline
+def _push_pending_run(
+    dst: MutPointer[UInt8, _],
+    mut used: Int,
+    mut pending_letter: UInt8,
+    mut pending_len: Int,
+    letter: UInt8,
+    length: Int,
+):
+    """Appends `length` of `letter`, merging adjacent runs of the same letter."""
+    if letter != pending_letter:
+        _flush_pending_run(dst, used, pending_letter, pending_len)
+        pending_letter = letter
+    pending_len += length
+
+
+@always_inline
+def _count_aligned_run(moves: ImmPointer[UInt8, _], start: Int, count: Int) -> Int:
+    """Counts consecutive aligned (`0`) moves from `start`, 32 bytes then 8 bytes at a time."""
+    comptime CHUNK = 32
+    var index = start
+    while index + CHUNK <= count:
+        var chunk = moves.unsafe_offset(index).unsafe_load[width=CHUNK]()
+        if chunk.ne(UInt8(0)).reduce_or():
+            break
+        index += CHUNK
+    while index + 8 <= count:
+        var eight = moves.unsafe_offset(index).unsafe_bitcast[UInt64]().unsafe_load()
+        if eight != 0:
+            return index - start + Int(count_trailing_zeros(eight)) // 8
+        index += 8
+    while index < count and moves[unsafe_offset=index] == UInt8(0):
+        index += 1
+    return index - start
+
+
+@always_inline
+def _count_same_move(moves: ImmPointer[UInt8, _], start: Int, count: Int, target: UInt8) -> Int:
+    """Counts consecutive moves equal to `target` from `start`, 32 bytes at a time."""
+    comptime CHUNK = 32
+    var index = start
+    while index + CHUNK <= count:
+        var chunk = moves.unsafe_offset(index).unsafe_load[width=CHUNK]()
+        if chunk.ne(target).reduce_or():
+            break
+        index += CHUNK
+    while index < count and moves[unsafe_offset=index] == target:
+        index += 1
+    return index - start
+
+
+@always_inline
+def _mismatch_mask32(first: ImmPointer[UInt8, _], second: ImmPointer[UInt8, _]) -> UInt32:
+    """Bitmask of differing bytes in the next 32 bytes of `first` and `second` (byte `i` at bit `i`)."""
+    var differ = first.unsafe_load[width=32]().ne(second.unsafe_load[width=32]()).cast[DType.uint8]()
+    var packed = (bitcast[DType.uint64, 4](differ) * UInt64(0x0102040810204080)) >> 56
+    return UInt32((packed << SIMD[DType.uint64, 4](0, 8, 16, 24)).reduce_or())
+
+
+@always_inline
+def _push_eqx_run(
+    dst: MutPointer[UInt8, _],
+    mut used: Int,
+    mut pending_letter: UInt8,
+    mut pending_len: Int,
+    first: ImmSpan[UInt8, _],
+    second: ImmSpan[UInt8, _],
+    first_at: Int,
+    second_at: Int,
+    run: Int,
+):
+    """Emits `=` and `X` runs for a diagonal run of `run` moves using 32-byte SIMD comparisons."""
+    var first_bytes = first.unsafe_ptr()
+    var second_bytes = second.unsafe_ptr()
+    var done = 0
+    while done < run:
+        var width = min(32, run - done)
+        var at_first = first_at + done
+        var at_second = second_at + done
+        var mask: UInt32
+        if at_first + 32 <= len(first) and at_second + 32 <= len(second):
+            mask = _mismatch_mask32(first_bytes.unsafe_offset(at_first), second_bytes.unsafe_offset(at_second))
+        else:
+            mask = 0
+            for offset in range(width):
+                if first_bytes[unsafe_offset=at_first + offset] != second_bytes[unsafe_offset=at_second + offset]:
+                    mask |= UInt32(1) << UInt32(offset)
+        var at = 0
+        while at < width:
+            var rest = mask >> UInt32(at)
+            if (rest & 1) == 0:
+                var length = width - at if rest == 0 else min(Int(count_trailing_zeros(rest)), width - at)
+                _push_pending_run(dst, used, pending_letter, pending_len, UInt8(ord("=")), length)
+                at += length
+            else:
+                var inverted = ~rest
+                var length = width - at if inverted == 0 else min(Int(count_trailing_zeros(inverted)), width - at)
+                _push_pending_run(dst, used, pending_letter, pending_len, UInt8(ord("X")), length)
+                at += length
+        done += width
+
+
+def ordered_moves_into_buf(
+    first: ImmSpan[UInt8, _],
+    second: ImmSpan[UInt8, _],
+    moves: ImmPointer[UInt8, _],
+    count: Int,
+    eqx: Bool,
+    mut buf: List[UInt8],
+) -> String:
+    """Spells `count` left-to-right moves (`0` aligned, `1` first gap `D`, `2` second gap `I`) into
+    reusable scratch `buf` and returns a `String`, allowing Mojo inline SSO for short CIGARs without heap
+    allocation. When `eqx` is False, `first` and `second` are never read."""
+    if count <= 0:
+        return String()
+    # Every run of length L takes digits(L) + 1 <= 2 * L bytes, so 2 * count + 32 always suffices.
+    var needed = max(count * 2 + 32, 64)
+    if len(buf) < needed:
+        buf.resize(unsafe_uninit_length=needed)
+    var dst = buf.unsafe_ptr()
+    var used = 0
+    var pending_letter = UInt8(0)
+    var pending_len = 0
+    var first_at = 0
+    var second_at = 0
+    var index = 0
+    while index < count:
+        var move = moves[unsafe_offset=index]
+        if move == UInt8(0):
+            var run = _count_aligned_run(moves, index, count)
+            index += run
+            if eqx:
+                _push_eqx_run(dst, used, pending_letter, pending_len, first, second, first_at, second_at, run)
+            else:
+                _push_pending_run(dst, used, pending_letter, pending_len, UInt8(ord("M")), run)
+            first_at += run
+            second_at += run
+        else:
+            var run = _count_same_move(moves, index, count, move)
+            index += run
+            if move == UInt8(1):
+                _push_pending_run(dst, used, pending_letter, pending_len, UInt8(ord("D")), run)
+                first_at += run
+            else:
+                _push_pending_run(dst, used, pending_letter, pending_len, UInt8(ord("I")), run)
+                second_at += run
+    _flush_pending_run(dst, used, pending_letter, pending_len)
+    if used == 0:
+        return String()
+    return String(StringSpan(unsafe_from_utf8=Span(unsafe_ptr=dst, length=used)))

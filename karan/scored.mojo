@@ -728,17 +728,22 @@ def end_of(
     return swept[ANYWHERE](reference, query, costs, match_score)
 
 
-def latest_local(
-    reference: ImmSpan[UInt8, _], query: ImmSpan[UInt8, _], costs: Costs, match_score: Int, eqx: Bool, limit: Int
+def latest_local_from_end(
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    costs: Costs,
+    match_score: Int,
+    score: Int,
+    end_column: Int,
+    end_row: Int,
+    eqx: Bool,
+    limit: Int,
 ) raises AlignmentError -> Alignment:
-    """The best local alignment ending as late as an equally good one allows (see `best_end`) and
-    starting as late too, the shortest, its CIGAR by the left rule: the extension back from its end,
-    traced as it searched (see `gap_affine.traced_extension`)."""
-    var found = end_of(reference, query, costs, match_score)
-    if found[0] == 0:
+    """The best local alignment ending at `(end_column, end_row)` with optimal score `score`,
+    starting as late as an equally good one allows, the shortest, its CIGAR by the left rule: the
+    extension back from its end, traced as it searched (see `gap_affine.traced_extension`)."""
+    if score == 0:
         return Alignment(0, 0, String(), 0, 0, 0, 0)
-    var end_column = found[1]
-    var end_row = found[2]
     var two = costs.pieces() == 2
     var penalties = rewarded_penalties(match_score, costs)
     rings_within(penalties, end_column, end_row, kept_bytes(limit))
@@ -746,8 +751,8 @@ def latest_local(
     var lead = query[:end_row]
     # The best alignment ending at that cell, and starting wherever pays: an extension back from it,
     # which stops on earning the sweep's score, the best any alignment ending there earns.
-    var traced = traced_extension[2](head, lead, penalties, eqx, found[0], limit) if two else traced_extension[1](
-        head, lead, penalties, eqx, found[0], limit
+    var traced = traced_extension[2](head, lead, penalties, eqx, score, limit) if two else traced_extension[1](
+        head, lead, penalties, eqx, score, limit
     )
     var back: AffineExtension
     if traced:
@@ -766,7 +771,7 @@ def latest_local(
             Anchor.START,
             Band(),
             Ties.RIGHT,
-            found[0],
+            score,
             limit,
         ) if two else extension_of[1](
             Span(head_back),
@@ -776,7 +781,7 @@ def latest_local(
             Anchor.START,
             Band(),
             Ties.RIGHT,
-            found[0],
+            score,
             limit,
         )
         mirrored.cigar = reversed_cigar(mirrored.cigar)
@@ -790,6 +795,46 @@ def latest_local(
         end_row - back.second_length,
         end_row,
     )
+
+
+def latest_local(
+    reference: ImmSpan[UInt8, _], query: ImmSpan[UInt8, _], costs: Costs, match_score: Int, eqx: Bool, limit: Int
+) raises AlignmentError -> Alignment:
+    """The best local alignment ending as late as an equally good one allows (see `best_end`) and
+    starting as late too, the shortest, its CIGAR by the left rule: the extension back from its end,
+    traced as it searched (see `gap_affine.traced_extension`)."""
+    var found = end_of(reference, query, costs, match_score)
+    if found[0] == 0:
+        return Alignment(0, 0, String(), 0, 0, 0, 0)
+    return latest_local_from_end(reference, query, costs, match_score, found[0], found[1], found[2], eqx, limit)
+
+
+def local_alignment_from_end(
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    costs: Costs,
+    match_score: Int,
+    score: Int,
+    end_column: Int,
+    end_row: Int,
+    ties: Ties,
+    eqx: Bool,
+    limit: Int,
+) raises AlignmentError -> Alignment:
+    """`local_alignment` given the sweep's `(score, end_column, end_row)`. For `Ties.RIGHT`,
+    `(end_column, end_row)` are end coordinates on the reversed sequences."""
+    if score == 0:
+        return Alignment(0, 0, String(), 0, 0, 0, 0)
+    if ties == Ties.LEFT:
+        return latest_local_from_end(reference, query, costs, match_score, score, end_column, end_row, eqx, limit)
+    var columns = len(reference)
+    var rows = len(query)
+    var reference_back = reversed_list(reference[columns - end_column : columns])
+    var query_back = reversed_list(query[rows - end_row : rows])
+    var mirrored = latest_local_from_end(
+        Span(reference_back), Span(query_back), costs, match_score, score, end_column, end_row, eqx, limit
+    )
+    return mirrored.mirrored(columns, rows)
 
 
 def local_alignment(

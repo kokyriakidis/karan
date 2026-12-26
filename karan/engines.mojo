@@ -37,6 +37,8 @@ from .lanes import (
     lane_alignments,
     lane_distances,
     lane_free_alignments,
+    lane_spelled_alignments,
+    lane_spelled_free_alignments,
 )
 from .modes import ANY_LENGTH, Alignment, Anchor, Band, Costs, Mode, Ties
 from .penalties import ALIGNED, Penalties, penalties_of, rewarded_penalties
@@ -997,6 +999,73 @@ def alignments_in_lanes[
             ties == Ties.KSW2,
         )
     return penalties
+
+
+def spelled_alignments_in_lanes[
+    T: Texts
+](
+    pairs: Int,
+    references: T,
+    queries: T,
+    costs: Costs,
+    mode: Mode,
+    band: Band,
+    max_cost: Int,
+    ties: Ties,
+    eqx: Bool,
+    workers: Int,
+    limit: Int,
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+) -> Int:
+    """Fused `alignments_in_lanes` that spells CIGARs directly into `alignments_out` inside lane workers.
+    Returns the number of pairs newly settled (0 when lanes do not serve the costs/mode)."""
+    var unbanded = band.covers_any()
+    if bits_serve(costs, mode, band, max_cost):
+        return 0
+    var lane_costs = LaneCosts.of(costs, mode, unbanded)
+    if not lane_costs:
+        return 0
+    var penalties: Penalties
+    try:
+        penalties = penalties_of(costs)
+    except:
+        return 0
+    if mode.is_global():
+        return lane_spelled_alignments(
+            pairs,
+            references,
+            queries,
+            lane_costs.value(),
+            band,
+            max_cost,
+            ties == Ties.LEFT,
+            workers,
+            limit * KEPT_BYTES,
+            penalties.scale,
+            limit,
+            eqx,
+            alignments_out,
+            settled,
+            ties == Ties.KSW2,
+        )
+    return lane_spelled_free_alignments(
+        pairs,
+        references,
+        queries,
+        lane_costs.value(),
+        mode,
+        max_cost,
+        ties == Ties.RIGHT,
+        workers,
+        limit * KEPT_BYTES,
+        penalties.scale,
+        limit,
+        eqx,
+        alignments_out,
+        settled,
+        ties == Ties.KSW2,
+    )
 
 
 def alignment_from_lanes(

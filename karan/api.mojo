@@ -34,25 +34,35 @@ from .batches import (
     longest_first,
 )
 from .lanes import IndexedTexts, SpanTexts, StringTexts
-from .common import Device, Placement, next_share, spread, thread_count
+from .common import Device, FIRST_SENTINEL, Placement, SECOND_SENTINEL, next_share, spread, thread_count
 from .engines import (
     aligned,
     aligned_within,
     cost_within,
+    ksw_rewrite,
     minimap2_stop,
     optional,
     reaching_band,
     refuse_sentinels,
+    rewarded_costs,
     unrewarded_reaching,
 )
 from .errors import AlignmentError, ErrorKind
 from .gap_affine import DEFAULT_MAX_MEMORY, EndsFree, KEPT_BYTES, extend, outside, rings_within, wavefront_distance
 from .gotoh import AlignmentMode, GappedAlignment
+from .lane_local import LocalCosts, lane_local_ends
 from .long_types import Seed
 from .seeded import DEFAULT_MAX_GAP_WFA, seeded_align_impl
 from .modes import Alignment, Anchor, Band, Costs, Mode, Ties
 from .penalties import penalties_of, rewarded_penalties
-from .scored import FROM_EDGE, LocalScores, end_of, local_scores as local_scores_of, swept
+from .scored import (
+    FROM_EDGE,
+    LocalScores,
+    end_of,
+    local_alignment_from_end,
+    local_scores as local_scores_of,
+    swept,
+)
 from .scoring import (
     ScoreReach,
     Scoring,
@@ -1078,6 +1088,152 @@ def _score_references(
     return scores^
 
 
+def _align_local_hit_from_end(
+    reference: Span[UInt8, _],
+    query: Span[UInt8, _],
+    costs: Costs,
+    match_score: Int,
+    ties: Ties,
+    max_fronts: Int,
+    end_score: Int,
+    ref_end: Int,
+    qry_end: Int,
+    mut space: SearchSpace,
+) raises AlignmentError -> Alignment:
+    """Traces a local alignment from precomputed lane end coordinates, matching `aligned_within` exactly."""
+    var engine_ties = Ties.LEFT if ties == Ties.KSW2 else ties
+    var found = local_alignment_from_end(
+        reference, query, costs, match_score, end_score, ref_end, qry_end, engine_ties, True, max_fronts
+    )
+    if ties == Ties.KSW2:
+        ksw_rewrite(
+            found,
+            reference,
+            query,
+            rewarded_costs(costs, match_score),
+            True,
+            False,
+            space,
+            Band(),
+            match_score,
+            False,
+            max_fronts * KEPT_BYTES,
+        )
+    return found^
+
+
+def _align_kept_hit(
+    reference: Span[UInt8, _],
+    query: Span[UInt8, _],
+    costs: Costs,
+    mode: Mode,
+    ties: Ties,
+    max_fronts: Int,
+    rank: Int,
+    use_local_lanes: Bool,
+    end_scores_ptr: MutPointer[Int32, _],
+    ref_ends_ptr: MutPointer[Int32, _],
+    qry_ends_ptr: MutPointer[Int32, _],
+    end_settled_ptr: MutPointer[Bool, _],
+    mut space: SearchSpace,
+) raises AlignmentError -> Optional[Alignment]:
+    """Aligns one kept hit from precomputed local end coordinates when settled, else via `aligned_within`."""
+    if use_local_lanes and end_settled_ptr[unsafe_offset=rank]:
+        return _align_local_hit_from_end(
+            reference,
+            query,
+            costs,
+            mode.match_score,
+            ties,
+            max_fronts,
+            Int(end_scores_ptr[unsafe_offset=rank]),
+            Int(ref_ends_ptr[unsafe_offset=rank]),
+            Int(qry_ends_ptr[unsafe_offset=rank]),
+            space,
+        )
+    return optional(aligned_within(reference, query, costs, mode, Band(), Int.max, ties, True, max_fronts, space))
+
+
+def _precompute_local_ends(
+    ref_texts: StringTexts,
+    query_texts: SpanTexts,
+    scores: List[Int],
+    order: List[Int],
+    order_ptr: Pointer[Int, ImmUntrackedOrigin],
+    kept: Int,
+    local_costs: LocalCosts,
+    reverse: Bool,
+    workers: Int,
+) -> Tuple[List[Int32], List[Int32], List[Int32], List[Bool]]:
+    """Precomputes exact local `(score, ref_end, qry_end, settled)` for `kept` hits using SIMD SWIPE lanes."""
+    var end_scores = List[Int32](length=kept, fill=0)
+    var ref_ends = List[Int32](length=kept, fill=0)
+    var qry_ends = List[Int32](length=kept, fill=0)
+    var end_settled = List[Bool](length=kept, fill=False)
+    var known = List[Int32](capacity=kept)
+    for rank in range(kept):
+        known.append(Int32(scores[order[rank]]))
+    var known_ptr = known.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+    _ = lane_local_ends(
+        kept,
+        IndexedTexts(ref_texts, order_ptr),
+        query_texts,
+        local_costs,
+        (FIRST_SENTINEL, SECOND_SENTINEL),
+        workers,
+        end_scores.unsafe_ptr(),
+        ref_ends.unsafe_ptr(),
+        qry_ends.unsafe_ptr(),
+        end_settled.unsafe_ptr(),
+        reverse,
+        known_ptr,
+    )
+    known.clear()
+    return (end_scores^, ref_ends^, qry_ends^, end_settled^)
+
+
+def _align_kept_hits_serial(
+    references: List[String],
+    query: String,
+    scores: List[Int],
+    order: List[Int],
+    kept: Int,
+    costs: Costs,
+    mode: Mode,
+    ties: Ties,
+    max_fronts: Int,
+    use_local_lanes: Bool,
+    end_scores_ptr: MutPointer[Int32, _],
+    ref_ends_ptr: MutPointer[Int32, _],
+    qry_ends_ptr: MutPointer[Int32, _],
+    end_settled_ptr: MutPointer[Bool, _],
+) raises AlignmentError -> List[Hit]:
+    """Aligns kept hits sequentially, reusing a single `SearchSpace`."""
+    var hits = List[Hit](capacity=kept)
+    var space = SearchSpace()
+    for rank in range(kept):
+        var index = order[rank]
+        var found = _align_kept_hit(
+            references[index].as_bytes(),
+            query.as_bytes(),
+            costs,
+            mode,
+            ties,
+            max_fronts,
+            rank,
+            use_local_lanes,
+            end_scores_ptr,
+            ref_ends_ptr,
+            qry_ends_ptr,
+            end_settled_ptr,
+            space,
+        )
+        if not found:
+            raise outside(Band())
+        hits.append(Hit(index, scores[index], found^))
+    return hits^
+
+
 def _align_kept_hits(
     references: List[String],
     query: String,
@@ -1093,37 +1249,48 @@ def _align_kept_hits(
     workers: Int,
 ) raises AlignmentError -> List[Hit]:
     """Builds the first `kept` hits in `order`, aligning each when `aligned` and re-raising any failure
-    in rank order."""
+    in rank order. Local modes with `kept >= 16` precompute exact end coordinates in SIMD SWIPE lanes."""
     var hits = List[Hit](capacity=kept)
     if not aligned or kept == 0:
         for rank in range(kept):
             var index = order[rank]
             hits.append(Hit(index, scores[index], None))
         return hits^
+    var order_ptr = order.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var local_costs = LocalCosts.of(costs, mode.match_score)
+    var use_local_lanes = (
+        mode.kind == Mode.SMITH_WATERMAN and mode.match_score > 0 and kept >= 16 and local_costs.pads_lose()
+    )
+    var end_scores = List[Int32]()
+    var ref_ends = List[Int32]()
+    var qry_ends = List[Int32]()
+    var end_settled = List[Bool]()
+    if use_local_lanes:
+        end_scores, ref_ends, qry_ends, end_settled = _precompute_local_ends(
+            ref_texts, query_texts, scores, order, order_ptr, kept, local_costs, ties == Ties.RIGHT, workers
+        )
+    var end_scores_ptr = end_scores.unsafe_ptr()
+    var ref_ends_ptr = ref_ends.unsafe_ptr()
+    var qry_ends_ptr = qry_ends.unsafe_ptr()
+    var end_settled_ptr = end_settled.unsafe_ptr()
     var max_fronts = DEFAULT_MAX_MEMORY // KEPT_BYTES
     if workers <= 1 or kept == 1:
-        var space = SearchSpace()
-        for rank in range(kept):
-            var index = order[rank]
-            var found = optional(
-                aligned_within(
-                    references[index].as_bytes(),
-                    query.as_bytes(),
-                    costs,
-                    mode,
-                    Band(),
-                    Int.max,
-                    ties,
-                    True,
-                    max_fronts,
-                    space,
-                )
-            )
-            if not found:
-                raise outside(Band())
-            hits.append(Hit(index, scores[index], found^))
-        return hits^
-    var order_ptr = order.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        return _align_kept_hits_serial(
+            references,
+            query,
+            scores,
+            order,
+            kept,
+            costs,
+            mode,
+            ties,
+            max_fronts,
+            use_local_lanes,
+            end_scores_ptr,
+            ref_ends_ptr,
+            qry_ends_ptr,
+            end_settled_ptr,
+        )
     var rank_order = longest_first(kept, IndexedTexts(ref_texts, order_ptr), query_texts, workers)
     var alns = List[Optional[Alignment]](length=kept, fill=None)
     var failed = List[Bool](length=kept, fill=False)
@@ -1139,25 +1306,31 @@ def _align_kept_hits(
         imm mode,
         imm ties,
         imm max_fronts,
+        imm use_local_lanes,
         imm order_ptr,
+        imm end_scores_ptr,
+        imm ref_ends_ptr,
+        imm qry_ends_ptr,
+        imm end_settled_ptr,
         imm alns_ptr,
         imm failed_ptr,
     }:
         var index = order_ptr[unsafe_offset=rank]
         try:
-            var found = optional(
-                aligned_within(
-                    references[index].as_bytes(),
-                    query.as_bytes(),
-                    costs,
-                    mode,
-                    Band(),
-                    Int.max,
-                    ties,
-                    True,
-                    max_fronts,
-                    space,
-                )
+            var found = _align_kept_hit(
+                references[index].as_bytes(),
+                query.as_bytes(),
+                costs,
+                mode,
+                ties,
+                max_fronts,
+                rank,
+                use_local_lanes,
+                end_scores_ptr,
+                ref_ends_ptr,
+                qry_ends_ptr,
+                end_settled_ptr,
+                space,
             )
             if found:
                 alns_ptr[unsafe_offset=rank] = found^

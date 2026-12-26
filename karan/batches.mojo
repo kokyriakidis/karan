@@ -16,11 +16,12 @@ from .engines import (
     cost_within,
     distances_in_lanes,
     optional,
+    spelled_alignments_in_lanes,
     spelled_from_lanes,
 )
 from .errors import AlignmentError
 from .gap_affine import outside
-from .lanes import StringTexts, Texts
+from .lanes import IndexedTexts, StringTexts, Texts
 from .modes import Alignment, Band, Costs, Mode, Ties
 from .penalties import Penalties
 from .scoring import pair_count
@@ -262,72 +263,6 @@ def capped_distances(
     return found^
 
 
-@always_inline
-def _align_pair(
-    index: Int,
-    mut space: SearchSpace,
-    references: List[String],
-    queries: List[String],
-    results_ptr: MutPointer[Optional[Alignment], _],
-    flags: MutPointer[Bool, _],
-    costs: Costs,
-    mode: Mode,
-    band: Band,
-    max_cost: Int,
-    ties: Ties,
-    eqx: Bool,
-    limit: Int,
-    settled_ptr: MutPointer[Bool, _],
-    laned_ptr: MutPointer[Optional[Int], _],
-    path_ptr: MutPointer[List[UInt8], _],
-    span_ptr: MutPointer[Int, _],
-    penalties: Optional[Penalties],
-):
-    """Pair `index`'s capped alignment, or a flag that it raised; a pair the lanes settled has its CIGAR
-    spelled from their path, unless the searches might split it (see `alignment_from_lanes`)."""
-    if settled_ptr[unsafe_offset=index]:
-        if not laned_ptr[unsafe_offset=index]:
-            return
-        var moves = List[UInt8]()
-        swap(moves, path_ptr[unsafe_offset=index])
-        var spelled = spelled_from_lanes(
-            references[index].as_bytes(),
-            queries[index].as_bytes(),
-            laned_ptr[unsafe_offset=index].value(),
-            moves^,
-            span_ptr.unsafe_offset(4 * index),
-            penalties.value(),
-            costs,
-            mode,
-            band,
-            ties,
-            eqx,
-            limit,
-            space,
-            ties == Ties.KSW2,
-        )
-        if spelled:
-            results_ptr[unsafe_offset=index] = spelled^
-            return
-    try:
-        results_ptr[unsafe_offset=index] = optional(
-            aligned_within(
-                references[index].as_bytes(),
-                queries[index].as_bytes(),
-                costs,
-                mode,
-                band,
-                max_cost,
-                ties,
-                eqx,
-                limit,
-                space,
-            )
-        )
-    except:
-        flags[unsafe_offset=index] = True
-
-
 def _finalize_alignments(
     pairs: Int,
     references: List[String],
@@ -363,7 +298,7 @@ def _finalize_alignments(
             raise outside(band)
 
 
-def _direct_alignments(
+def _laned_alignments(
     pairs: Int,
     references: List[String],
     queries: List[String],
@@ -380,11 +315,45 @@ def _direct_alignments(
     limit: Int,
     workers: Int,
 ):
-    """Runs every pair directly through `aligned_within` without allocating lane buffers."""
+    """Runs the fused lane sweep and CIGAR spelling directly into `results`, then aligns any remaining pairs."""
     var out = results.unsafe_ptr()
     var flags = failed.unsafe_ptr()
+    var settled = List[Bool](length=pairs, fill=False)
+    var settled_count = spelled_alignments_in_lanes(
+        pairs,
+        reference_texts,
+        query_texts,
+        costs,
+        mode,
+        band,
+        max_cost,
+        ties,
+        eqx,
+        workers,
+        limit,
+        out,
+        settled.unsafe_ptr(),
+    )
+    if settled_count == pairs:
+        return
+    var order: List[Int]
+    if settled_count == 0:
+        order = longest_first(pairs, reference_texts, query_texts, workers)
+    else:
+        var remaining = List[Int](capacity=pairs - settled_count)
+        for index in range(pairs):
+            if not settled[index]:
+                remaining.append(index)
+        var rem_ptr = remaining.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+        var rem_refs = IndexedTexts[StringTexts](reference_texts, rem_ptr)
+        var rem_queries = IndexedTexts[StringTexts](query_texts, rem_ptr)
+        var local_order = longest_first(len(remaining), rem_refs, rem_queries, workers)
+        order = List[Int](capacity=len(local_order))
+        for slot in range(len(local_order)):
+            order.append(remaining[local_order[slot]])
+        _ = remaining^
 
-    def align_direct(
+    def align_remaining(
         index: Int, mut space: SearchSpace
     ) {
         imm references,
@@ -417,98 +386,7 @@ def _direct_alignments(
         except:
             flags[unsafe_offset=index] = True
 
-    each_pair(align_direct, longest_first(pairs, reference_texts, query_texts, workers), workers)
-
-
-def _laned_alignments(
-    pairs: Int,
-    references: List[String],
-    queries: List[String],
-    reference_texts: StringTexts,
-    query_texts: StringTexts,
-    mut results: List[Optional[Alignment]],
-    mut failed: List[Bool],
-    costs: Costs,
-    mode: Mode,
-    band: Band,
-    max_cost: Int,
-    ties: Ties,
-    eqx: Bool,
-    limit: Int,
-    workers: Int,
-):
-    """Runs the lane sweep first, then spells settled pairs and aligns any remaining ones."""
-    var out = results.unsafe_ptr()
-    var flags = failed.unsafe_ptr()
-    var settled = List[Bool](length=pairs, fill=False)
-    var settled_ptr = settled.unsafe_ptr()
-    var laned = List[Optional[Int]](length=pairs, fill=None)
-    var laned_ptr = laned.unsafe_ptr()
-    var paths = List[List[UInt8]](capacity=pairs)
-    for _ in range(pairs):
-        paths.append(List[UInt8]())
-    var path_ptr = paths.unsafe_ptr()
-    var spans = List[Int](length=4 * pairs, fill=0)
-    var span_ptr = spans.unsafe_ptr()
-    var penalties = alignments_in_lanes(
-        pairs,
-        reference_texts,
-        query_texts,
-        costs,
-        mode,
-        band,
-        max_cost,
-        ties,
-        workers,
-        limit,
-        laned_ptr,
-        path_ptr,
-        span_ptr,
-        settled_ptr,
-    )
-
-    def alignment_one(
-        index: Int, mut space: SearchSpace
-    ) {
-        imm references,
-        imm queries,
-        imm out,
-        imm flags,
-        imm costs,
-        imm mode,
-        imm band,
-        imm max_cost,
-        imm ties,
-        imm eqx,
-        imm limit,
-        imm settled_ptr,
-        imm laned_ptr,
-        imm path_ptr,
-        imm span_ptr,
-        imm penalties,
-    }:
-        _align_pair(
-            index,
-            space,
-            references,
-            queries,
-            out,
-            flags,
-            costs,
-            mode,
-            band,
-            max_cost,
-            ties,
-            eqx,
-            limit,
-            settled_ptr,
-            laned_ptr,
-            path_ptr,
-            span_ptr,
-            penalties,
-        )
-
-    each_pair(alignment_one, longest_first(pairs, reference_texts, query_texts, workers), workers)
+    each_pair(align_remaining, order, workers)
 
 
 def capped_alignments(

@@ -60,6 +60,66 @@ static std::string mutated(const std::string &text, double rate, std::mt19937 &r
     return out;
 }
 
+
+// Verifies `karan_alignments` matches single-pair `karan_align` identically (status, cost, score, coords, CIGAR).
+static void check_ksw2_batch_parity(
+    const std::vector<std::string> &refs,
+    const std::vector<std::string> &queries,
+    const karan_costs *costs,
+    const karan_mode *mode,
+    const karan_options *options,
+    int64_t threads
+) {
+    const int64_t pairs = static_cast<int64_t>(refs.size());
+    std::vector<const char *> ref_ptrs(pairs), query_ptrs(pairs);
+    std::vector<int64_t> ref_lens(pairs), query_lens(pairs);
+    for (int64_t i = 0; i < pairs; ++i) {
+        ref_ptrs[i] = refs[i].data();
+        ref_lens[i] = static_cast<int64_t>(refs[i].size());
+        query_ptrs[i] = queries[i].data();
+        query_lens[i] = static_cast<int64_t>(queries[i].size());
+    }
+    std::vector<karan_alignment> batch_alns(pairs);
+    std::vector<int64_t> batch_statuses(pairs, -999);
+    int64_t rc = karan_alignments(
+        pairs,
+        ref_ptrs.data(),
+        ref_lens.data(),
+        query_ptrs.data(),
+        query_lens.data(),
+        costs,
+        mode,
+        options,
+        threads,
+        batch_alns.data(),
+        batch_statuses.data()
+    );
+    CHECK(rc == 0);
+    for (int64_t i = 0; i < pairs; ++i) {
+        karan_alignment single{};
+        int64_t single_status = karan_align(
+            ref_ptrs[i], ref_lens[i], query_ptrs[i], query_lens[i], costs, mode, options, &single
+        );
+        CHECK(batch_statuses[i] == single_status);
+        if (single_status == 0) {
+            CHECK(batch_alns[i].cost == single.cost);
+            CHECK(batch_alns[i].score == single.score);
+            CHECK(batch_alns[i].reference_start == single.reference_start);
+            CHECK(batch_alns[i].reference_end == single.reference_end);
+            CHECK(batch_alns[i].query_start == single.query_start);
+            CHECK(batch_alns[i].query_end == single.query_end);
+            CHECK(batch_alns[i].cigar_length == single.cigar_length);
+            std::string got(batch_alns[i].cigar ? batch_alns[i].cigar : "", batch_alns[i].cigar_length);
+            std::string exp(single.cigar ? single.cigar : "", single.cigar_length);
+            CHECK(got == exp);
+            karan_free(single.cigar);
+            karan_free(batch_alns[i].cigar);
+        } else {
+            CHECK(batch_alns[i].cigar == nullptr);
+        }
+    }
+}
+
 // Runs every check, and fails when any did.
 int main() {
     using karan::Costs;
@@ -556,6 +616,126 @@ int main() {
         CHECK(karan_scoring_alignments(2, b_refs, b_rlens, b_qs, b_qlens, nullptr, nullptr, nullptr, 1, b_alns, b_statuses) == 0);
         CHECK(b_statuses[0] == 0 && b_alns[0].score == 8 && b_statuses[1] == KARAN_INVALID_LENGTH);
         karan_free(b_alns[0].cigar);
+    }
+
+
+    // Native Ties.KSW2 SIMD lanes parity in karan_alignments vs single-pair karan_align.
+    {
+        std::mt19937 rng(20261226u);
+        static const char bases[] = "ACGT";
+        auto random_dna = [&](size_t len) {
+            std::string s;
+            s.reserve(len);
+            std::uniform_int_distribution<int> pick(0, 3);
+            for (size_t i = 0; i < len; ++i) s += bases[pick(rng)];
+            return s;
+        };
+
+        std::vector<std::string> refs, queries;
+        auto add_pair = [&](std::string r, std::string q) {
+            refs.push_back(std::move(r));
+            queries.push_back(std::move(q));
+        };
+        // Classic tie cases, empties, identical pairs, binary non-UTF-8 bytes, and long-gap pairs.
+        add_pair("", "");
+        add_pair("", "ACG");
+        add_pair("ACG", "");
+        add_pair("GCTACAGTG", "GCTGAGTG");
+        add_pair("ACGTTTTACG", "ACGTTTACG");
+        add_pair("AAAACCCC", "AAAACCC");
+        add_pair("ACGTACGTACGT", "ACGTACGTACGT");
+        add_pair("AAAAAAAAAAAAAAAAAAAA", "AAAAATTTTAAAA");
+        add_pair("ACGTACGTACGTACGTACGTACGTACGT", "ACGTACGTACGT");
+        add_pair("ACGTACGTACGT", "ACGTACGTACGTACGTACGTACGTACGT");
+        add_pair(
+            std::string({static_cast<char>(0x80), static_cast<char>(0x90), static_cast<char>(0xa0), static_cast<char>(0xfd)}),
+            std::string({static_cast<char>(0x80), static_cast<char>(0x91), static_cast<char>(0xa0), static_cast<char>(0xfd)})
+        );
+        // Fill past one full 64-lane SIMD wave (76 total pairs) including substring pairs for infix.
+        for (int i = 0; i < 65; ++i) {
+            size_t rlen = static_cast<size_t>(12 + (i * 7) % 85);
+            std::string r = random_dna(rlen);
+            std::string q;
+            if (i % 3 == 0 && rlen >= 12) {
+                size_t start = static_cast<size_t>(i % 5);
+                size_t sublen = rlen - start - static_cast<size_t>((i / 2) % 6);
+                q = mutated(r.substr(start, sublen), 0.12, rng);
+            } else if (i % 5 == 0) {
+                q = r;
+            } else {
+                q = mutated(r, 0.08 + 0.02 * (i % 5), rng);
+            }
+            add_pair(std::move(r), std::move(q));
+        }
+
+        const karan_costs affine{4, 6, 2, -1, 0, 0, 0, 0, 0};
+        const karan_costs two_piece{4, 4, 2, 12, 1, 0, 0, 0, 0};
+        const karan_mode global_mode{KARAN_ENDS_FREE, 0, 0, 0, 0, 0, 0, 0, 0};
+        const karan_mode infix_mode{KARAN_ENDS_FREE, KARAN_ALL, KARAN_ALL, 0, 0, 0, 0, 0, 0};
+
+        // 1 & 2. Global and infix affine, eqx={0,1}, threads={1,4}, default memory (all_laned=true).
+        for (const karan_mode *m : {&global_mode, &infix_mode}) {
+            for (int64_t eqx : {int64_t{0}, int64_t{1}}) {
+                for (int64_t threads : {int64_t{1}, int64_t{4}}) {
+                    karan_options opts{INT64_MIN, INT64_MAX, -1, eqx, 0, 0};
+                    check_ksw2_batch_parity(refs, queries, &affine, m, &opts, threads);
+                }
+            }
+        }
+
+        // 3. Capped max_cost: zero (only identical pass), tight (some ABOVE_MAX), and generous.
+        for (const karan_mode *m : {&global_mode, &infix_mode}) {
+            for (int64_t cap : {int64_t{0}, int64_t{8}, int64_t{40}}) {
+                for (int64_t threads : {int64_t{1}, int64_t{4}}) {
+                    karan_options opts{INT64_MIN, INT64_MAX, cap, 1, 0, 0};
+                    check_ksw2_batch_parity(refs, queries, &affine, m, &opts, threads);
+                }
+            }
+        }
+
+        // 4. Sentinel bytes 0xFE / 0xFF mixed in (forces all_laned=false mixed lane + scalar path).
+        std::vector<std::string> mixed_refs = refs;
+        std::vector<std::string> mixed_queries = queries;
+        mixed_refs.push_back(std::string("ACG") + static_cast<char>(0xfe) + "T");
+        mixed_queries.push_back("ACGTT");
+        mixed_refs.push_back("ACGTT");
+        mixed_queries.push_back(std::string("AC") + static_cast<char>(0xff) + "TT");
+        for (const karan_mode *m : {&global_mode, &infix_mode}) {
+            for (int64_t threads : {int64_t{1}, int64_t{4}}) {
+                karan_options opts{INT64_MIN, INT64_MAX, -1, 1, 0, 0};
+                check_ksw2_batch_parity(mixed_refs, mixed_queries, &affine, m, &opts, threads);
+            }
+        }
+
+        // 5. Empty sequences standalone batch.
+        std::vector<std::string> empty_refs = {"", "", "ACGT", ""};
+        std::vector<std::string> empty_queries = {"", "ACGT", "", ""};
+        for (const karan_mode *m : {&global_mode, &infix_mode}) {
+            karan_options opts{INT64_MIN, INT64_MAX, -1, 1, 0, 0};
+            check_ksw2_batch_parity(empty_refs, empty_queries, &affine, m, &opts, 1);
+        }
+
+        // 6. Tight max_memory fallback (forces split/scalar path for pairs exceeding the front budget).
+        for (const karan_mode *m : {&global_mode, &infix_mode}) {
+            for (int64_t mem : {int64_t{64}, int64_t{4096}}) {
+                for (int64_t eqx : {int64_t{0}, int64_t{1}}) {
+                    for (int64_t threads : {int64_t{1}, int64_t{4}}) {
+                        karan_options opts{INT64_MIN, INT64_MAX, -1, eqx, 0, mem};
+                        check_ksw2_batch_parity(refs, queries, &affine, m, &opts, threads);
+                    }
+                }
+            }
+        }
+
+        // 7. Two-piece affine cost model (global and infix, eqx={0,1}, threads={1,4}).
+        for (const karan_mode *m : {&global_mode, &infix_mode}) {
+            for (int64_t eqx : {int64_t{0}, int64_t{1}}) {
+                for (int64_t threads : {int64_t{1}, int64_t{4}}) {
+                    karan_options opts{INT64_MIN, INT64_MAX, -1, eqx, 0, 0};
+                    check_ksw2_batch_parity(refs, queries, &two_piece, m, &opts, threads);
+                }
+            }
+        }
     }
 
     if (failures) {

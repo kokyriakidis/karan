@@ -796,32 +796,38 @@ def alignments_part(
     var limit = asked.max_memory // KEPT_BYTES
     var reference_texts = ByteTexts.of(references, reference_lengths)
     var query_texts = ByteTexts.of(queries, query_lengths)
-    # A global alignment by `KSW2`'s ties skips the lanes, as `batches.capped_alignments` says why.
-    var penalties: Optional[Penalties] = None
-    if asked.ties != Ties.KSW2 or not wanted_mode.is_global():
-        penalties = alignments_in_lanes(
-            pairs,
-            reference_texts,
-            query_texts,
-            wanted_costs,
-            wanted_mode,
-            asked.band,
-            asked.max_cost if capped else Int.max,
-            Ties.LEFT if asked.ties == Ties.KSW2 else asked.ties,
-            workers,
-            limit,
-            found_ptr,
-            path_ptr,
-            span_ptr,
-            settled.unsafe_ptr(),
-        )
+    # The lanes trace `KSW2`'s ties directly for both global and free-end modes.
+    var penalties = alignments_in_lanes(
+        pairs,
+        reference_texts,
+        query_texts,
+        wanted_costs,
+        wanted_mode,
+        asked.band,
+        asked.max_cost if capped else Int.max,
+        asked.ties,
+        workers,
+        limit,
+        found_ptr,
+        path_ptr,
+        span_ptr,
+        settled.unsafe_ptr(),
+    )
     var laned = List[Bool](length=pairs, fill=False)
+    var all_laned = True
     for index in range(pairs):
-        laned[index] = settled[index] and not before[index]
+        var taken = settled[index] and not before[index]
+        laned[index] = taken
+        if not taken:
+            all_laned = False
     var laned_ptr = laned.unsafe_ptr()
 
-    var order = longest_first(pairs, reference_texts, query_texts, workers)
-    for index in order:
+    var order = List[Int]()
+    if not all_laned:
+        order = longest_first(pairs, reference_texts, query_texts, workers)
+    var total = pairs if all_laned else len(order)
+    for slot in range(total):
+        var index = slot if all_laned else order[slot]
         if laned_ptr[unsafe_offset=index]:
             if not found_ptr[unsafe_offset=index]:
                 statuses[unsafe_offset=index] = ABOVE_MAX if capped else OUTSIDE_BAND
@@ -842,6 +848,7 @@ def alignments_part(
                 asked.eqx,
                 limit,
                 space,
+                ksw2_traced=(asked.ties == Ties.KSW2),
             )
             if spelled:
                 statuses[unsafe_offset=index] = written(
