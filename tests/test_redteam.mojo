@@ -32,7 +32,9 @@ from karan import (
 from karan.cigar import cigar_runs
 from karan.common import FIRST_SENTINEL, SECOND_SENTINEL
 from karan.engines import spelled_from_lanes
-from karan.lane_local import LocalCosts, lane_local_scores
+from karan.cigar import reversed_list
+from karan.lane_local import LocalCosts, lane_local_ends, lane_local_scores
+from karan.scored import end_of
 from karan.lanes import ByteTexts, StringTexts
 from karan.errors import AlignmentError
 from karan.penalties import ALIGNED, penalties_of
@@ -1978,6 +1980,337 @@ def test_lane_local_u8_boundary_and_gate_torture() raises:
                 assert_true(s_done[i], String("clean pair must settle gated=", gated, " i=", i))
                 assert_equal(Int(s_out[i]), expected[i], String("clean score gated=", gated, " i=", i))
         assert_equal(settled_n, clean_n, String("settled count equals clean count gated=", gated))
+
+
+def _assert_local_aln_equal(got: Alignment, want: Alignment, label: String) raises:
+    assert_equal(got.score, want.score, String(label, " score"))
+    assert_equal(got.cost, want.cost, String(label, " cost"))
+    assert_equal(got.reference_start, want.reference_start, String(label, " reference_start"))
+    assert_equal(got.reference_end, want.reference_end, String(label, " reference_end"))
+    assert_equal(got.query_start, want.query_start, String(label, " query_start"))
+    assert_equal(got.query_end, want.query_end, String(label, " query_end"))
+    assert_equal(got.cigar, want.cigar, String(label, " cigar"))
+
+
+def _repeat_motif(motif: StaticString, total_len: Int) -> String:
+    var m = motif.as_bytes()
+    var out = List[UInt8](capacity=total_len)
+    for i in range(total_len):
+        out.append(m[i % len(m)])
+    return text_of(Span(out))
+
+
+def test_search_local_ends_and_lane_parity_torture() raises:
+    """Tortures `search(..., Mode.local(2), best=80, aligned=True)` (`kept >= 16` -> `lane_local_ends`)
+    and direct `lane_local_ends` against single-pair `align` / `scored.end_of` across Ties, threads,
+    length ratios (<, ==, >), heavy max-score ties, zero-score hits, 254/255/256+ saturation, 1-piece,
+    2-piece, and asymmetric costs, valid non-UTF-8 bytes, and 0xFE/0xFF sentinels via `text_of`."""
+    var models = List[Costs]()
+    var model_names = List[String]()
+    models.append(Costs.affine(4, 6, 2))
+    model_names.append("aff_1p")
+    models.append(Costs.two_piece(4, 6, 2, 12, 1))
+    model_names.append("tp_2p")
+    models.append(Costs.affine(4, 5, 2).with_deletions(6, 1))
+    model_names.append("asym_1p")
+    models.append(Costs.two_piece(4, 5, 2, 12, 1).with_deletions(6, 1, 14, 2))
+    model_names.append("asym_2p")
+
+    var match_score = 2
+    var local_mode = Mode.local(match_score)
+    var ties_list = [Ties.LEFT, Ties.RIGHT, Ties.KSW2]
+    var tie_names = ["left", "right", "ksw2"]
+
+    # Build a 40-bp query and 92-ref DB covering: < len(qry), == len(qry), > len(qry),
+    # heavy max-score ties (repeated motifs + duplicated blocks), zero-score disjoint hits,
+    # non-UTF-8 valid bytes, and random mutated hits.
+    var qry = String("ACGTACGTACGTACGTATATATATGCGCGCGCACGTACGT")
+    assert_equal(qry.byte_length(), 40)
+    var db = List[String](capacity=92)
+    # 0..9: zero-score hits (disjoint alphabet N/X/Y/Z - never matches ACGT).
+    for i in range(10):
+        var z_len = 15 + i * 5
+        var z_bytes = List[UInt8](capacity=z_len)
+        var z_alpha = "NXYZ".as_bytes()
+        for j in range(z_len):
+            z_bytes.append(z_alpha[(i + j) % 4])
+        db.append(text_of(Span(z_bytes)))
+    # 10..25: heavily tied repeated motifs across <, ==, > len(qry).
+    for i in range(16):
+        var rlen = 24 + i * 3  # spans 24..69 (includes <40, ==40, >40)
+        if i % 4 == 0:
+            db.append(_repeat_motif("ACGT", rlen))
+        elif i % 4 == 1:
+            db.append(_repeat_motif("AT", rlen))
+        elif i % 4 == 2:
+            db.append(_repeat_motif("GC", rlen))
+        else:
+            # Duplicate identical optimal blocks separated by mismatches.
+            db.append(String("TTTTACGTACGTNNNNACGTACGTNNNNACGTACGTTTTT"))
+    # 26..29: valid non-UTF-8 non-sentinel bytes (0x80, 0xB5, 0xFD).
+    var nu1: List[UInt8] = [0x80, 0xB5, 0xFD, 0x41, 0x43, 0x47, 0x54, 0x41, 0x43, 0x47, 0x54, 0x80, 0xFD]
+    var nu2: List[UInt8] = [0xFD, 0x41, 0x54, 0x41, 0x54, 0x41, 0x54, 0x41, 0x54, 0xB5, 0x80]
+    db.append(text_of(Span(nu1)))
+    db.append(text_of(Span(nu2)))
+    db.append(String("ACGTACGTACGTACGT"))  # len < 40 exact motif
+    db.append(String("TTTTACGTACGTACGTACGTGGGG"))  # len < 40 flanked motif
+    # 30..59: len(ref) < len(qry) (12..39)
+    for i in range(30):
+        var sub_len = 12 + (i % 28)
+        var s = _pseudo_dna(sub_len, UInt64(1000 + i))
+        db.append(text_of(Span(s)))
+    # 60..75: len(ref) == len(qry) (40)
+    var q_bytes = List[UInt8]()
+    for b in qry.as_bytes():
+        q_bytes.append(b)
+    for i in range(16):
+        var m = _mutated_bytes(q_bytes, UInt64(2000 + i), sub_pct=8 + (i % 15), indel_pct=5)
+        if len(m) > 40:
+            m.resize(40, UInt8(ord("A")))
+        while len(m) < 40:
+            m.append(UInt8(ord("A")))
+        db.append(text_of(Span(m)))
+    # 76..91: len(ref) > len(qry) (48..90)
+    for i in range(16):
+        var m = _mutated_bytes(q_bytes, UInt64(3000 + i), sub_pct=6 + (i % 12), indel_pct=4)
+        var pad_l = _pseudo_dna(6 + (i % 20), UInt64(4000 + i))
+        var pad_r = _pseudo_dna(6 + ((i * 3) % 24), UInt64(5000 + i))
+        var full = List[UInt8]()
+        for b in pad_l:
+            full.append(b)
+        for b in m:
+            full.append(b)
+        for b in pad_r:
+            full.append(b)
+        db.append(text_of(Span(full)))
+    assert_equal(len(db), 92)
+
+    for c_idx in range(len(models)):
+        var costs = models[c_idx]
+        for t_idx in range(len(ties_list)):
+            var ties = ties_list[t_idx]
+            for th in [1, 18]:
+                var hits = search(db, qry, costs, local_mode, best=80, aligned=True, ties=ties, threads=th)
+                assert_equal(len(hits), 80, "must keep 80 hits so lane_local_ends runs")
+                for h_idx in range(len(hits)):
+                    var ref_idx = hits[h_idx].index
+                    var want = align(db[ref_idx], qry, costs, local_mode, ties=ties)
+                    assert_equal(
+                        hits[h_idx].score,
+                        want.score,
+                        String("srch score ", model_names[c_idx], " ", tie_names[t_idx], " th=", th, " h=", h_idx),
+                    )
+                    _assert_local_aln_equal(
+                        hits[h_idx].alignment.value(),
+                        want,
+                        String("srch aln ", model_names[c_idx], " ", tie_names[t_idx], " th=", th, " h=", h_idx),
+                    )
+
+    # Also test uint8 saturation boundary (scores 254, 255/256, >255) in search(..., best=80, aligned=True).
+    var long_qry = _pseudo_dna_str(140, 0xABCDEF01)
+    var long_q_bytes = List[UInt8]()
+    for b in long_qry.as_bytes():
+        long_q_bytes.append(b)
+    var sat_db = List[String](capacity=84)
+    # Match prefix of length 127 (score 254), 128 (256), 130 (260), 140 (280), and 126 (252) + mismatch pads.
+    for match_len in [125, 126, 127, 128, 129, 130, 140]:
+        var r = List[UInt8](capacity=140)
+        for j in range(140):
+            if j < match_len:
+                r.append(long_q_bytes[j])
+            else:
+                r.append(UInt8(ord("N")))
+        sat_db.append(text_of(Span(r)))
+    # Include a zero-score hit and heavily tied repeat refs, plus mutated refs below/above 255.
+    sat_db.append(_repeat_motif("N", 140))
+    sat_db.append(_repeat_motif("ACGT", 160))
+    sat_db.append(_repeat_motif("AT", 120))
+    while len(sat_db) < 84:
+        var k = len(sat_db)
+        var mut_r = _mutated_bytes(long_q_bytes, UInt64(9000 + k), sub_pct=4 + (k % 20), indel_pct=k % 3)
+        sat_db.append(text_of(Span(mut_r)))
+    for ties in ties_list:
+        for th in [1, 18]:
+            var sat_hits = search(
+                sat_db, long_qry, Costs.affine(4, 6, 2), local_mode, best=80, aligned=True, ties=ties, threads=th
+            )
+            assert_equal(len(sat_hits), 80)
+            for h_idx in range(len(sat_hits)):
+                var want = align(sat_db[sat_hits[h_idx].index], long_qry, Costs.affine(4, 6, 2), local_mode, ties=ties)
+                _assert_local_aln_equal(
+                    sat_hits[h_idx].alignment.value(),
+                    want,
+                    String("sat_srch th=", th, " h=", h_idx),
+                )
+
+    # Also test exact search(..., best=80, aligned=True) where ALL 80 kept hits include zero-score hits!
+    var z_db = List[String](capacity=80)
+    for i in range(80):
+        if i < 20:
+            z_db.append(String("ACGTACGTACGT"))
+        else:
+            z_db.append(_repeat_motif("N", 10 + (i % 30)))
+    for ties in ties_list:
+        var z_hits = search(
+            z_db, String("ACGTACGT"), Costs.affine(4, 6, 2), local_mode, best=80, aligned=True, ties=ties, threads=18
+        )
+        assert_equal(len(z_hits), 80)
+        for h_idx in range(len(z_hits)):
+            var want = align(
+                z_db[z_hits[h_idx].index], String("ACGTACGT"), Costs.affine(4, 6, 2), local_mode, ties=ties
+            )
+            _assert_local_aln_equal(z_hits[h_idx].alignment.value(), want, String("zero_srch h=", h_idx))
+
+    # Sentinel checks via karan.cigar.text_of (ASSERT=all safe).
+    var bad_bytes = List[UInt8]()
+    for b in "ACGTACGTACGTACGT".as_bytes():
+        bad_bytes.append(b)
+    bad_bytes[0] = FIRST_SENTINEL
+    var bad_str_fe = text_of(Span(bad_bytes))
+    bad_bytes[0] = UInt8(ord("A"))
+    bad_bytes.append(SECOND_SENTINEL)
+    var bad_str_ff = text_of(Span(bad_bytes))
+
+    # Public search must raise UNKNOWN_SYMBOL when sentinel appears in ref or query.
+    var s_db = db.copy()
+    s_db[3] = bad_str_fe
+    var saw_err = False
+    var ek = ErrorKind.INVALID_ARGUMENT
+    try:
+        _ = search(s_db, qry, Costs.affine(4, 6, 2), local_mode, best=80, aligned=True, threads=18)
+    except e:
+        saw_err = True
+        ek = e.kind
+    _assert_unknown_symbol(saw_err, ek, "search(local best=80 sentinel ref)")
+
+    saw_err = False
+    try:
+        _ = search(db, bad_str_ff, Costs.affine(4, 6, 2), local_mode, best=80, aligned=True, threads=18)
+    except e:
+        saw_err = True
+        ek = e.kind
+    _assert_unknown_symbol(saw_err, ek, "search(local best=80 sentinel qry)")
+
+    # Direct lane_local_ends mixed 72-pair batch with 0xFE/0xFF sentinels, heavy ties, zero-score,
+    # and 254/255/256+ scores; both reverse=False and reverse=True; both known_scores=None and provided.
+    var e_refs = List[List[UInt8]](capacity=72)
+    var e_qs = List[List[UInt8]](capacity=72)
+    var e_sent = List[Bool](length=72, fill=False)
+    for i in range(72):
+        if i == 0 or i == 11 or i == 35 or i == 63 or i == 66 or i == 71:
+            var sent = FIRST_SENTINEL if (i % 2 == 0) else SECOND_SENTINEL
+            var r = _pseudo_dna(40, UInt64(6000 + i))
+            var q = _pseudo_dna(36, UInt64(7000 + i))
+            if i == 0 or i == 66:
+                r[0] = sent
+            elif i == 11:
+                r[38] = sent  # past byte 32
+            elif i == 35:
+                q[0] = sent
+            else:
+                q[34] = sent  # past byte 32
+            e_refs.append(r^)
+            e_qs.append(q^)
+            e_sent[i] = True
+        elif i == 1:
+            # Score 254 exact (127 matches * 2)
+            var r = _pseudo_dna(127, 0x1234)
+            e_refs.append(r.copy())
+            e_qs.append(r^)
+        elif i == 2:
+            # Score 256 exact (128 matches * 2)
+            var r = _pseudo_dna(128, 0x1235)
+            e_refs.append(r.copy())
+            e_qs.append(r^)
+        elif i == 3:
+            # Disjoint zero-score
+            e_refs.append(_repeat_byte(UInt8(ord("N")), 20))
+            e_qs.append(_repeat_byte(UInt8(ord("X")), 25))
+        elif i % 5 == 0:
+            # Heavily tied repeat motif, len(ref) < len(qry) / == / >
+            var m_str = _repeat_motif("ACGT", 20 + (i % 35))
+            var q_str = _repeat_motif("ACGT", 32)
+            var r = List[UInt8]()
+            var q = List[UInt8]()
+            for b in m_str.as_bytes():
+                r.append(b)
+            for b in q_str.as_bytes():
+                q.append(b)
+            e_refs.append(r^)
+            e_qs.append(q^)
+        else:
+            var r = _pseudo_dna(18 + (i % 30), UInt64(8000 + i))
+            var q = _mutated_bytes(r, UInt64(8500 + i), sub_pct=15, indel_pct=8)
+            e_refs.append(r^)
+            e_qs.append(q^)
+
+    var rp = _pack_byte_texts(e_refs)
+    var qp = _pack_byte_texts(e_qs)
+    var r_texts = ByteTexts(
+        rp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        rp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+    )
+    var q_texts = ByteTexts(
+        qp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        qp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+    )
+    for c_idx in range(len(models)):
+        var costs = models[c_idx]
+        var lc = LocalCosts.of(costs, match_score)
+        var known = List[Int32](length=72, fill=0)
+        for i in range(72):
+            if not e_sent[i]:
+                var w = end_of(Span(e_refs[i]), Span(e_qs[i]), costs, match_score)
+                known[i] = Int32(w[0])
+        var known_ptr = known.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        for rev in [False, True]:
+            for pass_known in [False, True]:
+                var s_out = List[Int32](length=72, fill=-1)
+                var re_out = List[Int32](length=72, fill=-1)
+                var qe_out = List[Int32](length=72, fill=-1)
+                var done = List[Bool](length=72, fill=False)
+                var settled_n = lane_local_ends(
+                    72,
+                    r_texts,
+                    q_texts,
+                    lc,
+                    (FIRST_SENTINEL, SECOND_SENTINEL),
+                    4,
+                    s_out.unsafe_ptr(),
+                    re_out.unsafe_ptr(),
+                    qe_out.unsafe_ptr(),
+                    done.unsafe_ptr(),
+                    rev,
+                    Optional[Pointer[Int32, ImmUntrackedOrigin]](known_ptr) if pass_known else None,
+                )
+                var clean_n = 0
+                for i in range(72):
+                    if e_sent[i]:
+                        assert_true(not done[i], String("local_ends sentinel unsettled i=", i))
+                        assert_equal(Int(s_out[i]), -1, String("local_ends sentinel score untouched i=", i))
+                        assert_equal(Int(re_out[i]), -1, String("local_ends sentinel ref_end untouched i=", i))
+                        assert_equal(Int(qe_out[i]), -1, String("local_ends sentinel qry_end untouched i=", i))
+                    else:
+                        clean_n += 1
+                        assert_true(done[i], String("local_ends clean must settle i=", i))
+                        var w: Tuple[Int, Int, Int, Bool]
+                        if rev:
+                            var rr = reversed_list(Span(e_refs[i]))
+                            var qq = reversed_list(Span(e_qs[i]))
+                            w = end_of(Span(rr), Span(qq), costs, match_score)
+                        else:
+                            w = end_of(Span(e_refs[i]), Span(e_qs[i]), costs, match_score)
+                        var lbl = String(
+                            "lane_local_ends ", model_names[c_idx], " rev=", rev, " known=", pass_known, " i=", i
+                        )
+                        assert_equal(Int(s_out[i]), w[0], String(lbl, " score"))
+                        assert_equal(Int(re_out[i]), w[1], String(lbl, " ref_end"))
+                        assert_equal(Int(qe_out[i]), w[2], String(lbl, " qry_end"))
+                assert_equal(settled_n, clean_n, "lane_local_ends settled_n equals clean count")
+    _ = rp[0][0]
+    _ = rp[1][0]
+    _ = qp[0][0]
+    _ = qp[1][0]
 
 
 def main() raises:

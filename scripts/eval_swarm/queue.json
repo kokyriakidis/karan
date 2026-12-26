@@ -1494,13 +1494,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w22-validation",
       "created_at": "2026-12-26T01:04:47+00:00",
-      "updated_at": "2026-12-26T01:04:47+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-26T01:32:09+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T01:30:54+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9899.038 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9290.427 ] 18 tests run: 18 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 555.438 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 8663.273 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_long  [ 456.571 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 431.873 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_seeded  [ 19.333 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 15s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added 4 Round 6 torture tests across tests/test_ksw_ties.mojo, tests/test_determinism.mojo, and tests/test_redteam.mojo covering fused zero-alloc lane CIGAR spelling (modes GLOBAL/INFIX/ends_free, ties LEFT/RIGHT/KSW2, eqx=True/False, threads 1/4/18, >64-pair mixed waves, empty, byte saturation 254/255/256+, Mojo 23-byte SSO boundary lengths 21..26+ for both eqx=True/False, max_cost caps, narrow Band refusal, tight max_memory split fallback, non-UTF-8 and 0xFE/0xFF sentinels via text_of) and search(..., Mode.local(2), best=80, aligned=True) / direct lane_local_ends (1-piece, 2-piece, asymmetric 1p/2p, Ties LEFT/RIGHT/KSW2, threads 1/18, len(ref) < == > len(qry), heavy max-score ties, zero-score hits, 254/255/256+ saturation, reverse=False/True, known_scores=None/provided, sentinels via text_of). All 3 edited files formatted cleanly; 0 warnings; bash tests/run.sh PASS (186/186); all 7 Mojo suites PASS under -D ASSERT=all -Werror (186/186). No bugs found.",
+      "review_history": [],
+      "submitted_at": "2026-12-26T01:32:09+00:00"
     }
   ]
 }

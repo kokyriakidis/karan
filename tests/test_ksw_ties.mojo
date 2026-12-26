@@ -6,8 +6,13 @@ writes must be `ksw_extd2`'s, itself minimap2's C byte for byte (see `test_ksw2.
 from std.random import random_ui64, seed
 from std.testing import assert_equal, assert_true, TestSuite
 
-from karan import Aligner, Alignment, Band, Costs, Mode, Ties, align, alignments
-from karan.cigar import run_length, run_letter, runs_of
+from karan import Aligner, Alignment, Band, Costs, ErrorKind, Mode, Ties, align, alignments
+from karan.cigar import run_length, run_letter, runs_of, text_of
+from karan.common import FIRST_SENTINEL, SECOND_SENTINEL
+from karan.engines import spelled_alignments_in_lanes
+from karan.errors import AlignmentError
+from karan.lanes import StringTexts
+from karan.wavefront import KEPT_BYTES
 from karan.ksw2 import KswBuffers, KswResult, ksw_extd2
 from karan.ksw_ties import TieBuffers, ksw_cigar
 
@@ -578,6 +583,369 @@ def test_batched_ksw2_saturation_boundaries() raises:
                     assert_equal(c254 + max_open, 254, String(name, " cost+open==254"))
                     assert_equal(c255 + max_open, 255, String(name, " cost+open==255"))
                     assert_equal(c256 + max_open, 256, String(name, " cost+open==256"))
+
+
+def _assert_same_full_alignment(got: Alignment, want: Alignment, label: String) raises:
+    assert_equal(got.cost, want.cost, String(label, " cost"))
+    assert_equal(got.score, want.score, String(label, " score"))
+    assert_equal(got.reference_start, want.reference_start, String(label, " reference_start"))
+    assert_equal(got.reference_end, want.reference_end, String(label, " reference_end"))
+    assert_equal(got.query_start, want.query_start, String(label, " query_start"))
+    assert_equal(got.query_end, want.query_end, String(label, " query_end"))
+    assert_equal(got.cigar, want.cigar, String(label, " cigar"))
+
+
+def _make_sso_gap_pair(long_runs: Int, total_runs: Int) -> Tuple[String, String]:
+    """Builds a pair whose optimal affine(4, 6, 2) CIGAR has `total_runs` match blocks separated by 1D gaps,
+    with `long_runs` of those match blocks length 10 (3 bytes) and the rest length 5 (2 bytes)."""
+    var r = List[UInt8]()
+    var q = List[UInt8]()
+    var alphabet = "ACGT".as_bytes()
+    var step = 0
+    for block in range(total_runs):
+        var run_len = 10 if block < long_runs else 5
+        for _ in range(run_len):
+            var b = alphabet[(step * 3 + block) % 4]
+            r.append(b)
+            q.append(b)
+            step += 1
+        if block + 1 < total_runs:
+            # Put a base different from its neighbors so the deletion position is unambiguous.
+            var prev = r[len(r) - 1]
+            var del_b = UInt8(ord("A")) if prev != UInt8(ord("A")) else UInt8(ord("C"))
+            r.append(del_b)
+            # Ensure next block does not start with del_b.
+            step += 1
+    return (text_of(Span(r)), text_of(Span(q)))
+
+
+def _make_sso_mm_pair(pairs_count: Int, long_tail: Bool) -> Tuple[String, String]:
+    """Alternating 1X/1= mismatch-match runs with an optional 10= tail to span odd/even CIGAR lengths."""
+    var r = List[UInt8]()
+    var q = List[UInt8]()
+    for _ in range(pairs_count):
+        r.append(UInt8(ord("A")))
+        q.append(UInt8(ord("C")))
+        r.append(UInt8(ord("G")))
+        q.append(UInt8(ord("G")))
+    var tail_len = 9 if long_tail else 1
+    for j in range(tail_len):
+        var b = UInt8(ord("T")) if (j % 2 == 0) else UInt8(ord("G"))
+        r.append(b)
+        q.append(b)
+    return (text_of(Span(r)), text_of(Span(q)))
+
+
+def _build_fused_spelling_torture_batch() -> Tuple[List[String], List[String]]:
+    """Mixed >64-pair batch: empty, SSO 20..28B boundary (both eqx=True/False), valid non-UTF-8 bytes,
+    byte-saturation boundary (254/255/256/>255), and random/repeat DNA."""
+    var refs = List[String]()
+    var qs = List[String]()
+
+    # Empty and tiny edge cases.
+    var edges = [
+        ("", ""),
+        ("", "ACGT"),
+        ("ACGT", ""),
+        ("A", "A"),
+        ("A", "C"),
+        ("AC", "A"),
+        ("A", "AC"),
+    ]
+    for e in edges:
+        refs.append(String(e[0]))
+        qs.append(String(e[1]))
+
+    # Mojo 23-byte SSO boundary pairs for eqx=True (alternating 1X1=) and eqx=False (5M/10M + 1D).
+    for k in range(4, 9):
+        for long_tail in [False, True]:
+            var p = _make_sso_mm_pair(k, long_tail)
+            refs.append(p[0])
+            qs.append(p[1])
+    for long_runs in range(6):
+        var p = _make_sso_gap_pair(long_runs, 6)
+        refs.append(p[0])
+        qs.append(p[1])
+    for long_runs in range(5):
+        var p = _make_sso_gap_pair(long_runs, 5)
+        refs.append(p[0])
+        qs.append(p[1])
+
+    # Valid non-UTF-8, non-sentinel bytes (0x80, 0xB5, 0xC3, 0xFD).
+    var raw_r1: List[UInt8] = [0x80, 0x41, 0xB5, 0x43, 0xC3, 0x47, 0xFD, 0x54, 0x80, 0xB5, 0x41]
+    var raw_q1: List[UInt8] = [0x80, 0x43, 0xB5, 0x43, 0xFD, 0x47, 0xFD, 0x54, 0x80, 0xB5, 0x41]
+    var raw_r2: List[UInt8] = [0xC3, 0xFD, 0x80, 0xB5, 0xC3, 0xFD, 0x80, 0xB5]
+    var raw_q2: List[UInt8] = [0xC3, 0x80, 0xB5, 0xC3, 0xFD, 0x80, 0xB5]
+    refs.append(text_of(Span(raw_r1)))
+    qs.append(text_of(Span(raw_q1)))
+    refs.append(text_of(Span(raw_r2)))
+    qs.append(text_of(Span(raw_q2)))
+
+    # Byte-saturation boundary for Costs.affine(4, 6, 2): max_open = 6 => mm = 62 -> 254, 63 -> 258, etc.
+    for mm in [61, 62, 63, 64, 68]:
+        var sp = _make_mismatch_pair(mm + 8, mm)
+        refs.append(sp[0])
+        qs.append(sp[1])
+
+    # Fill past 64 lanes (target ~96 pairs = 1 full SIMD wave + 32-lane tail).
+    seed(0xC0FFEE12)
+    while len(refs) < 96:
+        var t_len = 16 + _draw(48)
+        var rate = 30 + _draw(180)
+        var pair = _piece(t_len, rate)
+        if len(refs) % 7 == 0:
+            var r_pad = List[UInt8]()
+            for b in "TTTAA".as_bytes():
+                r_pad.append(b)
+            for b in pair[0]:
+                r_pad.append(b)
+            for b in "GGCC".as_bytes():
+                r_pad.append(b)
+            refs.append(text_of(Span(r_pad)))
+            qs.append(text_of(Span(pair[1])))
+        else:
+            refs.append(text_of(Span(pair[0])))
+            qs.append(text_of(Span(pair[1])))
+    return (refs^, qs^)
+
+
+def test_fused_spelled_lanes_mixed_torture() raises:
+    """Fused zero-alloc lane CIGAR spelling matches single-pair `align` byte-for-byte across modes,
+    ties, eqx, threads, 1-piece/2-piece costs, empty inputs, byte saturation, non-UTF-8 bytes, and
+    the full Mojo 23-byte SSO boundary (lengths 21..26+)."""
+    var corpus = _build_fused_spelling_torture_batch()
+    var refs = corpus[0].copy()
+    var qs = corpus[1].copy()
+    assert_true(len(refs) > 64, "batch must exceed one 64-lane SIMD wave")
+
+    var models = List[Costs]()
+    var model_names = List[String]()
+    models.append(Costs.affine(4, 6, 2))
+    model_names.append("aff_1p")
+    models.append(Costs.two_piece(4, 6, 2, 12, 1))
+    model_names.append("tp_2p")
+
+    var modes = List[Mode]()
+    var mode_names = List[String]()
+    modes.append(Mode.GLOBAL)
+    mode_names.append("global")
+    modes.append(Mode.INFIX)
+    mode_names.append("infix")
+    modes.append(Mode.ends_free(reference_start=8, reference_end=6, query_start=4, query_end=5))
+    mode_names.append("ends_free")
+
+    var tie_rules = [Ties.LEFT, Ties.RIGHT, Ties.KSW2]
+    var tie_names = ["left", "right", "ksw2"]
+    var threads_list = [1, 4, 18]
+
+    for c_idx in range(len(models)):
+        var costs = models[c_idx]
+        for m_idx in range(len(modes)):
+            var mode = modes[m_idx]
+            for t_idx in range(len(tie_rules)):
+                var ties = tie_rules[t_idx]
+                for eqx_flag in [True, False]:
+                    var singles = List[Alignment](capacity=len(refs))
+                    var seen_sso = List[Bool](length=7, fill=False)
+                    for i in range(len(refs)):
+                        var s = align(refs[i], qs[i], costs, mode, ties=ties, eqx=eqx_flag)
+                        var clen = s.cigar.byte_length()
+                        if clen >= 21 and clen <= 27:
+                            seen_sso[clen - 21] = True
+                        singles.append(s^)
+                    if c_idx == 0 and m_idx == 0 and t_idx == 0:
+                        for off in range(6):
+                            assert_true(
+                                seen_sso[off],
+                                String("SSO boundary missing cigar len=", 21 + off, " eqx=", eqx_flag),
+                            )
+                    for th in threads_list:
+                        var batch = alignments(refs, qs, costs, mode, ties=ties, eqx=eqx_flag, threads=th)
+                        assert_equal(len(batch), len(refs))
+                        for i in range(len(refs)):
+                            _assert_same_full_alignment(
+                                batch[i],
+                                singles[i],
+                                String(
+                                    "fused ",
+                                    model_names[c_idx],
+                                    " ",
+                                    mode_names[m_idx],
+                                    " ",
+                                    tie_names[t_idx],
+                                    " eqx=",
+                                    eqx_flag,
+                                    " th=",
+                                    th,
+                                    " i=",
+                                    i,
+                                ),
+                            )
+
+
+def test_fused_spelled_lanes_caps_band_budget_and_sentinels() raises:
+    """Tortures capped `max_cost`, narrow `Band` refusal, tight `max_memory` split fallback, and
+    0xFE/0xFF sentinel handling in both public `alignments` and direct `spelled_alignments_in_lanes`."""
+    var corpus = _build_fused_spelling_torture_batch()
+    var refs = corpus[0].copy()
+    var qs = corpus[1].copy()
+    var costs = Costs.affine(4, 6, 2)
+    var tie_rules = [Ties.LEFT, Ties.RIGHT, Ties.KSW2]
+    var modes = [
+        Mode.GLOBAL,
+        Mode.INFIX,
+        Mode.ends_free(reference_start=6, reference_end=6, query_start=4, query_end=4),
+    ]
+
+    # 1. Capped max_cost (below, equal to, and above optimal) + narrow Band refusal.
+    var narrow = Band(-2, 2)
+    var opt_costs = List[Int](capacity=len(refs))
+    for i in range(len(refs)):
+        opt_costs.append(align(refs[i], qs[i], costs, Mode.GLOBAL, ties=Ties.KSW2).cost)
+    var cap = 24
+    for ties in tie_rules:
+        for eqx_flag in [True, False]:
+            for th in [1, 4, 18]:
+                var capped = alignments(
+                    refs, qs, costs, Mode.GLOBAL, max_cost=cap, band=narrow, ties=ties, eqx=eqx_flag, threads=th
+                )
+                assert_equal(len(capped), len(refs))
+                for i in range(len(refs)):
+                    var single_ok = True
+                    var want = Alignment(0, 0, String(), 0, 0, 0, 0)
+                    try:
+                        want = align(refs[i], qs[i], costs, Mode.GLOBAL, band=narrow, ties=ties, eqx=eqx_flag)
+                    except:
+                        single_ok = False
+                    var expect_some = single_ok and want.cost <= cap
+                    assert_true(
+                        Bool(capped[i]) == expect_some,
+                        String("cap/band presence ties th=", th, " eqx=", eqx_flag, " i=", i),
+                    )
+                    if expect_some:
+                        _assert_same_full_alignment(
+                            capped[i].value(), want, String("cap/band th=", th, " eqx=", eqx_flag, " i=", i)
+                        )
+    # Exact max_cost == opt_cost (admitted) vs opt_cost - 1 (refused) for an SSO pair.
+    var sso_p = _make_sso_gap_pair(3, 6)
+    var sso_opt = align(sso_p[0], sso_p[1], costs, Mode.GLOBAL, ties=Ties.KSW2)
+    var sso_refs = List[String]()
+    var sso_qs = List[String]()
+    for _ in range(70):
+        sso_refs.append(sso_p[0])
+        sso_qs.append(sso_p[1])
+    var at_opt = alignments(sso_refs, sso_qs, costs, Mode.GLOBAL, max_cost=sso_opt.cost, ties=Ties.KSW2, threads=4)
+    var below_opt = alignments(
+        sso_refs, sso_qs, costs, Mode.GLOBAL, max_cost=sso_opt.cost - 1, ties=Ties.KSW2, threads=4
+    )
+    assert_true(Bool(at_opt[0]) and Bool(at_opt[69]), "max_cost == opt must settle")
+    _assert_same_full_alignment(at_opt[69].value(), sso_opt, "at_opt tail")
+    assert_true(not below_opt[0] and not below_opt[69], "max_cost < opt must return None")
+
+    # Uncapped batch with narrow band must raise when any pair falls outside.
+    var raised_band = False
+    try:
+        _ = alignments(refs, qs, costs, Mode.GLOBAL, band=narrow, ties=Ties.KSW2, threads=4)
+    except e:
+        raised_band = True
+    assert_true(raised_band, "uncapped alignments must raise on pair outside narrow band")
+
+    # 2. Tight max_memory forcing _fits_unsplit_budget fallback on longer pairs while short pairs stay in lanes.
+    var small_mem = 512 * KEPT_BYTES
+    for ties in tie_rules:
+        for eqx_flag in [True, False]:
+            var split_batch = alignments(
+                refs, qs, costs, Mode.GLOBAL, ties=ties, eqx=eqx_flag, threads=4, max_memory=small_mem
+            )
+            for i in range(len(refs)):
+                var want = align(refs[i], qs[i], costs, Mode.GLOBAL, ties=ties, eqx=eqx_flag, max_memory=small_mem)
+                _assert_same_full_alignment(split_batch[i], want, String("budget_split eqx=", eqx_flag, " i=", i))
+
+    # 3. 0xFE / 0xFF sentinel bytes using karan.cigar.text_of (ASSERT=all safe).
+    var s_refs = List[String](capacity=72)
+    var s_qs = List[String](capacity=72)
+    var is_sent = List[Bool](length=72, fill=False)
+    var clean_base_r = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT"
+    var clean_base_q = "ACGTACGTACGTCCGTACGTACGTACGTACGTCCGTACGT"
+    for i in range(72):
+        if i == 0 or i == 5 or i == 33 or i == 63 or i == 65 or i == 71:
+            var sent = FIRST_SENTINEL if (i % 2 == 0) else SECOND_SENTINEL
+            var bad = List[UInt8]()
+            if i == 0 or i == 65:
+                bad.append(sent)
+                for b in clean_base_r.as_bytes():
+                    bad.append(b)
+            elif i == 5 or i == 71:
+                for b in clean_base_r.as_bytes():
+                    bad.append(b)
+                bad.append(sent)
+            else:
+                for b in clean_base_r.as_bytes():
+                    bad.append(b)
+                bad[len(bad) // 2] = sent
+            if i == 5 or i == 33 or i == 71:
+                s_refs.append(String(clean_base_r))
+                s_qs.append(text_of(Span(bad)))
+            else:
+                s_refs.append(text_of(Span(bad)))
+                s_qs.append(String(clean_base_q))
+            is_sent[i] = True
+        else:
+            var pair_idx = i % len(refs)
+            s_refs.append(refs[pair_idx])
+            s_qs.append(qs[pair_idx])
+
+    # Public API must reject the mixed batch cleanly with ErrorKind.UNKNOWN_SYMBOL.
+    var saw_unknown = False
+    var err_kind = ErrorKind.INVALID_ARGUMENT
+    try:
+        _ = alignments(s_refs, s_qs, costs, Mode.GLOBAL, ties=Ties.KSW2, threads=4)
+    except e:
+        saw_unknown = True
+        err_kind = e.kind
+    assert_true(
+        saw_unknown and err_kind == ErrorKind.UNKNOWN_SYMBOL, "alignments must raise UNKNOWN_SYMBOL on sentinel"
+    )
+
+    # Direct fused lane call must leave every sentinel unsettled and settle every clean pair identically.
+    var r_texts = StringTexts.of(s_refs)
+    var q_texts = StringTexts.of(s_qs)
+    for m_idx in range(len(modes)):
+        var mode = modes[m_idx]
+        for ties in tie_rules:
+            for eqx_flag in [True, False]:
+                var out = List[Optional[Alignment]](capacity=len(s_refs))
+                for _ in range(len(s_refs)):
+                    out.append(None)
+                var settled = List[Bool](length=len(s_refs), fill=False)
+                var n_settled = spelled_alignments_in_lanes(
+                    len(s_refs),
+                    r_texts,
+                    q_texts,
+                    costs,
+                    mode,
+                    Band(),
+                    Int.max,
+                    ties,
+                    eqx_flag,
+                    4,
+                    65536,
+                    out.unsafe_ptr(),
+                    settled.unsafe_ptr(),
+                )
+                var counted = 0
+                for i in range(len(s_refs)):
+                    if is_sent[i]:
+                        assert_true(not settled[i], String("sentinel must stay unsettled m=", m_idx, " i=", i))
+                        assert_true(not out[i], String("sentinel output must stay None m=", m_idx, " i=", i))
+                    elif settled[i]:
+                        counted += 1
+                        var want = align(s_refs[i], s_qs[i], costs, mode, ties=ties, eqx=eqx_flag)
+                        _assert_same_full_alignment(
+                            out[i].value(), want, String("direct sentinel wave m=", m_idx, " i=", i)
+                        )
+                assert_equal(n_settled, counted, "settled count must match clean settled entries")
+                assert_true(counted >= 60, "most clean pairs in mixed sentinel wave must settle in lanes")
 
 
 def main() raises:

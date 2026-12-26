@@ -14,9 +14,12 @@ Verifies exact equality of CIGARs, costs, scores, and start/end coordinates acro
 
 from std.testing import TestSuite, assert_equal, assert_true
 
+from karan.cigar import text_of
+from karan.wavefront import KEPT_BYTES
 from karan import (
     Aligner,
     Alignment,
+    Band,
     Costs,
     Hit,
     LongAligner,
@@ -1396,6 +1399,127 @@ def test_long_aligner_exact_stretch_and_max_sw_mat_determinism() raises:
                 assert_same_long_alignment(
                     got_e[i][j], base_e[i][j], String("long_exact edge t=", t, " q=", i, " h=", j)
                 )
+
+
+def _det_sso_gap_pair(long_runs: Int, total_runs: Int) -> Tuple[String, String]:
+    var r = List[UInt8]()
+    var q = List[UInt8]()
+    var alphabet = "ACGT".as_bytes()
+    var step = 0
+    for block in range(total_runs):
+        var run_len = 10 if block < long_runs else 5
+        for _ in range(run_len):
+            var b = alphabet[(step * 3 + block) % 4]
+            r.append(b)
+            q.append(b)
+            step += 1
+        if block + 1 < total_runs:
+            var prev = r[len(r) - 1]
+            var del_b = UInt8(ord("A")) if prev != UInt8(ord("A")) else UInt8(ord("C"))
+            r.append(del_b)
+            step += 1
+    return (text_of(Span(r)), text_of(Span(q)))
+
+
+def test_fused_spelled_and_local_ends_determinism() raises:
+    """1T vs 4T vs 18T determinism and single-pair parity for fused zero-alloc lane CIGAR spelling
+    (including SSO boundary, empty, byte saturation, non-UTF-8 bytes, capped max_cost, narrow Band,
+    and tight max_memory split) and `search(..., Mode.local(2), best=80, aligned=True)`."""
+    var state: UInt64 = 0x9E3779B97F4A7C15
+    var refs = List[String](capacity=84)
+    var qs = List[String](capacity=84)
+
+    # Empty, SSO boundary (21..26+ bytes), non-UTF-8 non-sentinel bytes, and byte-saturated pairs.
+    var edges = [("", ""), ("", "ACGT"), ("ACGT", ""), ("A", "C")]
+    for e in edges:
+        refs.append(String(e[0]))
+        qs.append(String(e[1]))
+    for long_runs in range(6):
+        var gp = _det_sso_gap_pair(long_runs, 6)
+        refs.append(gp[0])
+        qs.append(gp[1])
+    var raw_r: List[UInt8] = [0x80, 0x41, 0xB5, 0x43, 0xC3, 0x47, 0xFD, 0x54, 0x80, 0x41]
+    var raw_q: List[UInt8] = [0x80, 0x43, 0xB5, 0x43, 0xFD, 0x47, 0xFD, 0x54, 0x80, 0x41]
+    refs.append(text_of(Span(raw_r)))
+    qs.append(text_of(Span(raw_q)))
+    for mm in [61, 62, 63, 64]:
+        var mr = List[UInt8](capacity=mm + 8)
+        var mq = List[UInt8](capacity=mm + 8)
+        for j in range(mm + 8):
+            if j < mm:
+                mr.append(UInt8(ord("A")))
+                mq.append(UInt8(ord("C")))
+            else:
+                var b = UInt8(ord("G")) if (j % 2 == 0) else UInt8(ord("T"))
+                mr.append(b)
+                mq.append(b)
+        refs.append(text_of(Span(mr)))
+        qs.append(text_of(Span(mq)))
+    while len(refs) < 84:
+        var r = make_dna(20 + Int(lcg_next(state) % 45), state)
+        var q = mutate_dna(r, 8 + Int(lcg_next(state) % 18), 4, state)
+        refs.append(r^)
+        qs.append(q^)
+
+    var costs = Costs.affine(4, 6, 2)
+    var modes = [
+        Mode.GLOBAL,
+        Mode.INFIX,
+        Mode.ends_free(reference_start=6, reference_end=5, query_start=3, query_end=4),
+    ]
+    var ties_list = [Ties.LEFT, Ties.RIGHT, Ties.KSW2]
+    for m_idx in range(len(modes)):
+        var mode = modes[m_idx]
+        for ties in ties_list:
+            for eqx_flag in [True, False]:
+                var base = alignments(refs, qs, costs, mode, ties=ties, eqx=eqx_flag, threads=1)
+                for i in range(len(refs)):
+                    var single = align(refs[i], qs[i], costs, mode, ties=ties, eqx=eqx_flag)
+                    assert_same_alignment(base[i], single, String("fused_det single m=", m_idx, " i=", i))
+                for t in thread_counts():
+                    var got = alignments(refs, qs, costs, mode, ties=ties, eqx=eqx_flag, threads=t)
+                    assert_equal(len(got), len(base))
+                    for i in range(len(base)):
+                        assert_same_alignment(got[i], base[i], String("fused_det m=", m_idx, " t=", t, " i=", i))
+
+    # Capped max_cost + narrow Band + tight max_memory split determinism across 1T / 4T / 18T.
+    var narrow = Band(-2, 2)
+    var small_mem = 512 * KEPT_BYTES
+    for ties in ties_list:
+        var base_cap = alignments(refs, qs, costs, Mode.GLOBAL, max_cost=28, band=narrow, ties=ties, threads=1)
+        var base_split = alignments(refs, qs, costs, Mode.GLOBAL, ties=ties, threads=1, max_memory=small_mem)
+        for t in thread_counts():
+            var got_cap = alignments(refs, qs, costs, Mode.GLOBAL, max_cost=28, band=narrow, ties=ties, threads=t)
+            var got_split = alignments(refs, qs, costs, Mode.GLOBAL, ties=ties, threads=t, max_memory=small_mem)
+            for i in range(len(refs)):
+                assert_true(Bool(got_cap[i]) == Bool(base_cap[i]), String("cap_det presence t=", t, " i=", i))
+                if base_cap[i]:
+                    assert_same_alignment(got_cap[i].value(), base_cap[i].value(), String("cap_det t=", t, " i=", i))
+                assert_same_alignment(got_split[i], base_split[i], String("split_det t=", t, " i=", i))
+
+    # search(..., Mode.local(2), best=80, aligned=True) exercising lane_local_ends (kept=80 >= 16).
+    var qry = make_dna(40, state)
+    var db = List[String](capacity=88)
+    for i in range(88):
+        if i % 4 == 0:
+            # Repeat motif for heavy ties.
+            db.append(make_repeat_dna(24 + (i % 40), 4, state))
+        elif i % 4 == 1:
+            db.append(make_dna(20 + (i % 15), state))  # shorter than query
+        elif i % 4 == 2:
+            db.append(mutate_dna(qry, 10, 2, state))  # ~equal length
+        else:
+            db.append(String("TTTTTT", mutate_dna(qry, 6, 1, state), "GGGGGGGG"))  # longer than query
+    var local_mode = Mode.local(2)
+    for ties in ties_list:
+        var base_hits = search(db, qry, costs, local_mode, best=80, aligned=True, ties=ties, threads=1)
+        assert_equal(len(base_hits), 80, "must keep 80 hits (>= 16 for lane_local_ends)")
+        for h_idx in range(len(base_hits)):
+            var single = align(db[base_hits[h_idx].index], qry, costs, local_mode, ties=ties)
+            assert_same_alignment(base_hits[h_idx].alignment.value(), single, String("local_ends single h=", h_idx))
+        for t in thread_counts():
+            var got_hits = search(db, qry, costs, local_mode, best=80, aligned=True, ties=ties, threads=t)
+            assert_same_hits(got_hits, base_hits, String("local_ends_det t=", t))
 
 
 # endregion Determinism Tests
