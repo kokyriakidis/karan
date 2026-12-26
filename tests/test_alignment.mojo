@@ -38,17 +38,39 @@ from karan import (
     scores,
     search,
 )
+from karan.anti_diagonals import (
+    AntiDiagonals,
+    column_letters,
+    fill_buffer,
+    row_letters,
+    strip_rows,
+    unreachable,
+    write_column_letters,
+    write_row_letters,
+)
 from karan.gotoh import (
     AffineGapCosts,
     AlignmentMode,
     GapRun,
     GappedAlignment,
     Rectangle,
+    RowPath,
     SweepHalf,
+    linear_path,
     serial_align,
     vector_sweep_bands,
+    vector_sweep_bands_into,
 )
-from karan.scoring import DNA_ALPHABET, tabulated_end, unknown_letters
+from karan.lanes import (
+    LaneCosts,
+    LaneSpace,
+    SpanTexts,
+    StringTexts,
+    TABLE_ENTRIES,
+    band_costs,
+    lane_distances,
+)
+from karan.scoring import DNA_ALPHABET, gap_costs, tabulated_end, unknown_letters
 from karan.common import Raw, UNKNOWN_SYMBOL, code_table, spread, start_threads
 from karan.vector_score import reach_back
 from karan.cigar import cigar_runs, reversed_text as cigar_reversed_text, runs_of
@@ -56,7 +78,15 @@ from karan.engines import alignment_in_lanes
 from karan.ksw2 import KSW_EZ_EXTZ_ONLY, KswBuffers, KswResult, ksw_extd2
 from karan.cigar import reversed_text as reversed_bytes
 from karan.edit_distance import edit_distance as bit_parallel_distance
-from karan.scored import ANYWHERE, best_end, end_of
+from karan.scored import (
+    ANYWHERE,
+    best_end,
+    end_of,
+    local_score_only,
+    make_gap_lanes,
+    make_sweep_bounds,
+    sweep_anywhere_strips,
+)
 from karan.seeds import SEED_COLUMNS, SeedHeuristic
 from karan.diagonal import PROJECTION_ONLY, step_budget
 from karan.edit_search import edit_search
@@ -5198,6 +5228,627 @@ def test_unknown_letters_simd_torture() raises:
             for i in range(len(want)):
                 if got[i] != want[i]:
                     assert_equal(got[i], want[i], String("unknown_letters ab=", ab, " t=", t, " i=", i))
+
+
+def _naive_linear_tabled_distance(
+    reference: ImmSpan[UInt8, _],
+    query: ImmSpan[UInt8, _],
+    table: SIMD[DType.uint8, TABLE_ENTRIES],
+    letters: Int,
+    del_ext: Int,
+    ins_ext: Int,
+) -> Int:
+    """Exact global linear DP oracle over an asymmetric substitution cost table."""
+    var rows = len(reference)
+    var cols = len(query)
+    var prev = List[Int](length=cols + 1, fill=0)
+    var curr = List[Int](length=cols + 1, fill=0)
+    for c in range(1, cols + 1):
+        prev[c] = c * ins_ext
+    for r in range(1, rows + 1):
+        curr[0] = r * del_ext
+        var a = Int(reference[r - 1])
+        for c in range(1, cols + 1):
+            var b = Int(query[c - 1])
+            var sub = prev[c - 1] + Int(table[a * letters + b])
+            var dele = prev[c] + del_ext
+            var ins = curr[c - 1] + ins_ext
+            curr[c] = min(sub, min(dele, ins))
+        for c in range(cols + 1):
+            prev[c] = curr[c]
+    return prev[cols]
+
+
+def _make_sentinel_bytes(length: Int, seed_val: Int) -> List[UInt8]:
+    """Creates raw bytes containing DNA letters mixed with 0xFE and 0xFF sentinel bytes."""
+    var buf = List[UInt8](capacity=length)
+    var palette: List[UInt8] = [
+        UInt8(ord("A")),
+        UInt8(ord("C")),
+        UInt8(ord("G")),
+        UInt8(ord("T")),
+        UInt8(0xFE),
+        UInt8(0xFF),
+    ]
+    for i in range(length):
+        buf.append(palette[(i * 7 + seed_val * 3 + (i // 5)) % len(palette)])
+    return buf^
+
+
+def _make_mismatch_pair(length: Int) -> Tuple[String, String]:
+    """Two sequences of `length` where every position differs (A vs C)."""
+    var r = List[UInt8](length=length, fill=UInt8(ord("A")))
+    var q = List[UInt8](length=length, fill=UInt8(ord("C")))
+    return (String(unsafe_from_utf8=r), String(unsafe_from_utf8=q))
+
+
+def test_r10_linear_lane_distances() raises:
+    """Round 10 r10-1: linear/unit-cost lane distance fast path vs scalar `distance()` across unit,
+    scaled, general linear, asymmetric linear, tabled linear, modes, Band clipping, max_cost,
+    uint8/int16 saturation, 0xFE/0xFF sentinels, and zero `space.deletions` allocation."""
+    seed(1001)
+    var refs = List[String]()
+    var qrys = List[String]()
+    refs.append("")
+    qrys.append("")
+    refs.append("ACGT")
+    qrys.append("")
+    refs.append("")
+    qrys.append("ACGT")
+    refs.append("A")
+    qrys.append("C")
+    refs.append("ACGTACGT")
+    qrys.append("ACGTACGT")
+    refs.append("ACGTACGTACGT")
+    qrys.append("ACGGTCGTACTA")
+    refs.append("AAAAACCCCCGGGGG")
+    qrys.append("AACCCGGTTT")
+    refs.append("TTGCAAGTCCGATCGA")
+    qrys.append("GCATGCTAGCATCGAT")
+    for _ in range(12):
+        refs.append(random_sequence(5, 45, "ACGT"))
+        qrys.append(random_sequence(5, 45, "ACGT"))
+    # Test 0xFE / 0xFF sentinel bytes below via SpanTexts (avoiding invalid UTF-8 String debug_assert).
+    var n = len(refs)
+
+    var lane_configs: List[LaneCosts] = [
+        LaneCosts.one_piece(1, 0, 1, 0, 1),
+        LaneCosts.one_piece(2, 0, 2, 0, 2),
+        LaneCosts.one_piece(3, 0, 2, 0, 2),
+        LaneCosts.one_piece(2, 0, 1, 0, 5),
+        LaneCosts.one_piece(5, 0, 4, 0, 1),
+    ]
+    var api_configs: List[Costs] = [
+        Costs.edit(),
+        Costs.linear(2, 2),
+        Costs.linear(3, 2),
+        Costs.linear(2, 5).with_deletions(0, 1),
+        Costs.linear(5, 1).with_deletions(0, 4),
+    ]
+    var modes: List[Mode] = [
+        Mode.GLOBAL,
+        Mode.INFIX,
+        Mode.ends_free(reference_start=100, reference_end=100, query_start=0, query_end=100),
+    ]
+
+    # 1. Verify `len(space.deletions) == 0` directly for uint8 and int16 linear fast paths.
+    var r_texts = StringTexts.of(refs)
+    var q_texts = StringTexts.of(qrys)
+    for c_idx in range(len(lane_configs)):
+        var lc = lane_configs[c_idx]
+        var s8 = LaneSpace[DType.uint8]()
+        for i in range(min(n, 16)):
+            s8.members.append(i)
+        _ = band_costs(r_texts, q_texts, s8, -16, 16, lc)
+        assert_equal(len(s8.deletions), 0, String("uint8 linear space.deletions not empty cfg=", c_idx))
+
+        var s16 = LaneSpace[DType.int16]()
+        for i in range(min(n, 16)):
+            s16.members.append(i)
+        _ = band_costs(r_texts, q_texts, s16, -16, 16, lc)
+        assert_equal(len(s16.deletions), 0, String("int16 linear space.deletions not empty cfg=", c_idx))
+
+    # 2. Tabled asymmetric linear cost matrix (4x4 over codes 0..3).
+    var t_refs = List[String]()
+    var t_qrys = List[String]()
+    var t_ref_codes = List[List[UInt8]]()
+    var t_qry_codes = List[List[UInt8]]()
+    for p in range(16):
+        var rl = 4 + (p * 3) % 15
+        var ql = 3 + (p * 5) % 16
+        var rb = List[UInt8](capacity=rl)
+        var qb = List[UInt8](capacity=ql)
+        for i in range(rl):
+            rb.append(UInt8((i + p) % 4))
+        for i in range(ql):
+            qb.append(UInt8((i * 3 + p + 1) % 4))
+        t_refs.append(String(unsafe_from_utf8=rb))
+        t_qrys.append(String(unsafe_from_utf8=qb))
+        t_ref_codes.append(rb^)
+        t_qry_codes.append(qb^)
+    var cost_table = SIMD[DType.uint8, TABLE_ENTRIES](0)
+    for a in range(4):
+        for b in range(4):
+            if a != b:
+                cost_table[a * 4 + b] = UInt8(1 + (a * 3 + b * 2) % 5)
+    var tabled_lc = LaneCosts.one_piece(0, 0, 2, 0, 3).tabled(4, cost_table)
+    var ts8 = LaneSpace[DType.uint8]()
+    var ts16 = LaneSpace[DType.int16]()
+    for i in range(16):
+        ts8.members.append(i)
+        ts16.members.append(i)
+    var tr_texts = StringTexts.of(t_refs)
+    var tq_texts = StringTexts.of(t_qrys)
+    var got8 = band_costs(tr_texts, tq_texts, ts8, -20, 20, tabled_lc)
+    var got16 = band_costs(tr_texts, tq_texts, ts16, -20, 20, tabled_lc)
+    assert_equal(len(ts8.deletions), 0, "tabled uint8 space.deletions not empty")
+    assert_equal(len(ts16.deletions), 0, "tabled int16 space.deletions not empty")
+    for i in range(16):
+        var want = _naive_linear_tabled_distance(Span(t_ref_codes[i]), Span(t_qry_codes[i]), cost_table, 4, 2, 3)
+        assert_equal(Int(got8[i]), want, String("tabled uint8 mismatch i=", i))
+        assert_equal(Int(got16[i]), want, String("tabled int16 mismatch i=", i))
+    _ = t_refs^
+    _ = t_qrys^
+
+    # 3. `lane_distances` parity vs scalar `distance()` across configs, modes, bands.
+    var bands: List[Band] = [Band(), Band(-3, 5), Band.around(4)]
+    for c_idx in range(len(lane_configs)):
+        var lc = lane_configs[c_idx]
+        var ac = api_configs[c_idx]
+        for m_idx in range(len(modes)):
+            var mode = modes[m_idx]
+            for b_idx in range(len(bands)):
+                var band = bands[b_idx]
+                var out = List[Optional[Int]](length=n, fill=None)
+                var settled = List[Bool](length=n, fill=False)
+                _ = lane_distances(
+                    n, r_texts, q_texts, lc, band, Int.max, 1, out.unsafe_ptr(), settled.unsafe_ptr(), mode
+                )
+                for i in range(n):
+                    if not settled[i]:
+                        continue
+                    var scalar_ok = True
+                    var expected = 0
+                    try:
+                        expected = distance(refs[i], qrys[i], ac, mode, band=band)
+                    except AlignmentError:
+                        scalar_ok = False
+                    if scalar_ok:
+                        assert_true(
+                            Bool(out[i]), String("missing lane dist c=", c_idx, " m=", m_idx, " b=", b_idx, " i=", i)
+                        )
+                        assert_equal(
+                            out[i].value(),
+                            expected,
+                            String("lane dist mismatch c=", c_idx, " m=", m_idx, " b=", b_idx, " i=", i),
+                        )
+                    else:
+                        assert_false(
+                            Bool(out[i]), String("unexpected lane dist c=", c_idx, " m=", m_idx, " b=", b_idx, " i=", i)
+                        )
+
+    # 4. `max_cost` boundary checks (cost - 1, cost, cost + 1).
+    var cap_refs = List[String]()
+    var cap_qrys = List[String]()
+    cap_refs.append("ACGTACGTACGT")
+    cap_qrys.append("AGGTACCTACGA")
+    var cap_cost = distance(cap_refs[0], cap_qrys[0], Costs.linear(3, 2))
+    var cap_lc = LaneCosts.one_piece(3, 0, 2, 0, 2)
+    var cr_texts = StringTexts.of(cap_refs)
+    var cq_texts = StringTexts.of(cap_qrys)
+    for delta in [-1, 0, 1]:
+        var cap = cap_cost + delta
+        var out = List[Optional[Int]](length=1, fill=None)
+        var settled = List[Bool](length=1, fill=False)
+        _ = lane_distances(1, cr_texts, cq_texts, cap_lc, Band(), cap, 1, out.unsafe_ptr(), settled.unsafe_ptr())
+        assert_true(settled[0], "cap pair not settled")
+        if delta < 0:
+            assert_false(Bool(out[0]), String("expected None for cap=cost-1, got ", out[0]))
+        else:
+            assert_true(Bool(out[0]), String("expected Some for cap=cost+", delta))
+            assert_equal(out[0].value(), cap_cost, "cap pair value mismatch")
+    _ = cap_refs^
+    _ = cap_qrys^
+
+    # 5. uint8 / int16 saturation (costs 254, 255, 256, 300).
+    var sat_refs = List[String]()
+    var sat_qrys = List[String]()
+    var sat_lens: List[Int] = [254, 255, 256, 300]
+    for sl in sat_lens:
+        var p = _make_mismatch_pair(sl)
+        sat_refs.append(p[0])
+        sat_qrys.append(p[1])
+    var sat_r = StringTexts.of(sat_refs)
+    var sat_q = StringTexts.of(sat_qrys)
+    var unit_lc = LaneCosts.one_piece(1, 0, 1, 0, 1)
+    var sat_out = List[Optional[Int]](length=len(sat_lens), fill=None)
+    var sat_settled = List[Bool](length=len(sat_lens), fill=False)
+    _ = lane_distances(
+        len(sat_lens), sat_r, sat_q, unit_lc, Band(), Int.max, 1, sat_out.unsafe_ptr(), sat_settled.unsafe_ptr()
+    )
+    for i in range(len(sat_lens)):
+        if sat_settled[i]:
+            assert_true(Bool(sat_out[i]), String("sat pair None i=", i))
+            assert_equal(sat_out[i].value(), sat_lens[i], String("sat pair mismatch i=", i))
+    var sat8 = LaneSpace[DType.uint8]()
+    var sat16 = LaneSpace[DType.int16]()
+    for i in range(len(sat_lens)):
+        sat8.members.append(i)
+        sat16.members.append(i)
+    var got_sat8 = band_costs(sat_r, sat_q, sat8, -4, 4, unit_lc)
+    var got_sat16 = band_costs(sat_r, sat_q, sat16, -4, 4, unit_lc)
+    assert_equal(len(sat8.deletions), 0)
+    assert_equal(len(sat16.deletions), 0)
+    assert_equal(Int(got_sat8[0]), 254, "uint8 cost 254")
+    assert_equal(Int(got_sat8[1]), 255, "uint8 cost 255 saturated")
+    assert_equal(Int(got_sat8[2]), 255, "uint8 cost 256 saturated")
+    assert_equal(Int(got_sat8[3]), 255, "uint8 cost 300 saturated")
+    assert_equal(Int(got_sat16[0]), 254, "int16 cost 254")
+    assert_equal(Int(got_sat16[1]), 255, "int16 cost 255")
+    assert_equal(Int(got_sat16[2]), 256, "int16 cost 256")
+    assert_equal(Int(got_sat16[3]), 300, "int16 cost 300")
+    _ = sat_refs^
+    _ = sat_qrys^
+    _ = refs^
+    _ = qrys^
+
+    # 6. Raw 0xFE / 0xFF sentinel bytes via SpanTexts (no invalid UTF-8 String construction).
+    var sent_lens: List[Tuple[Int, Int]] = [(18, 18), (31, 27), (40, 40)]
+    for s_idx in range(len(sent_lens)):
+        var sb_r = _make_sentinel_bytes(sent_lens[s_idx][0], s_idx * 2 + 1)
+        var sb_q = _make_sentinel_bytes(sent_lens[s_idx][1], s_idx * 2 + 2)
+        var sp_r = SpanTexts.of(Span(sb_r))
+        var sp_q = SpanTexts.of(Span(sb_q))
+        var sp_s8 = LaneSpace[DType.uint8]()
+        sp_s8.members.append(0)
+        _ = band_costs(sp_r, sp_q, sp_s8, -16, 16, unit_lc)
+        assert_equal(len(sp_s8.deletions), 0, "sentinel uint8 space.deletions not empty")
+        assert_true(sp_s8.group_has_sentinel, String("expected uint8 group_has_sentinel idx=", s_idx))
+        var sp_s16 = LaneSpace[DType.int16]()
+        sp_s16.members.append(0)
+        _ = band_costs(sp_r, sp_q, sp_s16, -16, 16, unit_lc)
+        assert_equal(len(sp_s16.deletions), 0, "sentinel int16 space.deletions not empty")
+        assert_true(sp_s16.group_has_sentinel, String("expected int16 group_has_sentinel idx=", s_idx))
+        var sp_out = List[Optional[Int]](length=1, fill=None)
+        var sp_settled = List[Bool](length=1, fill=False)
+        _ = lane_distances(1, sp_r, sp_q, unit_lc, Band(), Int.max, 1, sp_out.unsafe_ptr(), sp_settled.unsafe_ptr())
+        assert_false(sp_settled[0], String("sentinel pair should be left unsettled idx=", s_idx))
+        assert_false(Bool(sp_out[0]), String("sentinel pair should remain None idx=", s_idx))
+        _ = sb_r^
+        _ = sb_q^
+
+
+def test_r10_anti_diagonals_buffers_and_reuse() raises:
+    """Round 10 r10-2: `fill_buffer`, `write_row_letters`, `write_column_letters`, `row_letters`,
+    `column_letters`, and `AntiDiagonals.reset_area` across SIMD boundaries and shrinking/growing reuse."""
+    var lens: List[Int] = [0, 1, 15, 16, 17, 31, 32, 33, 100]
+
+    # 1. `fill_buffer` zero & non-zero for UInt8, Int16, Int32, including shrinking reuse.
+    var u8 = List[UInt8]()
+    var i16 = List[Int16]()
+    var i32 = List[Int32]()
+    for pass_idx in range(2):
+        # First pass grows, second pass shrinks.
+        for idx in range(len(lens)):
+            var n = lens[idx] if pass_idx == 0 else lens[len(lens) - 1 - idx]
+            fill_buffer(u8, n, UInt8(0))
+            for k in range(n):
+                assert_equal(u8[k], UInt8(0), String("u8 zero n=", n, " k=", k))
+            fill_buffer(u8, n, UInt8(0x5A))
+            for k in range(n):
+                assert_equal(u8[k], UInt8(0x5A), String("u8 fill n=", n, " k=", k))
+
+            fill_buffer(i16, n, Int16(0))
+            for k in range(n):
+                assert_equal(i16[k], Int16(0), String("i16 zero n=", n, " k=", k))
+            fill_buffer(i16, n, Int16(-12345))
+            for k in range(n):
+                assert_equal(i16[k], Int16(-12345), String("i16 fill n=", n, " k=", k))
+
+            fill_buffer(i32, n, Int32(0))
+            for k in range(n):
+                assert_equal(i32[k], Int32(0), String("i32 zero n=", n, " k=", k))
+            fill_buffer(i32, n, Int32(-987654321))
+            for k in range(n):
+                assert_equal(i32[k], Int32(-987654321), String("i32 fill n=", n, " k=", k))
+
+    # 2. `write_row_letters` / `write_column_letters` / `row_letters` / `column_letters`
+    # forward & backward, ensuring shrinking clears stale tail bytes.
+    var rbuf = List[UInt8](length=200, fill=UInt8(0xEE))
+    var cbuf = List[UInt8](length=200, fill=UInt8(0xDD))
+    for i in range(len(lens)):
+        var n = lens[i]
+        var src = List[UInt8](capacity=n)
+        for k in range(n):
+            src.append(UInt8(1 + (k * 7) % 250))
+        var sp = Span(src)
+        for backward in [False, True]:
+            write_row_letters[32](rbuf, sp, backward)
+            var fresh_r = row_letters[32](sp, backward)
+            assert_equal(rbuf[0], UInt8(0), "row leading zero")
+            assert_equal(fresh_r[0], UInt8(0), "fresh row leading zero")
+            for k in range(n):
+                var want = src[n - 1 - k] if backward else src[k]
+                assert_equal(rbuf[k + 1], want, String("row n=", n, " back=", backward, " k=", k))
+                assert_equal(fresh_r[k + 1], want, String("fresh row n=", n, " back=", backward, " k=", k))
+            for p in range(32):
+                assert_equal(rbuf[n + 1 + p], UInt8(0), String("row pad n=", n, " back=", backward, " p=", p))
+                assert_equal(fresh_r[n + 1 + p], UInt8(0), String("fresh row pad n=", n, " back=", backward, " p=", p))
+
+            write_column_letters[32](cbuf, sp, backward)
+            var fresh_c = column_letters[32](sp, backward)
+            for k in range(n):
+                var want = src[k] if backward else src[n - 1 - k]
+                assert_equal(cbuf[k], want, String("col n=", n, " back=", backward, " k=", k))
+                assert_equal(fresh_c[k], want, String("fresh col n=", n, " back=", backward, " k=", k))
+            for p in range(32):
+                assert_equal(cbuf[n + p], UInt8(0), String("col pad n=", n, " back=", backward, " p=", p))
+                assert_equal(fresh_c[n + p], UInt8(0), String("fresh col pad n=", n, " back=", backward, " p=", p))
+
+    # 3. `AntiDiagonals.reset_area` reuse across growing -> shrinking -> growing shapes.
+    var shapes: List[Tuple[Int, Int]] = [(40, 64), (17, 33), (0, 0), (5, 16), (65, 80), (1, 1)]
+    var sweep16 = AntiDiagonals[DType.int16, 32]()
+    var sweep32 = AntiDiagonals[DType.int32, 16]()
+    var sweep2 = AntiDiagonals[DType.int16, 32, 2]()
+    for s_idx in range(len(shapes)):
+        var rows = shapes[s_idx][0]
+        var cols = shapes[s_idx][1]
+        var down = List[UInt8](capacity=rows)
+        var across = List[UInt8](capacity=cols)
+        for k in range(rows):
+            down.append(UInt8(1 + (k + s_idx) % 4))
+        for k in range(cols):
+            across.append(UInt8(1 + (k * 2 + s_idx) % 4))
+        var back = (s_idx % 2) == 1
+        sweep16.reset_area(Span(down), Span(across), Int16(-1000), back, back)
+        sweep32.reset_area(Span(down), Span(across), Int32(-200000), back, back)
+        sweep2.reset_area(Span(down), Span(across), Int16(-2000), back, back)
+        for k in range(rows + 1 + 32):
+            assert_equal(sweep16.current[k], Int16(0), String("s16 current s=", s_idx, " k=", k))
+            assert_equal(sweep16.deletes[k], Int16(-1000), String("s16 deletes s=", s_idx, " k=", k))
+            assert_equal(sweep2.deletes2[k], Int16(-2000), String("s2 deletes2 s=", s_idx, " k=", k))
+        for k in range(rows + 1 + 16):
+            assert_equal(sweep32.current[k], Int32(0), String("s32 current s=", s_idx, " k=", k))
+            assert_equal(sweep32.inserts[k], Int32(-200000), String("s32 inserts s=", s_idx, " k=", k))
+        for p in range(32):
+            assert_equal(sweep16.letters[rows + 1 + p], UInt8(0), "s16 row pad")
+            assert_equal(sweep16.others[cols + p], UInt8(0), "s16 col pad")
+        for p in range(16):
+            assert_equal(sweep32.letters[rows + 1 + p], UInt8(0), "s32 row pad")
+            assert_equal(sweep32.others[cols + p], UInt8(0), "s32 col pad")
+
+
+def test_r10_gotoh_vector_sweep_reuse_and_parallel_linear_path() raises:
+    """Round 10 r10-2: `vector_sweep_bands_into` reusing `AntiDiagonals` vs fresh `vector_sweep_bands`,
+    and `gotoh.linear_path` multi-frame Hirschberg parity (1 vs 4 vs 18 threads)."""
+    seed(1002)
+    var lookup = SubstitutionLookup.uniform_of(2, -4)
+    var gaps = AffineGapCosts(-6, -2)
+    var shapes: List[Tuple[Int, Int]] = [(70, 64), (33, 35), (80, 20), (45, 90), (32, 32)]
+    var reused16 = AntiDiagonals[DType.int16, 32]()
+    var reused32 = AntiDiagonals[DType.int32, 16]()
+    for s_idx in range(len(shapes)):
+        var rows = shapes[s_idx][0]
+        var cols = shapes[s_idx][1]
+        var first = List[UInt8](capacity=rows)
+        var second = List[UInt8](capacity=cols)
+        for k in range(rows):
+            first.append(UInt8((k * 3 + s_idx) % 4))
+        for k in range(cols):
+            second.append(UInt8((k * 5 + s_idx + 1) % 4))
+        var area = Rectangle(0, rows, 0, cols)
+        var entering = GapRun.OPENS
+        var want_s = List[Int32](length=cols + 1, fill=0)
+        var want_d = List[Int32](length=cols + 1, fill=0)
+        var got_s = List[Int32](length=cols + 1, fill=0)
+        var got_d = List[Int32](length=cols + 1, fill=0)
+
+        for reverse in [False, True]:
+            if reverse:
+                vector_sweep_bands[SweepHalf.REVERSE, DType.int16, 32](
+                    Span(first), Span(second), area, entering, lookup, gaps, want_s, want_d
+                )
+                vector_sweep_bands_into[SweepHalf.REVERSE, DType.int16, 32](
+                    Span(first), Span(second), area, entering, lookup, gaps, reused16, got_s, got_d
+                )
+            else:
+                vector_sweep_bands[SweepHalf.FORWARD, DType.int16, 32](
+                    Span(first), Span(second), area, entering, lookup, gaps, want_s, want_d
+                )
+                vector_sweep_bands_into[SweepHalf.FORWARD, DType.int16, 32](
+                    Span(first), Span(second), area, entering, lookup, gaps, reused16, got_s, got_d
+                )
+            for c in range(cols + 1):
+                assert_equal(got_s[c], want_s[c], String("s16 score s=", s_idx, " rev=", reverse, " c=", c))
+                assert_equal(got_d[c], want_d[c], String("s16 del s=", s_idx, " rev=", reverse, " c=", c))
+
+            if reverse:
+                vector_sweep_bands[SweepHalf.REVERSE, DType.int32, 16](
+                    Span(first), Span(second), area, entering, lookup, gaps, want_s, want_d
+                )
+                vector_sweep_bands_into[SweepHalf.REVERSE, DType.int32, 16](
+                    Span(first), Span(second), area, entering, lookup, gaps, reused32, got_s, got_d
+                )
+            else:
+                vector_sweep_bands[SweepHalf.FORWARD, DType.int32, 16](
+                    Span(first), Span(second), area, entering, lookup, gaps, want_s, want_d
+                )
+                vector_sweep_bands_into[SweepHalf.FORWARD, DType.int32, 16](
+                    Span(first), Span(second), area, entering, lookup, gaps, reused32, got_s, got_d
+                )
+            for c in range(cols + 1):
+                assert_equal(got_s[c], want_s[c], String("s32 score s=", s_idx, " rev=", reverse, " c=", c))
+                assert_equal(got_d[c], want_d[c], String("s32 del s=", s_idx, " rev=", reverse, " c=", c))
+
+    # Multi-frame Hirschberg `linear_path` parity: 1 vs 4 vs 18 threads.
+    var pairs: List[Tuple[Int, Int]] = [(120, 120), (160, 80), (80, 160), (200, 137)]
+    var lp_subs: List[Int8] = [
+        Int8(2),
+        Int8(-4),
+        Int8(-3),
+        Int8(-4),
+        Int8(-4),
+        Int8(2),
+        Int8(-4),
+        Int8(-3),
+        Int8(-3),
+        Int8(-4),
+        Int8(2),
+        Int8(-4),
+        Int8(-4),
+        Int8(-3),
+        Int8(-4),
+        Int8(2),
+    ]
+    var threads_list: List[Int] = [4, 18]
+    for p_idx in range(len(pairs)):
+        var rows = pairs[p_idx][0]
+        var cols = pairs[p_idx][1]
+        var first = List[UInt8](capacity=rows)
+        var second = List[UInt8](capacity=cols)
+        for _ in range(rows):
+            first.append(UInt8(random_ui64(0, 3)))
+        for _ in range(cols):
+            second.append(UInt8(random_ui64(0, 3)))
+        var window = Rectangle(0, rows, 0, cols)
+        var ref_path = RowPath(rows)
+        linear_path(Span(first), Span(second), window, Span(lp_subs), 4, gaps, 64, ref_path, threads=1)
+        for t in threads_list:
+            var par_path = RowPath(rows)
+            linear_path(Span(first), Span(second), window, Span(lp_subs), 4, gaps, 64, par_path, threads=t)
+            for r in range(rows + 1):
+                assert_equal(
+                    par_path.columns[r],
+                    ref_path.columns[r],
+                    String("linear_path col p=", p_idx, " t=", t, " r=", r),
+                )
+                assert_equal(
+                    par_path.layers[r] == ref_path.layers[r],
+                    True,
+                    String("linear_path layer p=", p_idx, " t=", t, " r=", r),
+                )
+
+
+def test_r10_local_score_only_parity() raises:
+    """Round 10 r10-3: `scored.local_score_only` parity vs `tabulated_end[ANYWHERE]` and
+    `sweep_anywhere_strips` across empty, 1-char, all-mismatch/score-0, strip boundaries,
+    rectangular/transposed pairs, tabled asymmetric matrix, dual-piece gaps, and i16->i32 transition."""
+    var empty_subs = List[Int8]()
+    var cases: List[Tuple[String, String]] = [
+        ("", ""),
+        ("", "ACGT"),
+        ("ACGT", ""),
+        ("A", "A"),
+        ("A", "C"),
+        ("AAAA", "CCCC"),
+        ("ACGTACGTACGTACG", "ACGTACGTACGTACG"),
+        ("ACGTACGTACGTACGT", "ACGTACGTACGTACGT"),
+        ("ACGTACGTACGTACGTA", "ACGTACGTACGTACGTA"),
+        ("A" * 31, "A" * 31),
+        ("A" * 32, "A" * 32),
+        ("A" * 33, "A" * 33),
+        ("C" * 63, "C" * 63),
+        ("C" * 64, "C" * 64),
+        ("C" * 65, "C" * 65),
+        ("G" * 128, "G" * 128),
+        ("ACGT" * 20, "ACGT" * 5),
+        ("ACGT" * 5, "ACGT" * 20),
+    ]
+    var sc_uniform = Scoring.uniform(match_score=2, mismatch_score=-4, opening=-6, extension=-2)
+    var c_uniform = gap_costs(sc_uniform)
+    var c_two = Costs.two_piece(4, 4, 2, 12, 1)
+
+    for idx in range(len(cases)):
+        var r = cases[idx][0]
+        var q = cases[idx][1]
+        var rb = r.as_bytes()
+        var qb = q.as_bytes()
+        var r_codes = List[UInt8](capacity=len(rb))
+        var q_codes = List[UInt8](capacity=len(qb))
+        var dna_codes = code_table(DNA_ALPHABET)
+        for k in range(len(rb)):
+            r_codes.append(dna_codes[Int(rb[k])])
+        for k in range(len(qb)):
+            q_codes.append(dna_codes[Int(qb[k])])
+        var ref_end = tabulated_end[ANYWHERE](Span(r_codes), Span(q_codes), sc_uniform, EndsFree(), True)[0]
+        for bits in [16, 32, 64]:
+            var got_raw = local_score_only(rb, qb, c_uniform, 2, bits, Span(empty_subs), 0)
+            assert_equal(got_raw, ref_end, String("uniform raw local_score_only bits=", bits, " idx=", idx))
+            var got_tab = local_score_only(
+                Span(r_codes), Span(q_codes), c_uniform, 0, bits, sc_uniform.substitutions, 4
+            )
+            assert_equal(got_tab, ref_end, String("uniform tab local_score_only bits=", bits, " idx=", idx))
+
+        # Dual-piece affine gaps parity across 16/32/64.
+        var got_two_16 = local_score_only(rb, qb, c_two, 2, 16, Span(empty_subs), 0)
+        var got_two_32 = local_score_only(rb, qb, c_two, 2, 32, Span(empty_subs), 0)
+        var got_two_64 = local_score_only(rb, qb, c_two, 2, 64, Span(empty_subs), 0)
+        assert_equal(got_two_16, got_two_64, String("two_piece 16 vs 64 idx=", idx))
+        assert_equal(got_two_32, got_two_64, String("two_piece 32 vs 64 idx=", idx))
+
+    # Direct parity against `sweep_anywhere_strips` on a non-trivial rectangular pair.
+    var r_str = "ACGTACGTTAGCGATCGATCGTACGTAACGTACGTACGTTAGCG"
+    var q_str = "TTAGCGATCGTTCGTACGTAACGTAC"
+    var rb = r_str.as_bytes()
+    var qb = q_str.as_bytes()
+    var lookup = SubstitutionLookup.uniform_of(2, -4)
+    var sub_lanes = lookup.lanes[16, DType.int32, True]()
+    var c_sweep = Costs.affine(4, 4, 2)
+    var gaps = make_gap_lanes[1, DType.int32, 16, True](c_sweep)
+    var rows = len(qb)
+    var cols = len(rb)
+    var bounds = make_sweep_bounds[True, True](rows, cols, c_sweep, EndsFree(), False, -1)
+    var col_best = List[Int32](length=0, fill=0)
+    var top = List[Int32](length=cols + 1 + 16, fill=0)
+    var top_del = List[Int32](length=cols + 1 + 16, fill=unreachable[DType.int32]())
+    var top_del2 = List[Int32](length=0, fill=unreachable[DType.int32]())
+    var strip = strip_rows[DType.int32, 16, 1]()
+    var want_strip = sweep_anywhere_strips[1, DType.int32, 16, True, True, False, True](
+        qb, rb, c_sweep, bounds, sub_lanes, gaps, col_best, top, top_del, top_del2, strip
+    )[0]
+    var got_strip = local_score_only(rb, qb, c_sweep, 2, 32, Span(empty_subs), 0)
+    assert_equal(got_strip, want_strip, "local_score_only vs sweep_anywhere_strips")
+
+    # Tabled asymmetric substitution matrix (alphabet = 4).
+    var asym_matrix: List[Int8] = [
+        Int8(5),
+        Int8(-3),
+        Int8(-1),
+        Int8(-4),
+        Int8(-2),
+        Int8(6),
+        Int8(-5),
+        Int8(-2),
+        Int8(-4),
+        Int8(-1),
+        Int8(4),
+        Int8(-3),
+        Int8(-1),
+        Int8(-3),
+        Int8(-2),
+        Int8(7),
+    ]
+    var a_ref: List[UInt8] = [0, 1, 2, 3, 0, 2, 1, 3, 3, 2, 1, 0, 1, 1, 2, 2, 3, 3, 0, 1, 2, 3, 0, 1]
+    var a_qry: List[UInt8] = [1, 2, 3, 0, 2, 1, 3, 3, 2, 1, 0, 1, 1, 2, 2, 3, 3, 0]
+    var got_tab_16 = local_score_only(Span(a_ref), Span(a_qry), c_uniform, 0, 16, Span(asym_matrix), 4)
+    var got_tab_32 = local_score_only(Span(a_ref), Span(a_qry), c_uniform, 0, 32, Span(asym_matrix), 4)
+    var got_tab_64 = local_score_only(Span(a_ref), Span(a_qry), c_uniform, 0, 64, Span(asym_matrix), 4)
+    assert_equal(got_tab_16, got_tab_64, "tabled asym 16 vs 64")
+    assert_equal(got_tab_32, got_tab_64, "tabled asym 32 vs 64")
+
+    # High-score i16 -> i32 transition (exceeds Int16.max = 32767).
+    var big_r = "A" * 400
+    var big_q = "A" * 400
+    var sc_big = Scoring.uniform(match_score=100, mismatch_score=-10, opening=-10, extension=-5)
+    var c_big = gap_costs(sc_big)
+    var big_codes_r = List[UInt8](length=400, fill=UInt8(0))
+    var big_codes_q = List[UInt8](length=400, fill=UInt8(0))
+    var big_want = tabulated_end[ANYWHERE](Span(big_codes_r), Span(big_codes_q), sc_big, EndsFree(), True)[0]
+    assert_true(big_want > 32767, String("expected score > 32767, got ", big_want))
+    var big_32 = local_score_only(big_r.as_bytes(), big_q.as_bytes(), c_big, 100, 32, Span(empty_subs), 0)
+    var big_64 = local_score_only(big_r.as_bytes(), big_q.as_bytes(), c_big, 100, 64, Span(empty_subs), 0)
+    assert_equal(big_32, big_want, "high-score i32 mismatch")
+    assert_equal(big_64, big_want, "high-score i64 mismatch")
 
 
 def main() raises:
