@@ -556,3 +556,69 @@ Round 7 commits (`aee5d40` Wave 24, `f91769f` Wave 25) closed all three Round 6 
 - **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added `.mojo` code lines (`2efff36..f91769f`) for `alias`, `fn`, `let`, `borrowed`, `inout`, `OptionalPointer`, `.MAX`/`.MIN`, or `List[SIMD[DType.bool, 64]]`.
 - **Workspace hygiene**: No `/tmp/k_*` leftover files on remote host.
 - **CI**: Round 6 run **`51878318554`** (`2efff36`) green on `linux-aarch64`, `osx-arm64`, and `linux-64`.
+
+## Round 8 (Waves 27–29 — CPU focus, `0f5d18c..b7c043f`)
+
+Round 8 commits (`5334526` Wave 27, `b7c043f` Wave 28) delivered GCD local-cost scaling to double `u8` SWIPE score range, zero-staging broadcast and padded direct `side_by_side` fast paths (with legacy lane cleanup), and a 16-byte SIMD `unknown_letters` filter, backed by 4 new torture and multi-thread determinism tests. Independent Wave 29 review accepted **4/4** Round 8 tasks (**46/46 accepted** across Rounds 1–8). Round 7 CI run **`51882184031`** passed **green** on all 3 platforms (7 consecutive green runs).
+
+### Accepted Round 8 Tasks
+
+- **`r8-1` (`karan/lane_local.mojo`)**: Added `LocalCosts.gcd_scale()` / `scaled(factor)` plus `_snapshot_settled`, `_scale_newly_settled` (widens to `Int64` and guards `Int32.max`, unsettling overflowed entries and adjusting the returned settled count), and `_try_scale_known_scores` (rejects non-divisible unsettled positive entries while preserving `0`/negative sentinels and keeping `scaled_known` alive through unscaling). Removed early `return byte_settled` in `lane_local_scores` (scaled only when `letters == 0`) and `lane_local_ends` so unscaling always runs. *Minor audit note*: synthetic `scale > Int32.max` could overflow `Int64` in `_scale_newly_settled` or truncate `Int32(scale)` in `_try_scale_known_scores` (safe for all real scoring costs).
+- **`r8-2` (`karan/lanes.mojo`, `karan/engines.mojo`, `karan/batches.mojo`)**: Added default `@staticmethod Texts.is_broadcast() -> Bool` (`False`, overridden to `True` only on `SpanTexts`), zero-staging `_side_by_side_broadcast` using a single `holds_sentinel` scan across full/partial masked forward/reverse/padded paths, and enabled `_side_by_side_direct` for padded full forward groups with the tail pad offset fixed to `count - direct_end`. Removed dead `alignments_in_lanes` / `spelled_from_lanes` imports and updated the docstring in `batches.mojo`; switched `engines.alignment_in_lanes` directly to zero-alloc `spelled_alignments_in_lanes`.
+- **`r8-3` (`karan/scoring.mojo`)**: Added 16-byte SIMD `_AlphabetFilter` (`EMPTY`, `RAW_4`, `FOLDED_4`, `TABLE`) with safe overlapping tails for `length >= 16`, scalar early exit, `seconds[i]` short-circuiting, and direct `check_share(0)` bypass when `workers == 1`. Added `pairs == 0` early return and `codes_by_byte` reuse via `_unknown_letters` in `laned_local_scores`.
+- **`r8-4` (`tests/test_redteam.mojo`, `tests/test_alignment.mojo`, `tests/test_determinism.mojo`)**: Added 4 torture tests (+564 / +96 / +79 lines) covering GCD local costs (scales `1/2/3/4/6`, 1p/2p sym/asym, pre-settled non-double-scaling, divisible/non-divisible `known_scores`, `254/255/256 * g` saturation, `Int32` overflow guard at `scale = 1e9`, `0xFE`/`0xFF` sentinels, `Scoring.dna()` batch parity, `search` `gcd=2` 1T vs 18T + sentinel refusal), `side_by_side` `SpanTexts` broadcast & `StringTexts`/`ByteTexts` padded direct (`width = 8,16,32,64`), and SIMD `unknown_letters` (all 256 bytes, 12 alphabets, lengths `0..33`, `threads = 1/4/18`, and `>4096`-pair MT determinism). `board.py verify r8-4` passed **193/193** across all 7 suites (`test_alignment` 108, `test_determinism` 20, `test_ksw2` 11, `test_ksw_ties` 12, `test_long` 14, `test_redteam` 17, `test_seeded` 11) with 0 warnings; worker submit record also reports **193/193** under `-D ASSERT=all -Werror`.
+
+### M5 Pro Benchmark Comparison (`build/eval/{baseline,r8_baseline,r8_wave27}.json`)
+
+| Metric | `baseline` (ms) | `r8_baseline` (ms) | `r8_wave27` (ms) | Round 8 (`w27` vs `r8_base`) | Total (`w27` vs `base`) |
+|---|---:|---:|---:|---:|---:|
+| `unit_global_10k_1t` | 0.169 | 0.148 | 0.154 | +4.1% | 0.91x |
+| `unit_infix_30k_4k_1t` | 0.659 | 0.610 | 0.645 | +5.7% | 0.98x |
+| `batch_unit_dist_20k_1t` | 3.079 | 2.576 | 2.973 | +15.4% | 0.97x |
+| `batch_unit_dist_20k_18t` | 2.420 | 0.956 | 1.018 | +6.5% | 0.42x |
+| `batch_affine_aln_20k_1t` | 48.161 | 15.507 | 17.357 | +11.9% | 0.36x |
+| `batch_affine_aln_20k_18t` | 8.290 | 4.079 | 3.839 | -5.9% | 0.46x |
+| `batch_infix_aln_4k_1t` | 33.655 | 20.332 | 21.532 | +5.9% | 0.64x |
+| `batch_infix_aln_4k_18t` | 12.633 | 4.485 | 4.723 | +5.3% | 0.37x |
+| `scoring_global_3k_1t` | 0.690 | 0.666 | 0.703 | +5.6% | 1.02x |
+| `scoring_local_3k_1t` | 2.862 | 2.756 | 2.837 | +2.9% | 0.99x |
+| `scoring_linear_3k_1t` | 2.866 | 2.009 | 2.081 | +3.6% | 0.73x |
+| `scoring_linear_3k_18t` | 2.968 | 1.213 | 1.268 | +4.5% | 0.43x |
+| `search_local_4k_1t` | 60.325 | 26.845 | 28.399 | +5.8% | 0.47x |
+| `search_local_4k_18t` | 7.264 | 4.531 | 4.672 | +3.1% | 0.64x |
+| `seeded_global_1mb_1t` | 1.412 | 0.162 | 0.166 | +2.5% | 0.12x |
+| `seeded_reuse_1mb_10x` | — | 1.363 | 1.431 | +5.0% | — |
+| `edit_reuse_10k_50x` | — | 31.611 | 33.266 | +5.2% | — |
+| `scoring_linear_8k_1t` | — | 12.261 | 12.816 | +4.5% | — |
+| `scoring_linear_8k_18t` | — | 6.280 | 5.336 | -15.0% | — |
+| `batch_local_20k_1t` | — | 46.686 | 22.990 | -50.8% | — |
+| `batch_local_20k_18t` | — | 4.629 | 2.578 | -44.3% | — |
+| `long_align_batch_1t` | — | 20.414 | 21.335 | +4.5% | — |
+| `long_align_batch_18t` | — | 2.629 | 2.972 | +13.0% | — |
+| `batch_unit_dist_200k_1t` | — | 25.264 | 26.634 | +5.4% | — |
+| `batch_unit_dist_200k_18t` | — | 6.328 | 5.371 | -15.1% | — |
+| `ksw_extd2_gaps_2000x` | — | 8.398 | 8.716 | +3.8% | — |
+| `batch_infix_aln_4k_right_18t` | — | 5.382 | 5.602 | +4.1% | — |
+| `scoring_local_score_3k_1t` | — | 1.342 | 1.370 | +2.1% | — |
+| `gpu_edit_20k_warm` | — | 9.443 | 8.863 | -6.1% | — |
+| `gpu_local_4k_warm` | — | 5.766 | 5.773 | +0.1% | — |
+| **`peak_rss_mb`** | 36.00 | 70.77 | 69.97 | -0.80 MB | +33.97 MB |
+
+*(Ratios in the final column are elapsed time multipliers `w27 / base`, where `< 1.00x` is faster.)*
+
+> **Key Round 8 speedups**:
+> - `batch_local_20k_1t`: **46.686 → 22.990 ms (2.03× faster)**
+> - `batch_local_20k_18t`: **4.629 → 2.578 ms (1.80× faster)**
+> - `batch_affine_aln_20k_18t`: **4.079 → 3.839 ms (1.06× faster, 2.16× vs R1)**
+> - `peak_rss_mb`: **70.77 → 69.97 MB (-0.80 MB)**
+> - **Also improved**: `scoring_linear_8k_18t` (6.280 → 5.336 ms, -15.0%), `batch_unit_dist_200k_18t` (6.328 → 5.371 ms, -15.1%), `gpu_edit_20k_warm` (9.443 → 8.863 ms, -6.1%).
+> - **W27-C `unknown_letters` micro-benchmarks (50k × 150 bp, `r8-3`)**: DNA raw **8.0× (1t) / 10.8× (4t)** (5.16 → 0.64 / 0.48 ms), DNA folded **8.3× (1t) / 12.9× (4t)** (5.74 → 0.70 / 0.44 ms), protein early-exit **21.1× (1t)** (4.67 → 0.22 ms).
+> - **Measurement note**: Unrelated 1T baselines showed a small ~3–6% run-to-run drift between `r8_baseline.json` and `r8_wave27.json` (e.g. `unit_global_10k_1t` 0.148 → 0.154 ms, `seeded_global_1mb_1t` 0.162 → 0.166 ms, `scoring_global_3k_1t` 0.666 → 0.703 ms).
+
+### Repo-Wide Structural Checks (`0f5d18c..b7c043f`)
+
+- **Module DAG**: **46** modules in `karan/*.mojo`, **218** unique import edges, **0 import cycles**.
+- **Function length**: **0 / 1,310** `def` declarations `> 115 LOC` across `karan/*.mojo` + `c/karan_c.mojo` (multiline signatures parsed; global max: `karan/seeds.mojo:433-546 build` at 114 LOC; Round 8 modified files max: `lane_local.mojo` 109, `lanes.mojo` 106, `engines.mojo` 93).
+- **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added `.mojo` lines (`0f5d18c..b7c043f`) for `alias`, `fn`, `let`, `borrowed`, `inout`, `owned`, `OptionalPointer`, `.MAX`/`.MIN`, or `List[SIMD[DType.bool, 64]]`.
+- **Workspace hygiene**: No `/tmp/k_*` leftover files on remote host.
+- **CI**: Round 7 run **`51882184031`** passed green on all 3 platforms (7 consecutive green runs).

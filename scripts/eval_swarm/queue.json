@@ -1713,10 +1713,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w27-gcd-local-costs",
       "created_at": "2026-12-26T02:44:50+00:00",
-      "updated_at": "2026-12-26T02:49:06+00:00",
+      "updated_at": "2026-12-26T03:01:35+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T02:48:55+00:00",
@@ -1731,7 +1731,14 @@
         ]
       },
       "summary": "Added LocalCosts.gcd_scale()/scaled() and GCD cost normalization in lane_local_scores (when letters==0) and lane_local_ends (with divisibility check on unsettled positive known_scores and safe Int32 overflow guard when unscaling). Preserves pre-settled pairs and avoids early return before unscaling. Max LOC 112 (<=115), 0 DAG cycles across 46 modules, 0 warnings under -Werror and -D ASSERT=all -Werror; custom /tmp/k_r8_gcd_test.mojo parity test (scales 1/2/3/4/6, 1p/2p sym/asym, saturation 254g/255g/256g, sentinels, rev/known_scores, pre-settled, overflow guard) passed and cleaned up; board.py verify r8-1 PASS (test_alignment, test_ksw_ties, test_determinism, test_redteam).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Independent audit passed: LocalCosts.gcd_scale()/scaled(), _snapshot_settled, _scale_newly_settled (Int64 product + Int32.max overflow guard unsettling back and adjusting return count), _try_scale_known_scores (rejects non-divisible unsettled positive entries, keeps scaled_known alive until after unscaling), early return removed so unscaling always runs in lane_local_scores/lane_local_ends, letters==0 guard verified. Minor note: synthetic scale > Int32.max could overflow Int64 in unscaling or truncate Int32(scale) in _try_scale_known_scores (safe for all real scoring costs). Verified max LOC 109 in lane_local.mojo, 0 DAG cycles.",
+          "at": "2026-12-26T03:01:35+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T02:49:06+00:00"
     },
     {
@@ -1747,10 +1754,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w27-side-by-side-broadcast",
       "created_at": "2026-12-26T02:44:50+00:00",
-      "updated_at": "2026-12-26T02:49:18+00:00",
+      "updated_at": "2026-12-26T03:01:35+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T02:48:58+00:00",
@@ -1765,7 +1772,14 @@
         ]
       },
       "summary": "Added default @staticmethod is_broadcast()->False on trait Texts (True only on SpanTexts), zero-staging _side_by_side_broadcast using holds_sentinel once with full/partial masked forward/reverse/padded paths, enabled _side_by_side_direct for padded full forward groups with tail pad offset fixed to count-direct_end, removed dead alignments_in_lanes/spelled_from_lanes imports and updated docstring in batches.mojo, refactored alignment_in_lanes in engines.mojo to use spelled_alignments_in_lanes directly. Verified /tmp/k_r8_sbs_test.mojo across width=8,16,32,64 with -Werror and -D ASSERT=all -Werror (0 warnings), c/karan_c.mojo shared-lib build OK (-Werror), max LOC 106/93/89 (<=115), 0 import cycles, and board.py verify r8-2 PASS.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Independent audit passed: Texts.is_broadcast() defaults False and overrides True only on SpanTexts; _side_by_side_broadcast performs single holds_sentinel scan with zero staging across full/partial/reversed/padded paths; _side_by_side_direct enabled for padded full forward groups with tail pad offset fixed to count - direct_end; batches.mojo dead imports removed and docstring updated; engines.mojo alignment_in_lanes uses zero-alloc spelled_alignments_in_lanes directly. Max LOC 106/93 (lanes/engines), 0 DAG cycles.",
+          "at": "2026-12-26T03:01:35+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T02:49:18+00:00"
     },
     {
@@ -1779,10 +1793,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_determinism"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w27-simd-unknown-letters",
       "created_at": "2026-12-26T02:44:50+00:00",
-      "updated_at": "2026-12-26T02:49:17+00:00",
+      "updated_at": "2026-12-26T03:01:35+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T02:49:06+00:00",
@@ -1797,7 +1811,14 @@
         ]
       },
       "summary": "Added _AlphabetFilter (EMPTY, RAW_4, FOLDED_4, TABLE) 16-byte SIMD fast path and early-exit scalar fallback to unknown_letters in karan/scoring.mojo, short-circuiting seconds[i] when firsts[i] fails and bypassing spread when workers==1. Reused code_table in laned_local_scores with pairs==0 early return; confirmed host_batch_scores already returns early when remaining==0. Verified exact byte-for-byte parity vs naive code_table across 0x00..0xFF (-Werror) and UTF-8+ASCII (-D ASSERT=all -Werror), 0 warnings, max fn 83 LOC, 0 DAG cycles, and board verify PASS. 50k x 150bp microbench: DNA raw 5.16ms->0.64ms(1t)/0.48ms(4t), DNA folded 5.74ms->0.70ms(1t)/0.44ms(4t), protein early-exit 4.67ms->0.22ms(1t).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Independent audit passed: _AlphabetFilter (EMPTY/RAW_4/FOLDED_4/TABLE) 16-byte SIMD fast path mathematically exact across 0x00..0xFF (bit-5 fold only collides on ASCII letter pairs), safe overlapping tail for length >= 16, scalar early exit, check_share(0) bypasses spread when workers==1, pairs==0 early return and codes_by_byte reuse in laned_local_scores. 0 DAG cycles, 0 deprecated syntax hits.",
+          "at": "2026-12-26T03:01:35+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T02:49:17+00:00"
     },
     {
@@ -1813,10 +1834,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w28-validation",
       "created_at": "2026-12-26T02:44:50+00:00",
-      "updated_at": "2026-12-26T02:59:16+00:00",
+      "updated_at": "2026-12-26T03:01:35+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T02:58:01+00:00",
@@ -1831,7 +1852,14 @@
         ]
       },
       "summary": "Added 4 torture tests across tests/test_redteam.mojo, tests/test_alignment.mojo, and tests/test_determinism.mojo covering GCD local-cost scaling (scale 1,2,3,4,6; 1p/2p sym/asym; gcd_scale/scaled edge cases; pre-settled non-double-scaling; divisible/non-divisible known_scores; 254/255/256*g saturation; Int32 overflow guard; 0xFE/0xFF sentinels via text_of; Scoring.dna() batch parity; search gcd=2 1T vs 18T + sentinel refusal), side_by_side SpanTexts broadcast and StringTexts/ByteTexts padded direct (width 8,16,32,64; reverse/pad/sentinels), and SIMD unknown_letters (all 256 bytes, 12 alphabets, lengths 0..33, threads 1/4/18, >4096-pair MT determinism). All 7 suites pass 193/193 with 0 warnings under both standard tests/run.sh strict warnings and -D ASSERT=all -Werror. No production bugs found.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Independent audit passed: 4 new torture tests across test_redteam.mojo, test_alignment.mojo, test_determinism.mojo covering GCD local costs (including overflow guard & sentinels), side_by_side broadcast/padded direct, and SIMD unknown_letters (0x00..0xFF, 12 alphabets, lengths 0..33, >4096-pair MT determinism). Verified 193/193 passed in board.py verify r8-4 (0 warnings); submit record also reports 193/193 under -D ASSERT=all -Werror.",
+          "at": "2026-12-26T03:01:35+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T02:59:16+00:00"
     }
   ]
