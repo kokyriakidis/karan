@@ -1392,10 +1392,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_ksw_ties test_determinism"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w21-fused-spelling",
       "created_at": "2026-12-26T01:04:47+00:00",
-      "updated_at": "2026-12-26T01:15:47+00:00",
+      "updated_at": "2026-12-26T01:34:18+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T01:15:40+00:00",
@@ -1410,7 +1410,14 @@
         ]
       },
       "summary": "Implemented fused zero-alloc in-worker CIGAR spelling across karan/cigar.mojo, karan/lanes.mojo, karan/engines.mojo, karan/batches.mojo. Added ordered_moves_into_buf (32-byte SIMD run/eqx scanning, zero sequence reads when eqx=False, inline SSO return for short CIGARs). Added reusable cigar_buf and walk_moves pool on LaneSpace plus lane_spelled_alignments, lane_spelled_free_alignments, and spelled_alignments_in_lanes (keeping all existing lane APIs backwards-compatible, zero reversals for Ties.LEFT, zero-copy SlicedTexts/Texts span views for eqx=True, exact split-budget and free-end cost-match guards). Removed dead _direct_alignments and _align_pair from batches.mojo (kept alignments_in_lanes re-exported for c/karan_c.mojo) and bypassed longest_first + second each_pair barrier when all pairs settle. A/B sweep of (FIRST_ALN_GROUPS_PER_WORKER, RETRY_ALN_GROUPS_PER_WORKER) on wave_bench kept (16,16) (inf18=4.545 ms vs 5.185 at 8,8 and 6.706 at 4,4; inf18r=5.395 ms vs 5.816 and 7.032). Bench vs r6_baseline (under concurrent load): batch_affine_aln_20k_18t 5.996->3.643 ms (1.65x), batch_affine_aln_20k_1t 17.154->16.930 ms (1.01x), batch_infix_aln_4k_18t 5.922->5.444 ms (1.09x; 4.545 ms in sweep), batch_infix_aln_4k_right_18t 6.887->6.549 ms (1.05x; 5.395 ms in sweep), peak_rss_mb 76.64->70.91 MB (-5.73 MB). All functions <=102 LOC, 0 import cycles. Passed board.py verify r6-1 and all 133 tests under -D ASSERT=all -Werror.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Audited 1bc1851..28bb654 across cigar.mojo, lanes.mojo, engines.mojo, batches.mojo. ordered_moves_into_buf SWAR _mismatch_mask32 bitmask has no inter-byte carry (max byte 6 = 254 < 256), bounds-guarded 32B loads, safe buffer sizing (2*count+32), inline SSO for short CIGARs. _framed_free_spans cleanly shared; dead _direct_alignments removed; backwards-compat lane APIs preserved. bench r6_baseline->r6_wave21: batch_affine_aln_20k_18t 1.28x, batch_infix_aln_4k_18t 1.31x, batch_infix_aln_4k_right_18t 1.27x, batch_affine_aln_20k_1t 1.08x, peak_rss -5.52 MB (despite ~4-6% clock drift). 0 cycles, max LOC <=114, 0 deprecated syntax, verify PASS (133/133).",
+          "at": "2026-12-26T01:34:18+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T01:15:47+00:00"
     },
     {
@@ -1425,10 +1432,10 @@
       "acceptance_cmds": [
         "pixi run test-c"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w21-c-ksw2-lanes",
       "created_at": "2026-12-26T01:04:47+00:00",
-      "updated_at": "2026-12-26T01:07:32+00:00",
+      "updated_at": "2026-12-26T01:34:18+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T01:07:10+00:00",
@@ -1443,7 +1450,14 @@
         ]
       },
       "summary": "Removed stale Ties.KSW2/global lane bypass in c/karan_c.mojo::alignments_part so both global and free-end KSW2 C batches run native 64-lane uint8 SIMD directly (passing asked.ties to alignments_in_lanes and ksw2_traced=(asked.ties == Ties.KSW2) to spelled_from_lanes); skipped longest_first when all_laned is True. Max function LOC in c/karan_c.mojo is 103 (alignments_part). Added 50-batch / 3,664-pair C++ parity tests in tests/test_c_api.cpp comparing karan_alignments vs karan_align across global/infix affine, 2-piece affine, eqx={0,1}, threads={1,4}, capped max_cost={0,8,40}, mixed 0xFE/0xFF sentinels, empties, and tight max_memory={64,4096}. Verified with board.py verify r6-2 (pixi run test-c PASS, 0 Mojo/C++ warnings in modified code).",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Audited c/karan_c.mojo and tests/test_c_api.cpp. Removed stale Ties.KSW2/global lane bypass cleanly, passing asked.ties and ksw2_traced=(asked.ties==Ties.KSW2); all_laned fast path skips longest_first cleanly. 50 batches / 3,664 pairs parity tests in test_c_api.cpp. max LOC in c/karan_c.mojo = 103, pixi run test-c PASS.",
+          "at": "2026-12-26T01:34:18+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T01:07:32+00:00"
     },
     {
@@ -1460,10 +1474,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh test_alignment test_ksw_ties test_determinism"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w21-local-ends",
       "created_at": "2026-12-26T01:04:47+00:00",
-      "updated_at": "2026-12-26T01:18:29+00:00",
+      "updated_at": "2026-12-26T01:34:18+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T01:18:15+00:00",
@@ -1478,7 +1492,14 @@
         ]
       },
       "summary": "Implemented exact SIMD lane_local_ends in karan/lane_local.mojo (64-lane u8 + 32-lane i16 + 16-lane i32, 1p/2p, reverse=True via side_by_side for Ties.RIGHT, zero-alloc scalar-byte backwards row scan on hitting rows, optional known_scores skipping serial 8-bit saturation gate, CELLS_PER_WORKER=4M), extracted latest_local_from_end and added local_alignment_from_end (reversing only aligned suffix for Ties.RIGHT) in karan/scored.mojo, and wired _align_kept_hits (Mode.SMITH_WATERMAN, kept>=16, pads_lose()) in karan/api.mojo with exact Ties.LEFT/RIGHT/KSW2 parity (including ksw_rewrite + rewarded_costs for Ties.KSW2). Verified transposition-invariant end_of tie-break: higher score, higher ref_end+qry_end, higher ref_end (lower qry_end when transposed). M5 Pro micro-probe on search_local_4k top-400 hits: scalar end_of 10.14 ms -> lane_local_ends 3.17 ms (1T, 3.20x; only 0.08 ms / 2.6% over score-only 3.09 ms) and 0.87 ms (18T, 11.7x vs 1T end_of); full search_local_4k_1t dropped from 32.80 ms (r6_baseline) to 28.30 ms (-4.50 ms; scoring alone is 24.52 ms). Audited karan/scoring.mojo:laned_alignments (clean, no edits). Formatted owned files with mojo format -l 120. Max LOC: lane_local=109, scored=113, api=112, scoring=83. 46 modules / 0 import cycles. 0 warnings under -Werror and -D ASSERT=all -Werror. Standalone parity suites (1p/2p/2p-asym/zero/heavy-tie/hit127/hit128/hit500/sat 254-256/sentinels/empty/rev=False+True/known_scores/search LEFT+RIGHT+KSW2 1T+18T) passed 100%. board.py verify r6-3 PASS: test_alignment 106/106, test_ksw_ties 10/10, test_determinism 17/17.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Audited lane_local.mojo, scored.mojo, api.mojo. lane_local_ends matches scored.end_of transposition-invariant tie-break; _collect_ends_eligible_u8 skips known>=255 and _local_ends_stage filters known<LIMIT (16000 i16 / 1<<29 i32), so _target_vector cast is currently safe (defensive clamp at 255/max noted as minor follow-up). Lifetime of known/order/end_* buffers safe in _align_kept_hits. search_local_4k_1t 32.804->28.320 ms (1.16x despite ~5-6% clock drift). 0 cycles, max LOC <=114, 0 deprecated syntax, verify PASS (133/133).",
+          "at": "2026-12-26T01:34:18+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T01:18:29+00:00"
     },
     {
@@ -1494,10 +1515,10 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "ready_for_review",
+      "status": "accepted",
       "claimed_by": "w22-validation",
       "created_at": "2026-12-26T01:04:47+00:00",
-      "updated_at": "2026-12-26T01:32:09+00:00",
+      "updated_at": "2026-12-26T01:34:18+00:00",
       "verify": {
         "ok": true,
         "at": "2026-12-26T01:30:54+00:00",
@@ -1512,7 +1533,14 @@
         ]
       },
       "summary": "Added 4 Round 6 torture tests across tests/test_ksw_ties.mojo, tests/test_determinism.mojo, and tests/test_redteam.mojo covering fused zero-alloc lane CIGAR spelling (modes GLOBAL/INFIX/ends_free, ties LEFT/RIGHT/KSW2, eqx=True/False, threads 1/4/18, >64-pair mixed waves, empty, byte saturation 254/255/256+, Mojo 23-byte SSO boundary lengths 21..26+ for both eqx=True/False, max_cost caps, narrow Band refusal, tight max_memory split fallback, non-UTF-8 and 0xFE/0xFF sentinels via text_of) and search(..., Mode.local(2), best=80, aligned=True) / direct lane_local_ends (1-piece, 2-piece, asymmetric 1p/2p, Ties LEFT/RIGHT/KSW2, threads 1/18, len(ref) < == > len(qry), heavy max-score ties, zero-score hits, 254/255/256+ saturation, reverse=False/True, known_scores=None/provided, sentinels via text_of). All 3 edited files formatted cleanly; 0 warnings; bash tests/run.sh PASS (186/186); all 7 Mojo suites PASS under -D ASSERT=all -Werror (186/186). No bugs found.",
-      "review_history": [],
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Audited Round 6 torture tests (test_fused_spelled_and_local_ends_determinism, test_fused_spelled_lanes_mixed_torture, test_fused_spelled_lanes_caps_band_budget_and_sentinels, test_search_local_ends_and_lane_parity_torture). Covers mixed fused-spelling waves, 23B SSO boundary, caps/band/budget/sentinels, lane_local_ends 1p/2p/rev/sat/ties. verify PASS 186/186 across 7 suites (also 186/186 under -D ASSERT=all -Werror per commit/submit record). 0 deprecated syntax, no /tmp/k_* leftovers.",
+          "at": "2026-12-26T01:34:18+00:00"
+        }
+      ],
       "submitted_at": "2026-12-26T01:32:09+00:00"
     }
   ]

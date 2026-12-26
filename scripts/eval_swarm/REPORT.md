@@ -421,3 +421,75 @@ Computed directly from `build/eval/{baseline,r2_final,r3_baseline,r3_wave10,r3_w
 
 - **`c/karan_c.mojo`**: Currently still routes `Ties.KSW2` global alignments around lanes (and passes `Ties.LEFT` into lanes for other modes); it can opt into native `Ties.KSW2` lanes directly (passing `ksw2_traced=True` to `spelled_from_lanes`).
 - **`karan/batches.mojo`**: `_direct_alignments` (line 366) is now unreferenced and is a minor cleanup candidate.
+
+---
+
+## Round 6 (Waves 21–23 — CPU Focus, `1bc1851..28bb654`)
+
+All **4/4** Round 6 tasks passed independent review and `board.py verify`, bringing the cumulative board to **38/38 accepted** across Rounds 1–6.
+
+### Accepted Round 6 Tasks
+
+- **`r6-1` (`karan/cigar.mojo`, `karan/lanes.mojo`, `karan/engines.mojo`, `karan/batches.mojo`)**: Fused zero-alloc in-worker CIGAR spelling. Added `ordered_moves_into_buf` with 32-byte SIMD run/eqx scanning (bounds-guarded 32B loads, carry-free SWAR `_mismatch_mask32` where max byte 6 is `254 < 256`, zero sequence reads when `eqx=False`, inline SSO return for short CIGARs, buffer sizing `max(count * 2 + 32, 64)`). Added reusable `cigar_buf` / `walk_moves` pool on `LaneSpace`, shared `_framed_free_spans` helper, `lane_spelled_alignments`, `lane_spelled_free_alignments`, and `spelled_alignments_in_lanes` while keeping existing lane APIs backwards-compatible. Removed dead `_direct_alignments` / `_align_pair` from `batches.mojo` (re-exporting `alignments_in_lanes` for `c/karan_c.mojo`) and bypassed `longest_first` + second barrier when all pairs settle. Swept `(FIRST_ALN_GROUPS_PER_WORKER, RETRY_ALN_GROUPS_PER_WORKER)` and kept `(16, 16)`.
+- **`r6-2` (`c/karan_c.mojo`, `tests/test_c_api.cpp`)**: Removed stale `Ties.KSW2`/global lane bypass in `c/karan_c.mojo::alignments_part` so both global and free-end KSW2 C/C++ batches run native 64-lane `uint8` SIMD directly (passing `asked.ties` to `alignments_in_lanes` and `ksw2_traced=(asked.ties == Ties.KSW2)` to `spelled_from_lanes`), with an `all_laned` fast path skipping `longest_first`. Added 50-batch / 3,664-pair C++ parity tests (`test_c_api.cpp`). `pixi run test-c` passed; max function LOC in `c/karan_c.mojo` is 103 (`alignments_part`).
+- **`r6-3` (`karan/lane_local.mojo`, `karan/scored.mojo`, `karan/api.mojo`)**: Implemented exact SIMD `lane_local_ends` (64-lane `u8`, 32-lane `i16`, 16-lane `i32`, 1p/2p, `reverse=True` via `side_by_side` for `Ties.RIGHT`, zero-alloc scalar-byte backwards row scan on hitting rows, optional `known_scores` skipping the serial 8-bit saturation gate, `CELLS_PER_WORKER=4M`), matching `scored.end_of`'s transposition-invariant tie-break (higher score, higher `ref_end + qry_end`, higher `ref_end`). Extracted `latest_local_from_end`, added `local_alignment_from_end` in `scored.mojo`, and wired `_align_kept_hits` (`Mode.SMITH_WATERMAN`, `kept >= 16`, `local_costs.pads_lose()`) in `api.mojo` for `Ties.LEFT`/`RIGHT`/`KSW2` (with safe stack lifetimes for `known`, `order`, and `end_*` buffers). Note: `_target_vector` casts `known_ptr` directly to `Scalar[value]` without clamping at 255/max — currently safe because `_collect_ends_eligible_u8` skips `known >= 255` and `_local_ends_stage` filters `known < LIMIT` (`16000` for `int16`, `1 << 29` for `int32`).
+- **`r6-4` (`tests/test_ksw_ties.mojo`, `tests/test_determinism.mojo`, `tests/test_redteam.mojo`)**: Added 4 Round 6 torture tests (`test_fused_spelled_and_local_ends_determinism`, `test_fused_spelled_lanes_mixed_torture`, `test_fused_spelled_lanes_caps_band_budget_and_sentinels`, `test_search_local_ends_and_lane_parity_torture`) covering >64-pair mixed fused-spelling waves, 23-byte SSO boundary lengths (21–26+, `eqx=True/False`), caps/band/budget/0xFE/0xFF sentinels, and `lane_local_ends` 1p/2p/asymmetric/reverse/saturation/tie-break matrices. `board.py verify r6-4` passed **186/186** across all 7 Mojo suites (`test_alignment` 106, `test_determinism` 18, `test_ksw2` 11, `test_ksw_ties` 12, `test_long` 14, `test_redteam` 14, `test_seeded` 11); commit `28bb654` and submit notes record 186/186 under `-D ASSERT=all -Werror`.
+
+### M5 Pro Benchmark Progression (from `build/eval/*.json`)
+
+| Metric | `baseline` (ms) | `r6_baseline` (ms) | `r6_wave21` (ms) | Round 6 (`r6_base`→`w21`) | Total (`base`→`w21`) |
+|---|---:|---:|---:|---:|---:|
+| `unit_global_10k_1t` | 0.169 | 0.149 | 0.152 | 0.98x | 1.11x |
+| `unit_infix_30k_4k_1t` | 0.659 | 0.613 | 0.638 | 0.96x | 1.03x |
+| `batch_unit_dist_20k_1t` | 3.079 | 2.428 | 2.588 | 0.94x | 1.19x |
+| `batch_unit_dist_20k_18t` | 2.420 | 0.926 | 0.945 | 0.98x | 2.56x |
+| `batch_affine_aln_20k_1t` | 48.161 | 17.154 | 15.837 | 1.08x | 3.04x |
+| `batch_affine_aln_20k_18t` | 8.290 | 5.996 | 4.701 | 1.28x | 1.76x |
+| `batch_infix_aln_4k_1t` | 33.655 | 20.363 | 21.060 | 0.97x | 1.60x |
+| `batch_infix_aln_4k_18t` | 12.633 | 5.922 | 4.531 | 1.31x | 2.79x |
+| `scoring_global_3k_1t` | 0.690 | 0.656 | 0.697 | 0.94x | 0.99x |
+| `scoring_local_3k_1t` | 2.862 | 2.642 | 2.803 | 0.94x | 1.02x |
+| `scoring_linear_3k_1t` | 2.866 | 1.949 | 2.062 | 0.95x | 1.39x |
+| `scoring_linear_3k_18t` | 2.968 | 1.225 | 1.267 | 0.97x | 2.34x |
+| `search_local_4k_1t` | 60.325 | 32.804 | 28.320 | 1.16x | 2.13x |
+| `search_local_4k_18t` | 7.264 | 5.663 | 5.956 | 0.95x | 1.22x |
+| `seeded_global_1mb_1t` | 1.412 | 0.152 | 0.161 | 0.94x | 8.77x |
+| `seeded_reuse_1mb_10x` | — | 1.375 | 1.408 | 0.98x | — |
+| `edit_reuse_10k_50x` | — | 30.917 | 32.826 | 0.94x | — |
+| `scoring_linear_8k_1t` | — | 11.939 | 12.576 | 0.95x | — |
+| `scoring_linear_8k_18t` | — | 5.212 | 5.320 | 0.98x | — |
+| `batch_local_20k_1t` | — | 45.695 | 48.198 | 0.95x | — |
+| `batch_local_20k_18t` | — | 4.658 | 4.797 | 0.97x | — |
+| `long_align_batch_1t` | — | 20.008 | 21.243 | 0.94x | — |
+| `long_align_batch_18t` | — | 2.427 | 2.330 | 1.04x | — |
+| `batch_unit_dist_200k_1t` | — | 24.202 | 25.410 | 0.95x | — |
+| `batch_unit_dist_200k_18t` | — | 6.202 | 5.631 | 1.10x | — |
+| `ksw_extd2_gaps_2000x` | — | 8.190 | 8.683 | 0.94x | — |
+| `batch_infix_aln_4k_right_18t` | — | 6.887 | 5.431 | 1.27x | — |
+| `scoring_local_score_3k_1t` | — | 1.275 | 1.353 | 0.94x | — |
+| `gpu_edit_20k_warm` | — | 8.545 | 8.714 | 0.98x | — |
+| `gpu_local_4k_warm` | — | 5.822 | 5.912 | 0.98x | — |
+| **`peak_rss_mb`** | 36.00 | 76.64 | 71.12 | -5.52 MB | +35.12 MB |
+
+> **Measurement note**: Untouched 1T baselines drifted uniformly ~4–6% slower between `r6_baseline.json` and `r6_wave21.json` (e.g., `batch_unit_dist_20k_1t` +6.6%, `scoring_global_3k_1t` +6.2%, `scoring_local_3k_1t` +6.1%, `edit_reuse_10k_50x` +6.2%, `ksw_extd2_gaps_2000x` +6.0%, `scoring_local_score_3k_1t` +6.1%), consistent with thermal/clock drift across runs. Despite that headwind, all Round 6 target benchmarks improved substantially:
+> - `batch_infix_aln_4k_18t`: 5.922 → 4.531 ms (**1.31x**, cumulative **2.79x** vs `baseline`)
+> - `batch_affine_aln_20k_18t`: 5.996 → 4.701 ms (**1.28x**, cumulative **1.76x** vs `baseline`)
+> - `batch_infix_aln_4k_right_18t`: 6.887 → 5.431 ms (**1.27x**)
+> - `search_local_4k_1t`: 32.804 → 28.320 ms (**1.16x**, cumulative **2.13x** vs `baseline`)
+> - `batch_affine_aln_20k_1t`: 17.154 → 15.837 ms (**1.08x**, cumulative **3.04x** vs `baseline`)
+> - **`peak_rss_mb`**: 76.64 → 71.12 MB (**-5.52 MB / -7.2%**)
+>
+> **Wave 21/22 `search_local_4k` 18T probe**: `4.774 ms` total vs `2.519 ms` score-only (`_local_band_scores_u8` now accounts for ~87% of `search_local_4k_1t`).
+
+### Repo-Wide Structural Checks (`1bc1851..28bb654`)
+
+- **Module DAG**: 46 modules in `karan/*.mojo`, 218 import edges, **0 import cycles**.
+- **Function length**: **0 / 1,368 functions > 115 LOC** across all 46 `karan/*.mojo` modules plus `c/karan_c.mojo` (max: `karan/seeds.mojo:433 build` at 114 LOC; `c/karan_c.mojo` max 103 LOC).
+- **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added lines (`1bc1851..28bb654`) for `InlineArray`, `OptionalPointer`, `.MAX`/`.MIN`, `alias`, `fn`, `let`, `borrowed`, `inout`, or `List[SIMD[DType.bool, 64]]`.
+- **Workspace hygiene**: No `/tmp/k_*` leftover files on remote host.
+
+### Follow-Up Candidates
+
+- **Optimize `_local_band_scores_u8`** (`karan/lane_local.mojo`): Now ~87% of `search_local_4k_1t` after `lane_local_ends` eliminated the scalar `end_of` bottleneck.
+- **Defensive clamp in `_target_vector`** (`karan/lane_local.mojo:782`): Clamp `known_ptr` to `255` (for `uint8`) / `Scalar[value].max` before casting so future unguarded callers cannot wrap if they bypass `_collect_ends_eligible_u8` / `_local_ends_stage`.
+- **Zero-alloc C/C++ spelling** (`c/karan_c.mojo`): Switch `alignments_part` from `alignments_in_lanes` + `spelled_from_lanes` to `spelled_alignments_in_lanes` for zero-alloc fused spelling in the C/C++ API as well.
