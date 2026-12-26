@@ -1813,13 +1813,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w28-validation",
       "created_at": "2026-12-26T02:44:50+00:00",
-      "updated_at": "2026-12-26T02:44:50+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-26T02:59:16+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T02:58:01+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10470.403 ] 108 tests run: 108 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9832.223 ] 20 tests run: 20 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 703.141 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 9235.044 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_long  [ 516.932 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 763.166 ] 17 tests run: 17 passed , 0 failed , 0 skipped \nok    test_seeded  [ 21.689 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 37s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added 4 torture tests across tests/test_redteam.mojo, tests/test_alignment.mojo, and tests/test_determinism.mojo covering GCD local-cost scaling (scale 1,2,3,4,6; 1p/2p sym/asym; gcd_scale/scaled edge cases; pre-settled non-double-scaling; divisible/non-divisible known_scores; 254/255/256*g saturation; Int32 overflow guard; 0xFE/0xFF sentinels via text_of; Scoring.dna() batch parity; search gcd=2 1T vs 18T + sentinel refusal), side_by_side SpanTexts broadcast and StringTexts/ByteTexts padded direct (width 8,16,32,64; reverse/pad/sentinels), and SIMD unknown_letters (all 256 bytes, 12 alphabets, lengths 0..33, threads 1/4/18, >4096-pair MT determinism). All 7 suites pass 193/193 with 0 warnings under both standard tests/run.sh strict warnings and -D ASSERT=all -Werror. No production bugs found.",
+      "review_history": [],
+      "submitted_at": "2026-12-26T02:59:16+00:00"
     }
   ]
 }

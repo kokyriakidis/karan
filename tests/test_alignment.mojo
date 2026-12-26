@@ -48,8 +48,8 @@ from karan.gotoh import (
     serial_align,
     vector_sweep_bands,
 )
-from karan.scoring import DNA_ALPHABET, tabulated_end
-from karan.common import Raw, spread, start_threads
+from karan.scoring import DNA_ALPHABET, tabulated_end, unknown_letters
+from karan.common import Raw, UNKNOWN_SYMBOL, code_table, spread, start_threads
 from karan.vector_score import reach_back
 from karan.cigar import cigar_runs, reversed_text as cigar_reversed_text, runs_of
 from karan.engines import alignment_in_lanes
@@ -5106,6 +5106,98 @@ def test_scoring_fused_lane_spelling_parity() raises:
                 _ = alignments(bad_refs, bad_qs, scoring, Mode.GLOBAL, eqx=eqx_flag, placement=Placement.on_cpu(4))
             with assert_raises():
                 _ = align(bad_refs[4], bad_qs[4], scoring, Mode.GLOBAL, eqx=eqx_flag)
+
+
+def _naive_has_unknown(text: String, codes: Array[UInt8, 256]) -> Bool:
+    for b in text.as_bytes():
+        if codes[Int(b)] == UNKNOWN_SYMBOL:
+            return True
+    return False
+
+
+def test_unknown_letters_simd_torture() raises:
+    """Compares `unknown_letters` directly against naive `code_table` lookup across all 256 byte
+    values (`0x00..0xFF`), all `_AlphabetFilter` modes (EMPTY, RAW_4, FOLDED_4, TABLE), lengths
+    `0, 1, 7, 15, 16, 17, 31, 32, 33`, and `threads = 1, 4, 18`."""
+    var alphabets: List[String] = [
+        "",
+        "A",
+        "AC",
+        "ACGT",
+        "ACac",
+        "0123",
+        "Aa",
+        "ACGacg",
+        "ACGTacgt",
+        "ACGTN",
+        "ACGTacg",
+        "ACDEFGHIKLMNPQRSTVWY",
+    ]
+    var lengths: List[Int] = [0, 1, 7, 15, 16, 17, 31, 32, 33]
+    var threads_list: List[Int] = [1, 4, 18]
+
+    for a_idx in range(len(alphabets)):
+        var ab = alphabets[a_idx]
+        var codes = code_table(ab)
+        var ab_bytes = ab.as_bytes()
+        var has_ab = len(ab_bytes) > 0
+
+        # Empty batch check.
+        for t in threads_list:
+            var empty_got = unknown_letters(List[String](), List[String](), ab, t)
+            assert_equal(len(empty_got), 0, String("empty batch ab=", ab, " t=", t))
+
+        var firsts = List[String]()
+        var seconds = List[String]()
+        var want = List[Bool]()
+
+        for l_idx in range(len(lengths)):
+            var n = lengths[l_idx]
+            if n == 0:
+                firsts.append("")
+                seconds.append("")
+                want.append(False)
+                continue
+
+            var valid_buf = List[UInt8](capacity=n)
+            for p in range(n):
+                if has_ab:
+                    valid_buf.append(ab_bytes[p % len(ab_bytes)])
+                else:
+                    valid_buf.append(UInt8(ord("A")))
+            var valid_str = text_of(Span(valid_buf))
+
+            # Pure valid pair (or all-'A' for empty alphabet).
+            firsts.append(valid_str)
+            seconds.append(valid_str)
+            want.append(_naive_has_unknown(valid_str, codes))
+
+            # Sweep every byte value `0x00..0xFF` at start, middle, and end in both `firsts` and `seconds`.
+            var positions: List[Int] = [0, n // 2, n - 1]
+            for pos_i in range(len(positions)):
+                var pos = positions[pos_i]
+                if pos_i > 0 and pos == positions[pos_i - 1]:
+                    continue
+                if pos_i == 2 and pos == positions[0]:
+                    continue
+                for b in range(256):
+                    var probe = valid_buf.copy()
+                    probe[pos] = UInt8(b)
+                    var probe_str = text_of(Span(probe))
+                    var expected = _naive_has_unknown(probe_str, codes) or _naive_has_unknown(valid_str, codes)
+                    firsts.append(probe_str)
+                    seconds.append(valid_str)
+                    want.append(expected)
+                    firsts.append(valid_str)
+                    seconds.append(probe_str)
+                    want.append(expected)
+
+        for t in threads_list:
+            var got = unknown_letters(firsts, seconds, ab, t)
+            assert_equal(len(got), len(want), String("len ab=", ab, " t=", t))
+            for i in range(len(want)):
+                if got[i] != want[i]:
+                    assert_equal(got[i], want[i], String("unknown_letters ab=", ab, " t=", t, " i=", i))
 
 
 def main() raises:

@@ -40,7 +40,8 @@ from karan import (
     scores,
     search,
 )
-from karan.common import DeviceScope, SubstitutionDType, SymbolDType
+from karan.common import DeviceScope, SubstitutionDType, SymbolDType, UNKNOWN_SYMBOL, code_table
+from karan.scoring import unknown_letters
 from karan.device_edit import device_edit_distances
 from karan.gotoh import AffineGapCosts, Rectangle, RowPath, linear_path
 from max.gpu.host import DeviceContext
@@ -1646,6 +1647,82 @@ def test_scoring_fused_lane_spelling_determinism() raises:
     for t in [1, 4, 18]:
         with assert_raises():
             _ = alignments(bad_refs, bad_qs, s2, Mode.GLOBAL, eqx=True, placement=Placement.on_cpu(t))
+
+
+def test_unknown_letters_multithread_determinism() raises:
+    """Determinism across `threads = 1, 4, 18` for SIMD `unknown_letters` on >4096 pairs so
+    `spread()` dispatches multiple workers, covering all 256 bytes and all filter modes."""
+    var alphabets: List[String] = [
+        "",
+        "A",
+        "AC",
+        "ACGT",
+        "ACac",
+        "0123",
+        "Aa",
+        "ACGacg",
+        "ACGTacgt",
+        "ACGTN",
+        "ACGTacg",
+        "ACDEFGHIKLMNPQRSTVWY",
+    ]
+    var lengths: List[Int] = [0, 1, 7, 15, 16, 17, 31, 32, 33]
+    var pairs = 8256  # > 2 * 4096 to exercise multi-worker spread().
+    var state: UInt64 = 0x517CC1B727220A95
+
+    for a_idx in range(len(alphabets)):
+        var ab = alphabets[a_idx]
+        var codes = code_table(ab)
+        var ab_bytes = ab.as_bytes()
+        var has_ab = len(ab_bytes) > 0
+        var firsts = List[String](capacity=pairs)
+        var seconds = List[String](capacity=pairs)
+        var want = List[Bool](capacity=pairs)
+
+        for i in range(pairs):
+            var l1 = lengths[i % len(lengths)]
+            var l2 = lengths[(i * 5 + 3) % len(lengths)]
+            var b1 = List[UInt8](capacity=l1)
+            var b2 = List[UInt8](capacity=l2)
+            for p in range(l1):
+                if has_ab:
+                    b1.append(ab_bytes[(i + p) % len(ab_bytes)])
+                else:
+                    b1.append(UInt8(ord("A")))
+            for p in range(l2):
+                if has_ab:
+                    b2.append(ab_bytes[(i * 3 + p) % len(ab_bytes)])
+                else:
+                    b2.append(UInt8(ord("C")))
+            # Inject every byte value `0x00..0xFF` across both operands and start/mid/end positions.
+            var bad = False
+            if i % 3 == 0 and l1 > 0:
+                var pos = (i // 3) % l1
+                var byte_val = UInt8((Int(lcg_next(state) >> 40)) & 0xFF) if i >= 512 else UInt8(i % 256)
+                b1[pos] = byte_val
+            elif i % 3 == 1 and l2 > 0:
+                var pos = (i // 3) % l2
+                var byte_val = UInt8((Int(lcg_next(state) >> 40)) & 0xFF) if i >= 512 else UInt8(i % 256)
+                b2[pos] = byte_val
+            for byte in b1:
+                if codes[Int(byte)] == UNKNOWN_SYMBOL:
+                    bad = True
+            for byte in b2:
+                if codes[Int(byte)] == UNKNOWN_SYMBOL:
+                    bad = True
+            firsts.append(text_of(Span(b1)))
+            seconds.append(text_of(Span(b2)))
+            want.append(bad)
+
+        var base = unknown_letters(firsts, seconds, ab, 1)
+        assert_equal(len(base), pairs, String("unknown_det len ab=", ab))
+        for i in range(pairs):
+            assert_equal(base[i], want[i], String("unknown_det oracle ab=", ab, " i=", i))
+        for t in [4, 18]:
+            var got = unknown_letters(firsts, seconds, ab, t)
+            assert_equal(len(got), pairs, String("unknown_det len ab=", ab, " t=", t))
+            for i in range(pairs):
+                assert_equal(got[i], base[i], String("unknown_det ab=", ab, " t=", t, " i=", i))
 
 
 # endregion Determinism Tests

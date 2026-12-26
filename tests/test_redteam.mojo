@@ -35,7 +35,7 @@ from karan.engines import spelled_from_lanes
 from karan.cigar import reversed_list
 from karan.lane_local import LocalCosts, _target_vector, lane_local_ends, lane_local_scores, local_width
 from karan.scored import end_of
-from karan.lanes import ByteTexts, StringTexts
+from karan.lanes import BLOCK, ByteTexts, SpanTexts, StringTexts, side_by_side
 from karan.errors import AlignmentError
 from karan.penalties import ALIGNED, penalties_of
 from karan.search_space import SearchSpace
@@ -2700,6 +2700,568 @@ def test_skewed_u8_swipe_and_target_clamp_torture() raises:
                 4,
                 String("ends_k256_rev=", rev, "_known=", pass_known),
             )
+
+
+def _assert_local_costs_eq(got: LocalCosts, want: LocalCosts, label: String) raises:
+    assert_equal(got.hit, want.hit, String(label, " hit"))
+    assert_equal(got.mismatch, want.mismatch, String(label, " mismatch"))
+    assert_equal(got.deletion_open, want.deletion_open, String(label, " deletion_open"))
+    assert_equal(got.deletion_extend, want.deletion_extend, String(label, " deletion_extend"))
+    assert_equal(got.insertion_open, want.insertion_open, String(label, " insertion_open"))
+    assert_equal(got.insertion_extend, want.insertion_extend, String(label, " insertion_extend"))
+    assert_equal(got.pieces, want.pieces, String(label, " pieces"))
+    assert_equal(got.deletion_open2, want.deletion_open2, String(label, " deletion_open2"))
+    assert_equal(got.deletion_extend2, want.deletion_extend2, String(label, " deletion_extend2"))
+    assert_equal(got.insertion_open2, want.insertion_open2, String(label, " insertion_open2"))
+    assert_equal(got.insertion_extend2, want.insertion_extend2, String(label, " insertion_extend2"))
+
+
+def _make_gcd_pair(scale: Int, kind: Int, index: Int) raises -> Tuple[List[UInt8], List[UInt8], Bool]:
+    """Builds `(ref, qry, has_sentinel)` exercising zero, exact 254/255/256*g boundaries, and general DNA."""
+    if index == 0:
+        return (_repeat_byte(UInt8(ord("A")), 254), _repeat_byte(UInt8(ord("A")), 254), False)
+    if index == 1:
+        return (_repeat_byte(UInt8(ord("A")), 255), _repeat_byte(UInt8(ord("A")), 255), False)
+    if index == 2:
+        return (_repeat_byte(UInt8(ord("A")), 256), _repeat_byte(UInt8(ord("A")), 256), False)
+    if index == 3:
+        var r = _pseudo_dna(24, UInt64(90000 + scale * 100 + kind))
+        var q = _pseudo_dna(24, UInt64(91000 + scale * 100 + kind))
+        r[0] = FIRST_SENTINEL
+        assert_equal(text_of(Span(r)).byte_length(), 24, "text_of FIRST_SENTINEL")
+        return (r^, q^, True)
+    if index == 4:
+        var r = _pseudo_dna(24, UInt64(92000 + scale * 100 + kind))
+        var q = _pseudo_dna(24, UInt64(93000 + scale * 100 + kind))
+        q[23] = SECOND_SENTINEL
+        assert_equal(text_of(Span(q)).byte_length(), 24, "text_of SECOND_SENTINEL")
+        return (r^, q^, True)
+    if index == 5:
+        return (_repeat_byte(UInt8(ord("N")), 12), _repeat_byte(UInt8(ord("C")), 12), False)
+    if index == 6:
+        return (List[UInt8](), _pseudo_dna(10, UInt64(94000 + index)), False)
+    var rlen = 8 + (index * 7) % 45
+    var qlen = 6 + (index * 11) % 43
+    var r = _pseudo_dna(rlen, UInt64(95000 + scale * 1000 + kind * 100 + index))
+    var q: List[UInt8]
+    if index % 3 == 0:
+        q = _mutated_bytes(r, UInt64(96000 + scale * 1000 + kind * 100 + index), sub_pct=18, indel_pct=12)
+        while len(q) > qlen:
+            _ = q.pop()
+        while len(q) < qlen:
+            q.append(UInt8(ord("G")) if len(q) % 2 == 0 else UInt8(ord("C")))
+    else:
+        q = _pseudo_dna(qlen, UInt64(97000 + scale * 1000 + kind * 100 + index))
+    return (r^, q^, False)
+
+
+def test_gcd_local_cost_normalization_torture() raises:
+    """Torture tests `LocalCosts.gcd_scale`/`scaled`, scaled `lane_local_scores`/`lane_local_ends`,
+    pre-settled non-double-scaling, odd `known_scores` fallback, `254/255/256*g` saturation boundaries,
+    `Int32` overflow guard, `0xFE`/`0xFF` sentinels, `Scoring.dna()` batch parity, and `search` 1T vs 18T."""
+    # 1. `gcd_scale()` and `scaled()` edge cases.
+    var all_zero = LocalCosts(0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)
+    assert_equal(all_zero.gcd_scale(), 1, "all_zero gcd_scale")
+    _assert_local_costs_eq(all_zero.scaled(1), all_zero, "all_zero scaled(1)")
+
+    var zero_hit = LocalCosts(0, -4, -6, -2, -6, -2, 1, 0, 0, 0, 0)
+    assert_equal(zero_hit.gcd_scale(), 2, "zero_hit gcd_scale")
+    _assert_local_costs_eq(
+        zero_hit.scaled(2),
+        LocalCosts(0, -2, -3, -1, -3, -1, 1, 0, 0, 0, 0),
+        "zero_hit scaled(2)",
+    )
+
+    # `pieces == 1` must ignore odd piece-2 fields in `gcd_scale()`, while `scaled` preserves `pieces == 1`.
+    var p1_dirty = LocalCosts(6, -12, -18, -6, -18, -6, 1, -3, -1, -5, -7)
+    assert_equal(p1_dirty.gcd_scale(), 6, "pieces==1 ignores piece-2")
+    _assert_local_costs_eq(
+        p1_dirty.scaled(6),
+        LocalCosts(1, -2, -3, -1, -3, -1, 1, -1, -1, -1, -2),
+        "pieces==1 scaled(6)",
+    )
+
+    # `pieces == 2` mixed parity.
+    var p2_gcd2 = LocalCosts(6, -12, -18, -6, -18, -6, 2, -12, -4, -18, -6)
+    assert_equal(p2_gcd2.gcd_scale(), 2, "pieces==2 mixed parity gcd=2")
+    _assert_local_costs_eq(
+        p2_gcd2.scaled(2),
+        LocalCosts(3, -6, -9, -3, -9, -3, 2, -6, -2, -9, -3),
+        "pieces==2 scaled(2)",
+    )
+    var p2_gcd1 = LocalCosts(6, -12, -18, -6, -18, -6, 2, -12, -5, -18, -6)
+    assert_equal(p2_gcd1.gcd_scale(), 1, "pieces==2 coprime piece-2 gcd=1")
+
+    # 2. `lane_local_scores` and `lane_local_ends` across scale = 1, 2, 3, 4, 6 and 4 cost shapes.
+    var scales: List[Int] = [1, 2, 3, 4, 6]
+    var shape_names: List[String] = ["1p_sym", "1p_asym", "2p_sym", "2p_asym"]
+    for g in scales:
+        var cost_list = List[Costs]()
+        cost_list.append(Costs.affine(2 * g, g, g))
+        cost_list.append(Costs.affine(2 * g, g, g).with_deletions(2 * g, g))
+        cost_list.append(Costs.two_piece(2 * g, g, g, 4 * g, g))
+        cost_list.append(Costs.two_piece(2 * g, g, g, 4 * g, g).with_deletions(2 * g, g, 5 * g, g))
+        for k_idx in range(len(cost_list)):
+            var c = cost_list[k_idx]
+            var lc = LocalCosts.of(c, g)
+            assert_equal(lc.gcd_scale(), g, String("expected gcd=", g, " ", shape_names[k_idx]))
+
+            var n = 20
+            var refs = List[List[UInt8]](capacity=n)
+            var qs = List[List[UInt8]](capacity=n)
+            var is_sent = List[Bool](capacity=n)
+            for i in range(n):
+                var item = _make_gcd_pair(g, k_idx, i)
+                refs.append(item[0].copy())
+                qs.append(item[1].copy())
+                is_sent.append(item[2])
+            var rp = _pack_byte_texts(refs)
+            var qp = _pack_byte_texts(qs)
+            var r_texts = ByteTexts(
+                rp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+                rp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+            )
+            var q_texts = ByteTexts(
+                qp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+                qp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+            )
+
+            # 2a. `lane_local_scores` with pair 7 pre-settled to odd score 777 (must NOT be double-scaled).
+            var s_out = List[Int32](length=n, fill=-1)
+            var done = List[Bool](length=n, fill=False)
+            done[7] = True
+            s_out[7] = Int32(777)
+            var sn = lane_local_scores(
+                n,
+                r_texts,
+                q_texts,
+                lc,
+                (FIRST_SENTINEL, SECOND_SENTINEL),
+                2,
+                s_out.unsafe_ptr(),
+                done.unsafe_ptr(),
+            )
+            var want_newly = 0
+            for i in range(n):
+                var lbl = String("gcd_scores g=", g, " ", shape_names[k_idx], " i=", i)
+                if i == 7:
+                    assert_true(done[i], String(lbl, " presettled stays True"))
+                    assert_equal(Int(s_out[i]), 777, String(lbl, " presettled not double-scaled"))
+                elif is_sent[i]:
+                    assert_true(not done[i], String(lbl, " sentinel unsettled"))
+                    assert_equal(Int(s_out[i]), -1, String(lbl, " sentinel score untouched"))
+                else:
+                    want_newly += 1
+                    assert_true(done[i], String(lbl, " clean settled"))
+                    var want = end_of(Span(refs[i]), Span(qs[i]), c, g)[0]
+                    assert_equal(Int(s_out[i]), want, String(lbl, " exact score"))
+                    if i == 0:
+                        assert_equal(want, 254 * g, String(lbl, " boundary 254*g"))
+                    elif i == 1:
+                        assert_equal(want, 255 * g, String(lbl, " boundary 255*g"))
+                    elif i == 2:
+                        assert_equal(want, 256 * g, String(lbl, " boundary 256*g"))
+            assert_equal(sn, want_newly, String("gcd_scores count g=", g, " ", shape_names[k_idx]))
+
+            # 2b. `lane_local_ends` (forward & reverse) with:
+            #   - `known_mode = 0`: no `known_scores`
+            #   - `known_mode = 1`: divisible `known_scores` on unsettled, odd 777 on pre-settled pair 7
+            #   - `known_mode = 2`: non-divisible `known_scores` on unsettled pair 8 (forces scale=1 fallback)
+            for rev in [False, True]:
+                var exact_known = List[Int32](length=n, fill=0)
+                var exact_re = List[Int32](length=n, fill=0)
+                var exact_qe = List[Int32](length=n, fill=0)
+                for i in range(n):
+                    if not is_sent[i]:
+                        var w: Tuple[Int, Int, Int, Bool]
+                        if rev:
+                            var rr = reversed_list(Span(refs[i]))
+                            var qq = reversed_list(Span(qs[i]))
+                            w = end_of(Span(rr), Span(qq), c, g)
+                        else:
+                            w = end_of(Span(refs[i]), Span(qs[i]), c, g)
+                        exact_known[i] = Int32(w[0])
+                        exact_re[i] = Int32(w[1])
+                        exact_qe[i] = Int32(w[2])
+                exact_known[7] = Int32(777)  # odd known score on pre-settled pair
+
+                var known_modes = 3 if g > 1 else 2
+                for km in range(known_modes):
+                    var es = List[Int32](length=n, fill=-1)
+                    var ere = List[Int32](length=n, fill=-1)
+                    var eqe = List[Int32](length=n, fill=-1)
+                    var edone = List[Bool](length=n, fill=False)
+                    edone[7] = True
+                    es[7] = Int32(333)
+                    ere[7] = Int32(11)
+                    eqe[7] = Int32(22)
+                    var kvec = exact_known.copy()
+                    if km == 2:
+                        # Make an unsettled pair carry a non-divisible known_score so `_try_scale_known_scores`
+                        # returns False and `lane_local_ends` falls back cleanly to `scale = 1`.
+                        kvec[8] = Int32(Int(exact_known[8]) + 1)
+                    var kptr = kvec.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+                    var en = lane_local_ends(
+                        n,
+                        r_texts,
+                        q_texts,
+                        lc,
+                        (FIRST_SENTINEL, SECOND_SENTINEL),
+                        2,
+                        es.unsafe_ptr(),
+                        ere.unsafe_ptr(),
+                        eqe.unsafe_ptr(),
+                        edone.unsafe_ptr(),
+                        rev,
+                        Optional[Pointer[Int32, ImmUntrackedOrigin]](kptr) if km > 0 else None,
+                    )
+                    var want_en = 0
+                    for i in range(n):
+                        var lbl = String("gcd_ends g=", g, " ", shape_names[k_idx], " rev=", rev, " km=", km, " i=", i)
+                        if i == 7:
+                            assert_true(edone[i], String(lbl, " presettled stays True"))
+                            assert_equal(Int(es[i]), 333, String(lbl, " presettled score untouched"))
+                            assert_equal(Int(ere[i]), 11, String(lbl, " presettled ref_end untouched"))
+                            assert_equal(Int(eqe[i]), 22, String(lbl, " presettled qry_end untouched"))
+                        elif is_sent[i]:
+                            assert_true(not edone[i], String(lbl, " sentinel unsettled"))
+                            assert_equal(Int(es[i]), -1, String(lbl, " sentinel score untouched"))
+                        elif km == 2 and i == 8:
+                            # Wrong known_score is above optimum; just verify it did not crash or disturb neighbors.
+                            if edone[i]:
+                                want_en += 1
+                        else:
+                            want_en += 1
+                            assert_true(edone[i], String(lbl, " clean settled"))
+                            assert_equal(Int(es[i]), Int(exact_known[i]), String(lbl, " score"))
+                            assert_equal(Int(ere[i]), Int(exact_re[i]), String(lbl, " ref_end"))
+                            assert_equal(Int(eqe[i]), Int(exact_qe[i]), String(lbl, " qry_end"))
+                    assert_equal(en, want_en, String("gcd_ends count g=", g, " ", shape_names[k_idx], " km=", km))
+                    _ = kvec[0]
+            _ = rp[0][0]
+            _ = rp[1][0]
+            _ = qp[0][0]
+            _ = qp[1][0]
+
+    # 3. Int32 overflow guard: `scale = 1_000_000_000` (0 matches -> 0, 2 matches -> 2e9, 5 matches -> unsettled).
+    var ov_costs = LocalCosts.symmetric(1_000_000_000, -2_000_000_000, -2_000_000_000, -1_000_000_000)
+    assert_equal(ov_costs.gcd_scale(), 1_000_000_000, "overflow gcd_scale")
+    var ov_refs: List[String] = ["CCCC", "AA", "AAAAA", "AAA"]
+    var ov_qs: List[String] = ["GGGG", "AA", "AAAAA", "AAA"]
+    var ov_s = List[Int32](length=4, fill=-1)
+    var ov_done = List[Bool](length=4, fill=False)
+    var ov_n = lane_local_scores(
+        4,
+        StringTexts.of(ov_refs),
+        StringTexts.of(ov_qs),
+        ov_costs,
+        (FIRST_SENTINEL, SECOND_SENTINEL),
+        1,
+        ov_s.unsafe_ptr(),
+        ov_done.unsafe_ptr(),
+    )
+    assert_equal(ov_n, 2, "overflow lane_local_scores settled count")
+    assert_true(ov_done[0] and Int(ov_s[0]) == 0, "overflow 0 matches settles to 0")
+    assert_true(ov_done[1] and Int(ov_s[1]) == 2_000_000_000, "overflow 2 matches settles to 2e9")
+    assert_true(not ov_done[2], "overflow 5 matches unsettled")
+    assert_true(not ov_done[3], "overflow 3 matches unsettled")
+
+    var ov_es = List[Int32](length=4, fill=-1)
+    var ov_ere = List[Int32](length=4, fill=-1)
+    var ov_eqe = List[Int32](length=4, fill=-1)
+    var ov_edone = List[Bool](length=4, fill=False)
+    var ov_en = lane_local_ends(
+        4,
+        StringTexts.of(ov_refs),
+        StringTexts.of(ov_qs),
+        ov_costs,
+        (FIRST_SENTINEL, SECOND_SENTINEL),
+        1,
+        ov_es.unsafe_ptr(),
+        ov_ere.unsafe_ptr(),
+        ov_eqe.unsafe_ptr(),
+        ov_edone.unsafe_ptr(),
+    )
+    assert_equal(ov_en, 2, "overflow lane_local_ends settled count")
+    assert_true(ov_edone[0] and Int(ov_es[0]) == 0, "overflow ends 0 matches")
+    assert_true(ov_edone[1] and Int(ov_es[1]) == 2_000_000_000, "overflow ends 2 matches")
+    assert_equal(Int(ov_ere[1]), 2, "overflow ends 2 matches ref_end")
+    assert_equal(Int(ov_eqe[1]), 2, "overflow ends 2 matches qry_end")
+    assert_true(not ov_edone[2], "overflow ends 5 matches unsettled")
+    assert_true(not ov_edone[3], "overflow ends 3 matches unsettled")
+    _ = ov_refs[0]
+    _ = ov_qs[0]
+
+    # 4. Batched `scores(..., Scoring.dna(), Mode.local())` parity vs single-pair `score` (exact gcd=2 path).
+    var dna = Scoring.dna()
+    var b_refs = List[String](capacity=140)
+    var b_qs = List[String](capacity=140)
+    var exact_lens: List[Int] = [0, 1, 126, 127, 128, 253, 254, 255, 256, 300]
+    for l in exact_lens:
+        var s = "A" * l
+        b_refs.append(s)
+        b_qs.append(s)
+    for i in range(130):
+        var rl = 10 + (i * 13) % 280
+        var ql = 10 + (i * 17) % 280
+        var r = _pseudo_dna(rl, UInt64(110000 + i))
+        var q: List[UInt8]
+        if i % 3 == 0:
+            q = _mutated_bytes(r, UInt64(111000 + i), sub_pct=8, indel_pct=4)
+            while len(q) > ql:
+                _ = q.pop()
+        else:
+            q = _pseudo_dna(ql, UInt64(112000 + i))
+        b_refs.append(text_of(Span(r)))
+        b_qs.append(text_of(Span(q)))
+    var b_got = scores(b_refs, b_qs, dna, Mode.local(), placement=Placement.on_cpu(4))
+    assert_equal(len(b_got), len(b_refs), "Scoring.dna batch length")
+    for i in range(len(b_refs)):
+        var want = score(b_refs[i], b_qs[i], dna, Mode.local())
+        assert_equal(b_got[i], want, String("Scoring.dna local parity i=", i))
+
+    # 5. `search(..., Mode.local(2), ...)` 1T vs 18T parity with gcd=2 affine costs across 254*2=508 boundary.
+    var db = List[String](capacity=260)
+    var q_seed = _pseudo_dna(260, UInt64(120000))
+    var query = text_of(Span(q_seed))
+    for i in range(256):
+        if i < 4:
+            db.append(String(query[byte = 0 : 253 + i]))
+        elif i == 4 or i == 5:
+            db.append(text_of(Span(_pseudo_dna(120 + i * 7, UInt64(120500 + i)))))
+        elif i % 2 == 0:
+            db.append(text_of(Span(_pseudo_dna(180 + (i % 60), UInt64(121000 + i)))))
+        else:
+            var m = _mutated_bytes(q_seed, UInt64(122000 + i), sub_pct=6, indel_pct=2)
+            db.append(text_of(Span(m)))
+    for c_idx in range(2):
+        var sc_costs = Costs.affine(4, 4, 2) if c_idx == 0 else Costs.affine(4, 6, 2)
+        var base_h = search(db, query, sc_costs, Mode.local(2), threads=1)
+        var got_h = search(db, query, sc_costs, Mode.local(2), threads=18)
+        assert_equal(len(got_h), len(base_h), String("search gcd=2 len c=", c_idx))
+        for i in range(len(base_h)):
+            assert_equal(got_h[i].index, base_h[i].index, String("search gcd=2 index c=", c_idx, " i=", i))
+            assert_equal(got_h[i].score, base_h[i].score, String("search gcd=2 score c=", c_idx, " i=", i))
+        var base_a = search(db, query, sc_costs, Mode.local(2), best=16, aligned=True, threads=1)
+        var got_a = search(db, query, sc_costs, Mode.local(2), best=16, aligned=True, threads=18)
+        assert_equal(len(got_a), len(base_a), String("search gcd=2 aligned len c=", c_idx))
+        for i in range(len(base_a)):
+            assert_equal(got_a[i].index, base_a[i].index, String("search gcd=2 aln index c=", c_idx, " i=", i))
+            assert_equal(got_a[i].score, base_a[i].score, String("search gcd=2 aln score c=", c_idx, " i=", i))
+            assert_equal(
+                got_a[i].alignment.value().cigar,
+                base_a[i].alignment.value().cigar,
+                String("search gcd=2 aln cigar c=", c_idx, " i=", i),
+            )
+        # Sentinels in a gcd=2 local search must raise UNKNOWN_SYMBOL consistently on 1T and 18T.
+        for sv in [FIRST_SENTINEL, SECOND_SENTINEL]:
+            var db_sent = db.copy()
+            var poisoned = q_seed.copy()
+            poisoned[10] = sv
+            db_sent[4] = text_of(Span(poisoned))
+            for t in [1, 18]:
+                var caught = False
+                var kind = ErrorKind.INVALID_ARGUMENT
+                try:
+                    _ = search(db_sent, query, sc_costs, Mode.local(2), threads=t)
+                except e:
+                    caught = True
+                    kind = e.kind
+                _assert_unknown_symbol(caught, kind, String("search gcd=2 sentinel c=", c_idx, " sv=", sv, " t=", t))
+
+
+def _check_side_by_side_broadcast_width[width: Int]() raises:
+    var counts: List[Int] = [0, 1, 7, 8, 9, 16, 17, 33]
+    var group_sizes: List[Int] = [0, 1, width // 2, width - 1, width]
+    var pads: List[Int] = [-1, 0x5A, Int(FIRST_SENTINEL), Int(SECOND_SENTINEL)]
+    var staging = List[UInt8]()
+
+    for count in counts:
+        var stride = ((max(count, 1) + BLOCK - 1) // BLOCK) * BLOCK
+        for sent_mode in range(3):
+            var raw = List[UInt8](capacity=count)
+            for p in range(count):
+                raw.append(UInt8(0x20 + ((p * 37 + count * 13) % 90)))
+            var expected_sent = False
+            if count > 0 and sent_mode == 1:
+                raw[0] = FIRST_SENTINEL
+                expected_sent = True
+            elif count > 0 and sent_mode == 2:
+                raw[count - 1] = SECOND_SENTINEL
+                expected_sent = True
+            var texts = SpanTexts.of(Span(raw))
+
+            for m_count in group_sizes:
+                var members = List[Int](capacity=m_count)
+                for m in range(m_count):
+                    members.append(m)
+                for rev in [False, True]:
+                    for pad in pads:
+                        var buf = List[UInt8](length=stride * width, fill=UInt8(0xA5))
+                        var got_sent = side_by_side[SpanTexts, width](
+                            texts, members, count, staging, buf.unsafe_ptr(), rev, pad
+                        )
+                        var want_sent = expected_sent and m_count > 0
+                        var lbl = String(
+                            "bcast w=",
+                            width,
+                            " count=",
+                            count,
+                            " m=",
+                            m_count,
+                            " rev=",
+                            rev,
+                            " pad=",
+                            pad,
+                            " sm=",
+                            sent_mode,
+                        )
+                        assert_equal(got_sent, want_sent, String(lbl, " sentinel"))
+                        if m_count == 0:
+                            continue
+                        if pad >= 0:
+                            var fill = UInt8(pad)
+                            for p in range(stride):
+                                for lane in range(width):
+                                    var want: UInt8
+                                    if lane < m_count and p < count:
+                                        want = raw[count - 1 - p] if rev else raw[p]
+                                    else:
+                                        want = fill
+                                    assert_equal(
+                                        Int(buf[p * width + lane]),
+                                        Int(want),
+                                        String(lbl, " p=", p, " lane=", lane),
+                                    )
+                        else:
+                            for p in range(count):
+                                var want = raw[count - 1 - p] if rev else raw[p]
+                                for lane in range(m_count):
+                                    assert_equal(
+                                        Int(buf[p * width + lane]),
+                                        Int(want),
+                                        String(lbl, " p=", p, " lane=", lane),
+                                    )
+            _ = raw
+
+
+def _make_padded_case(
+    width: Int, min_len: Int, all_equal: Bool, sent_where: Int, seed: Int
+) -> Tuple[List[List[UInt8]], Int, Bool]:
+    var seqs = List[List[UInt8]](capacity=width)
+    var max_len = 0
+    var has_sent = False
+    for lane in range(width):
+        var l: Int
+        if all_equal:
+            l = min_len
+        elif lane == 0:
+            l = min_len
+        else:
+            var extra_opts: List[Int] = [0, 1, 7, 8, 9, 15, 20]
+            l = min_len + extra_opts[(lane + seed) % len(extra_opts)]
+        if l > max_len:
+            max_len = l
+        var s = List[UInt8](capacity=l)
+        for p in range(l):
+            s.append(UInt8(0x21 + ((p * 29 + lane * 17 + seed * 7) % 85)))
+        if sent_where == 1 and lane == width - 1 and min_len > 0:
+            s[0] = FIRST_SENTINEL
+            has_sent = True
+        elif sent_where == 2 and not all_equal and lane == 1 and l > min_len:
+            s[l - 1] = SECOND_SENTINEL
+            has_sent = True
+        elif sent_where == 3 and lane == 0 and l > 0:
+            s[l - 1] = SECOND_SENTINEL
+            has_sent = True
+        seqs.append(s^)
+    return (seqs^, max_len, has_sent)
+
+
+def _check_side_by_side_padded_direct_width[width: Int]() raises:
+    var min_lens: List[Int] = [0, 7, 8, 9, 16, 17]
+    var pads: List[Int] = [0x5A, Int(FIRST_SENTINEL), Int(SECOND_SENTINEL)]
+    var members = List[Int](capacity=width)
+    for m in range(width):
+        members.append(m)
+    var staging = List[UInt8]()
+
+    for min_len in min_lens:
+        for all_equal in [False, True]:
+            for sent_where in range(4):
+                var item = _make_padded_case(width, min_len, all_equal, sent_where, min_len * 3 + width)
+                var seqs = item[0].copy()
+                var max_len = item[1]
+                var want_sent = item[2]
+                var stride = ((max(max_len, 1) + BLOCK - 1) // BLOCK) * BLOCK
+
+                var str_seqs = List[String](capacity=width)
+                for i in range(width):
+                    str_seqs.append(text_of(Span(seqs[i])))
+                var packed = _pack_byte_texts(seqs)
+
+                for pad in pads:
+                    var fill = UInt8(pad)
+                    var lbl = String(
+                        "pad_direct w=",
+                        width,
+                        " min=",
+                        min_len,
+                        " eq=",
+                        all_equal,
+                        " sw=",
+                        sent_where,
+                        " pad=",
+                        pad,
+                    )
+
+                    # StringTexts padded direct.
+                    var s_buf = List[UInt8](length=stride * width, fill=UInt8(0xA5))
+                    var s_sent = side_by_side[StringTexts, width](
+                        StringTexts.of(str_seqs), members, max_len, staging, s_buf.unsafe_ptr(), False, pad
+                    )
+                    assert_equal(s_sent, want_sent, String(lbl, " StringTexts sentinel"))
+
+                    # ByteTexts padded direct.
+                    var b_buf = List[UInt8](length=stride * width, fill=UInt8(0xA5))
+                    var b_texts = ByteTexts(
+                        packed[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+                        packed[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+                    )
+                    var b_sent = side_by_side[ByteTexts, width](
+                        b_texts, members, max_len, staging, b_buf.unsafe_ptr(), False, pad
+                    )
+                    assert_equal(b_sent, want_sent, String(lbl, " ByteTexts sentinel"))
+
+                    for p in range(stride):
+                        for lane in range(width):
+                            var want = seqs[lane][p] if p < len(seqs[lane]) else fill
+                            assert_equal(
+                                Int(s_buf[p * width + lane]),
+                                Int(want),
+                                String(lbl, " StringTexts p=", p, " lane=", lane),
+                            )
+                            assert_equal(
+                                Int(b_buf[p * width + lane]),
+                                Int(want),
+                                String(lbl, " ByteTexts p=", p, " lane=", lane),
+                            )
+                _ = str_seqs[0]
+                _ = packed[0]
+                _ = packed[1]
+
+
+def test_side_by_side_broadcast_and_padded_direct_torture() raises:
+    """Torture tests `side_by_side` `SpanTexts` broadcast and `StringTexts`/`ByteTexts` padded direct
+    paths across `width = 8, 16, 32, 64` against a naive byte-by-byte reference."""
+    _check_side_by_side_broadcast_width[8]()
+    _check_side_by_side_broadcast_width[16]()
+    _check_side_by_side_broadcast_width[32]()
+    _check_side_by_side_broadcast_width[64]()
+    _check_side_by_side_padded_direct_width[8]()
+    _check_side_by_side_padded_direct_width[16]()
+    _check_side_by_side_padded_direct_width[32]()
+    _check_side_by_side_padded_direct_width[64]()
 
 
 def main() raises:
