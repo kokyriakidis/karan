@@ -2021,6 +2021,166 @@
         }
       ],
       "submitted_at": "2026-12-26T03:30:29+00:00"
+    },
+    {
+      "id": "r10-1",
+      "title": "Single-layer linear/unit-cost lane distance fast path",
+      "category": "perf",
+      "pattern": "lanes:linear-distance-fast-path",
+      "target_files": [
+        "karan/lanes.mojo"
+      ],
+      "acceptance_cmds": [
+        "pixi run bash tests/run.sh"
+      ],
+      "status": "accepted",
+      "claimed_by": "w33a-linear-lanes",
+      "created_at": "2026-12-26T03:38:05+00:00",
+      "updated_at": "2026-12-26T04:03:19+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T04:02:42+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "pixi run bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9718.331 ] 112 tests run: 112 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9137.360 ] 20 tests run: 20 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 536.326 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 8942.616 ] 15 tests run: 15 passed , 0 failed , 0 skipped \nok    test_long  [ 453.931 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 672.853 ] 18 tests run: 18 passed , 0 failed , 0 skipped \nok    test_seeded  [ 19.588 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 15s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Committed in 5f406c9: single-layer linear/unit-cost lane distance fast path in karan/lanes.mojo; batch_unit_dist_20k_1t 2.715->2.185 ms (1.24x), 20k_18t 0.962->0.805 ms (1.20x), 200k_1t 26.059->21.378 ms (1.22x). Verified via board.py verify (202/202).",
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Wave 35 audit PASS: commit 5f406c9, 0 DAG cycles, 0 deprecated Mojo 1.3.0 hits, max nonblank LOC 103 in lanes.mojo, 202/202 verified.",
+          "at": "2026-12-26T04:03:19+00:00"
+        }
+      ],
+      "submitted_at": "2026-12-26T04:03:19+00:00"
+    },
+    {
+      "id": "r10-2",
+      "title": "SIMD AntiDiagonals helpers and reusable sweeps in Gotoh Hirschberg",
+      "category": "perf",
+      "pattern": "gotoh:antidiag-simd-reuse",
+      "target_files": [
+        "karan/anti_diagonals.mojo",
+        "karan/gotoh.mojo"
+      ],
+      "acceptance_cmds": [
+        "pixi run bash tests/run.sh"
+      ],
+      "status": "accepted",
+      "claimed_by": "w33b-gotoh-simd",
+      "created_at": "2026-12-26T03:38:05+00:00",
+      "updated_at": "2026-12-26T04:03:19+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T04:02:57+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "pixi run bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9779.230 ] 112 tests run: 112 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9226.981 ] 20 tests run: 20 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 551.212 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 9162.884 ] 15 tests run: 15 passed , 0 failed , 0 skipped \nok    test_long  [ 459.142 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 689.586 ] 18 tests run: 18 passed , 0 failed , 0 skipped \nok    test_seeded  [ 20.489 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 14s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Committed in 5f406c9: SIMD AntiDiagonals helpers and reusable sweeps in karan/anti_diagonals.mojo and karan/gotoh.mojo; scoring_linear_3k_1t 2.110->2.009 ms (1.05x), scoring_linear_8k_1t 12.942->12.564 ms (1.03x). Verified via board.py verify (202/202).",
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Wave 35 audit PASS: commit 5f406c9, 0 DAG cycles, 0 deprecated Mojo 1.3.0 hits, max nonblank LOC 60/100 in anti_diagonals/gotoh, 202/202 verified.",
+          "at": "2026-12-26T04:03:19+00:00"
+        }
+      ],
+      "submitted_at": "2026-12-26T04:03:19+00:00"
+    },
+    {
+      "id": "r10-3",
+      "title": "Score-only strip sweep for local scoring without end coordinates",
+      "category": "perf",
+      "pattern": "scored:local-score-only",
+      "target_files": [
+        "karan/scored.mojo",
+        "karan/scoring.mojo"
+      ],
+      "acceptance_cmds": [
+        "pixi run bash tests/run.sh"
+      ],
+      "status": "accepted",
+      "claimed_by": "w33c-local-score-only",
+      "created_at": "2026-12-26T03:38:05+00:00",
+      "updated_at": "2026-12-26T04:03:19+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T04:03:11+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "pixi run bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9911.324 ] 112 tests run: 112 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9309.716 ] 20 tests run: 20 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 547.290 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 9154.280 ] 15 tests run: 15 passed , 0 failed , 0 skipped \nok    test_long  [ 469.700 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 686.204 ] 18 tests run: 18 passed , 0 failed , 0 skipped \nok    test_seeded  [ 21.136 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 14s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Committed in 5f406c9: score-only strip sweep in karan/scored.mojo wired from karan/scoring.mojo; scoring_local_score_3k_1t 1.372->0.895 ms (1.53x). Verified via board.py verify (202/202).",
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Wave 35 audit PASS: commit 5f406c9, 0 DAG cycles, 0 deprecated Mojo 1.3.0 hits, max nonblank LOC 113/83 in scored/scoring, 202/202 verified.",
+          "at": "2026-12-26T04:03:19+00:00"
+        }
+      ],
+      "submitted_at": "2026-12-26T04:03:19+00:00"
+    },
+    {
+      "id": "r10-4",
+      "title": "Round 10 torture tests under -Werror and -D ASSERT=all -Werror",
+      "category": "validation",
+      "pattern": "tests:round10-torture",
+      "target_files": [
+        "tests/test_alignment.mojo",
+        "tests/test_redteam.mojo",
+        "tests/test_determinism.mojo"
+      ],
+      "acceptance_cmds": [
+        "pixi run bash tests/run.sh"
+      ],
+      "status": "accepted",
+      "claimed_by": "w34-validation",
+      "created_at": "2026-12-26T03:38:05+00:00",
+      "updated_at": "2026-12-26T04:03:19+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T04:00:47+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "pixi run bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 9863.042 ] 112 tests run: 112 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9241.591 ] 20 tests run: 20 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 560.893 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 9129.869 ] 15 tests run: 15 passed , 0 failed , 0 skipped \nok    test_long  [ 466.887 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 681.318 ] 18 tests run: 18 passed , 0 failed , 0 skipped \nok    test_seeded  [ 21.440 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 15s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added 4 Round 10 torture tests in tests/test_alignment.mojo covering Wave 33 (r10-1 linear/unit lane distance fast path + zero space.deletions + sentinels + saturation, r10-2 fill_buffer/letter writers/reset_area reuse + vector_sweep_bands_into + parallel linear_path, r10-3 local_score_only parity + tabled asym + two-piece + i16->i32 transition). All 7 suites pass 202/202 (0 failed, 0 skipped, 0 warnings) under both pixi run bash tests/run.sh and -D ASSERT=all -Werror.",
+      "review_history": [
+        {
+          "reviewer": "eval-reviewer",
+          "verdict": "accepted",
+          "notes": "Wave 35 audit PASS: commit 674b7fc, 4 Round 10 torture tests (+653/-2), 0 deprecated Mojo 1.3.0 hits, 202/202 verified.",
+          "at": "2026-12-26T04:03:19+00:00"
+        }
+      ],
+      "submitted_at": "2026-12-26T04:00:47+00:00"
     }
   ]
 }

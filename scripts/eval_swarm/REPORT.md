@@ -684,3 +684,35 @@ Round 9 commits (`d8f4910` Wave 30, `c3930ca` Wave 31) delivered `LaneCosts` GCD
 - **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added `.mojo` lines (`e284568..c3930ca`) for `alias`, `fn`, `let`, `read`, `borrowed`, `inout`, `owned`, `OptionalPointer`, `.MAX`/`.MIN`, or `List[SIMD[DType.bool, 64]]`.
 - **Workspace hygiene**: No `/tmp/k_*` leftover files on remote host.
 - **CI**: Round 8 run **`51887693209`** (`e2845680`) verified green via `gh` on `linux-aarch64`, `osx-arm64`, and `linux-64` (8 consecutive green runs).
+
+## Round 10 (Waves 33–35 — CPU focus, `5f406c9..674b7fc`)
+
+Round 10 commits (`5f406c9` Wave 33, `674b7fc` Wave 34) delivered a single-layer linear/unit-cost lane distance fast path, SIMD `AntiDiagonals` helpers and reusable sweeps in Gotoh Hirschberg, and a score-only strip sweep for local scoring without end coordinates, backed by 4 new torture tests in `tests/test_alignment.mojo` (+653/-2 lines). Independent Wave 35 review accepted **4/4** Round 10 tasks (**54/54 accepted** across Rounds 1–10). Round 9 CI run **`51891067032`** passed **green** on all 3 platforms.
+
+### Accepted Round 10 Tasks
+
+- **`r10-1` (`karan/lanes.mojo`)**: Added single-layer linear/unit-cost lane distance fast path (`_first_row_linear`, `_swept_init_left_linear`, `_swept_columns_linear`, `_swept_linear`, `_linear_band_costs`), avoiding `space.deletions` work for linear/unit-cost distance sweeps.
+- **`r10-2` (`karan/anti_diagonals.mojo`, `karan/gotoh.mojo`)**: Added SIMD `_reverse_copy_bytes` and `write_column_letters` helpers and buffer-reuse support in `AntiDiagonals`, plus `vector_sweep_bands_into` / `vector_sweep_bands` reusable sweeps in Gotoh Hirschberg (`karan/gotoh.mojo`).
+- **`r10-3` (`karan/scored.mojo`, `karan/scoring.mojo`)**: Added score-only strip sweep (`sweep_local_score_strips`, `swept_local_score_cells`, `local_score_only_in`, `local_score_only`) for local scoring without end coordinates and wired `karan/scoring.mojo` to it.
+- **`r10-4` (`tests/test_alignment.mojo`)**: Added 4 Round 10 torture tests (`test_r10_linear_lane_distances`, `test_r10_anti_diagonals_buffers_and_reuse`, `test_r10_gotoh_vector_sweep_reuse_and_parallel_linear_path`, `test_r10_local_score_only_parity`). Verified **202/202** Mojo tests passing (0 failed, 0 skipped, 0 warnings) under both `-Werror` and `-D ASSERT=all -Werror`.
+
+### M5 Pro Benchmark Deltas (`build/eval/r10_wave33.json` vs `build/eval/r10_baseline.json`)
+
+| Metric | `r10_baseline` (ms) | `r10_wave33` (ms) | Speedup | Delta |
+|---|---:|---:|---:|---:|
+| `scoring_local_score_3k_1t` | 1.372 | 0.895 | **1.53×** | -34.8% |
+| `batch_unit_dist_20k_1t` | 2.715 | 2.185 | **1.24×** | -19.5% |
+| `batch_unit_dist_20k_18t` | 0.962 | 0.805 | **1.20×** | -16.3% |
+| `batch_unit_dist_200k_1t` | 26.059 | 21.378 | **1.22×** | -18.0% |
+| `batch_unit_dist_200k_18t` | 5.536 | 5.359 | **1.03×** | -3.2% |
+| `scoring_linear_3k_1t` | 2.110 | 2.009 | **1.05×** | -4.8% |
+| `scoring_linear_8k_1t` | 12.942 | 12.564 | **1.03×** | -2.9% |
+| **`peak_rss_mb`** | 69.81 | 69.92 | — | +0.11 MB |
+
+### Repo-Wide Structural Checks (`5f406c9..674b7fc`)
+
+- **Module DAG**: **46** modules in `karan/*.mojo`, **0 import cycles**.
+- **Function length**: **0** functions `> 115` non-blank LOC across `karan/*.mojo` + `c/karan_c.mojo` (Round 10 modified files max non-blank LOC: `scored.mojo` 113, `lanes.mojo` 103, `gotoh.mojo` 100, `scoring.mojo` 83, `anti_diagonals.mojo` 60; note `wavefront.step` spans 119 raw lines / 114 non-blank / 109 code lines, untouched in Round 10).
+- **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** across `karan/*.mojo` + `c/karan_c.mojo` for `InlineArray`, `OptionalPointer`, `.MAX`, `.MIN`, `UnsafePointer`, and **0** in added Round 10 lines (`5f406c9..674b7fc`) for `alias`, `fn`, `let`, `borrowed`, `inout`, `owned`, `List[SIMD[DType.bool, 64]]` (single `read` hit is English prose inside a docstring).
+- **Verification**: **202/202** Mojo tests passing under both `-Werror` and `-D ASSERT=all -Werror`, **0 warnings**.
+- **CI**: Round 9 run **`51891067032`** green on all 3 platforms (`linux-aarch64`, `osx-arm64`, `linux-64`).
