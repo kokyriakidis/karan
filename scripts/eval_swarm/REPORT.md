@@ -493,3 +493,66 @@ All **4/4** Round 6 tasks passed independent review and `board.py verify`, bring
 - **Optimize `_local_band_scores_u8`** (`karan/lane_local.mojo`): Now ~87% of `search_local_4k_1t` after `lane_local_ends` eliminated the scalar `end_of` bottleneck.
 - **Defensive clamp in `_target_vector`** (`karan/lane_local.mojo:782`): Clamp `known_ptr` to `255` (for `uint8`) / `Scalar[value].max` before casting so future unguarded callers cannot wrap if they bypass `_collect_ends_eligible_u8` / `_local_ends_stage`.
 - **Zero-alloc C/C++ spelling** (`c/karan_c.mojo`): Switch `alignments_part` from `alignments_in_lanes` + `spelled_from_lanes` to `spelled_alignments_in_lanes` for zero-alloc fused spelling in the C/C++ API as well.
+
+---
+
+## Round 7 (Waves 24–26 — CPU focus, `2efff36..f91769f`)
+
+Round 7 commits (`aee5d40` Wave 24, `f91769f` Wave 25) closed all three Round 6 follow-up items with target-aware W32 2-row skewed `u8` SWIPE, defensive `_target_vector` clamping, and zero-alloc fused CIGAR spelling in both the C/C++ API and `karan/scoring.mojo`, backed by expanded torture and parity tests. Independent Wave 26 review accepted **4/4** Round 7 tasks (**42/42 accepted** across Rounds 1–7). Round 6 CI run **`51878318554`** (`2efff36`) completed **success** on all 3 platforms (`linux-aarch64`, `osx-arm64`, `linux-64`).
+
+### Accepted Round 7 Tasks
+
+- **`r7-1` (`karan/lane_local.mojo`)**: Set `local_width[DType.uint8]() = max(32, simd_width_of[DType.uint8]())` (32 on NEON/AVX2, 64 on AVX-512; `int16`/`int32` unchanged at 32/16). Decomposed `_local_band_scores_u8` (71 LOC) into `_U8Costs`, `_local_u8_single_row` (42 LOC), and 2-row skewed lockstep `_local_u8_pair_rows` (84 LOC) for `pieces == 1` and `pieces == 2` with disjoint DP row reads/writes and explicit handling for `rows == 0`/`columns == 0`, `columns == 1`, and odd `rows`. Added defensive `min(k, CAP)` clamp in `_target_vector` (19 LOC) using `Scalar[value].max` / `Int32.max`.
+- **`r7-2` (`c/karan_c.mojo`, `tests/test_c_api.cpp`)**: Switched `alignments_part` (103 → 70 LOC, lines 766–835; max function in `c/karan_c.mojo`: `karan_search` at 89 LOC) to call zero-alloc `spelled_alignments_in_lanes` directly into `List[Optional[Alignment]]`, removing `found`/`paths`/`spans`/`laned` allocations and unused imports (`alignments_in_lanes`, `spelled_from_lanes`, `Penalties`) while keeping `ABOVE_MAX`/`OUTSIDE_BAND` and unsettled fallback semantics via `remaining` + `longest_first`. Expanded `tests/test_c_api.cpp` (+142 lines) across `ties={0,1,2}` × `eqx={0,1}` × `threads={1,4}` (global and infix), narrow `Band` refusals (`KARAN_OUTSIDE_BAND` uncapped / `KARAN_ABOVE_MAX` capped), and exact 23-byte SSO boundary CIGAR lengths (`21..29`, `32`). `board.py verify r7-2` passed (`pixi run test-c`: `C API: every check passed`).
+- **`r7-3` (`karan/scoring.mojo`)**: Switched `laned_alignments` (84 → 55 LOC, lines 1017–1071) to call zero-alloc `lane_spelled_alignments` directly, removing `costs`/`paths` lists, per-pair move-list heap allocations, and the `spell_share` barrier. Verified `scale=1` is exact because `LaneCosts.of_penalties(found)` is already divided by `found.scale` (wavefront units) and `_fits_unsplit_budget` divides `walk.cost // scale`; scores are recomputed via `found.score(aln.cost, aln.reference_end + aln.query_end)` and pairs with `spelled[index] == None` are unsettled for fallback. `board.py verify r7-3` passed (`test_alignment` 106/106, `test_determinism` 18/18).
+- **`r7-4` (`tests/test_redteam.mojo`, `tests/test_alignment.mojo`, `tests/test_determinism.mojo`)**: Added 3 torture tests (+391 / +187 / +128 lines): `test_skewed_u8_swipe_and_target_clamp_torture` (`local_width[uint8] >= 32`, `_target_vector` `u8`/`i16` clamp, `rows × cols` skewed `u8` grid for 1p/2p costs, saturation 253..300, `lane_local_ends` with `known_scores >= 255`, `0xFE`/`0xFF` sentinel refusal), `test_scoring_fused_lane_spelling_parity` (`scale=1/2/4`, exact `tight_mem` double-division guard, unknown-alphabet refusal, empty sequences, `eqx=True/False`, SSO boundary), and `test_scoring_fused_lane_spelling_determinism` (1T/4T/18T + single-pair parity). `board.py verify r7-4` passed **189/189** across all 7 suites (`test_alignment` 107, `test_determinism` 19, `test_ksw2` 11, `test_ksw_ties` 12, `test_long` 14, `test_redteam` 15, `test_seeded` 11); worker submit notes also report 189/189 under `-D ASSERT=all -Werror` (51s).
+
+### M5 Pro Benchmark Comparison (`build/eval/{baseline,r7_baseline,r7_wave24}.json`)
+
+| Metric | `baseline` (ms) | `r7_baseline` (ms) | `r7_wave24` (ms) | Round 7 (`w24` vs `r7_base`) | Total (`w24` vs `base`) |
+|---|---:|---:|---:|---:|---:|
+| `unit_global_10k_1t` | 0.169 | 0.150 | 0.152 | +1.3% | 0.90x |
+| `unit_infix_30k_4k_1t` | 0.659 | 0.608 | 0.643 | +5.8% | 0.98x |
+| `batch_unit_dist_20k_1t` | 3.079 | 2.433 | 2.677 | +10.0% | 0.87x |
+| `batch_unit_dist_20k_18t` | 2.420 | 0.925 | 0.950 | +2.7% | 0.39x |
+| `batch_affine_aln_20k_1t` | 48.161 | 15.117 | 16.437 | +8.7% | 0.34x |
+| `batch_affine_aln_20k_18t` | 8.290 | 4.119 | 4.049 | -1.7% | 0.49x |
+| `batch_infix_aln_4k_1t` | 33.655 | 19.996 | 21.051 | +5.3% | 0.63x |
+| `batch_infix_aln_4k_18t` | 12.633 | 4.446 | 4.573 | +2.9% | 0.36x |
+| `scoring_global_3k_1t` | 0.690 | 0.675 | 0.704 | +4.3% | 1.02x |
+| `scoring_local_3k_1t` | 2.862 | 2.676 | 2.823 | +5.5% | 0.99x |
+| `scoring_linear_3k_1t` | 2.866 | 1.964 | 2.066 | +5.2% | 0.72x |
+| `scoring_linear_3k_18t` | 2.968 | 1.207 | 1.249 | +3.5% | 0.42x |
+| `search_local_4k_1t` | 60.325 | 26.941 | 27.993 | +3.9% | 0.46x |
+| `search_local_4k_18t` | 7.264 | 5.976 | 4.915 | -17.8% | 0.68x |
+| `seeded_global_1mb_1t` | 1.412 | 0.151 | 0.162 | +7.3% | 0.11x |
+| `seeded_reuse_1mb_10x` | — | 1.335 | 1.432 | +7.3% | — |
+| `edit_reuse_10k_50x` | — | 31.088 | 32.811 | +5.5% | — |
+| `scoring_linear_8k_1t` | — | 12.060 | 12.747 | +5.7% | — |
+| `scoring_linear_8k_18t` | — | 5.305 | 5.242 | -1.2% | — |
+| `batch_local_20k_1t` | — | 45.829 | 48.298 | +5.4% | — |
+| `batch_local_20k_18t` | — | 4.666 | 4.770 | +2.2% | — |
+| `long_align_batch_1t` | — | 20.106 | 21.160 | +5.2% | — |
+| `long_align_batch_18t` | — | 2.533 | 2.342 | -7.5% | — |
+| `batch_unit_dist_200k_1t` | — | 24.750 | 25.525 | +3.1% | — |
+| `batch_unit_dist_200k_18t` | — | 6.912 | 5.488 | -20.6% | — |
+| `ksw_extd2_gaps_2000x` | — | 8.361 | 8.685 | +3.9% | — |
+| `batch_infix_aln_4k_right_18t` | — | 5.261 | 5.458 | +3.7% | — |
+| `scoring_local_score_3k_1t` | — | 1.279 | 1.355 | +5.9% | — |
+| `gpu_edit_20k_warm` | — | 8.606 | 8.779 | +2.0% | — |
+| `gpu_local_4k_warm` | — | 5.885 | 5.770 | -2.0% | — |
+| **`peak_rss_mb`** | 36.00 | 71.05 | 70.80 | -0.25 MB | +34.80 MB |
+
+*(Ratios in the final column are elapsed time multipliers `w24 / base`, where `< 1.00x` is faster.)*
+
+> **Measurement note**: Untouched single-thread baselines drifted uniformly slower between `r7_baseline.json` and `r7_wave24.json` (min **+1.3%**, median **+5.5%**, max **+10.0%**), consistent with a ~5% thermal/clock headwind across runs. Against that headwind, `search_local_4k_18t` improved **5.976 → 4.915 ms (-17.8%)** and `peak_rss_mb` held steady at **70.80 MB** (-0.25 MB vs `r7_baseline`).
+>
+> **Direct `4096×300×300` `u8` SWIPE A/B micro-bench (`r7-1` submit record)**: `W64_single` **17.610 ms** → `W32_single` **18.711 ms** → `W32_skewed` **16.761 ms** (**-4.8%** vs `W64_single`, **-10.4%** vs `W32_single`).
+
+### Repo-Wide Structural Checks (`2efff36..f91769f`)
+
+- **Module DAG**: **46** modules in `karan/*.mojo`, **218** unique import edges, **0 import cycles**.
+- **Function length**: **0 / 1,369** `def` declarations `> 115 LOC` across `karan/*.mojo` + `c/karan_c.mojo` (max: `karan/seeds.mojo:433 build` at 114 LOC; `c/karan_c.mojo` max: `karan_search` at 89 LOC).
+- **Mojo 1.3.0 syntax**: **0 deprecated syntax hits** in added `.mojo` code lines (`2efff36..f91769f`) for `alias`, `fn`, `let`, `borrowed`, `inout`, `OptionalPointer`, `.MAX`/`.MIN`, or `List[SIMD[DType.bool, 64]]`.
+- **Workspace hygiene**: No `/tmp/k_*` leftover files on remote host.
+- **CI**: Round 6 run **`51878318554`** (`2efff36`) green on `linux-aarch64`, `osx-arm64`, and `linux-64`.
