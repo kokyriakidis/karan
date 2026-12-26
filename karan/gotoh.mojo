@@ -782,20 +782,6 @@ def solve_outright(
     _solve_outright_into(first, second, frame, substitutions, alphabet_size, gaps, path, scores, deletes, inserts)
 
 
-struct RollingBands(Movable):
-    """Two rows of each of the three layers, which a scalar sweep fills in turn (see `RollingRows`)."""
-
-    var scores: List[Int32]
-    var deletes: List[Int32]
-    var inserts: List[Int32]
-
-    def __init__(out self, columns: Int):
-        """Room for frames up to `columns` wide; every entry is written before it is read."""
-        self.scores = List[Int32](unsafe_uninit_length=2 * (columns + 1))
-        self.deletes = List[Int32](unsafe_uninit_length=2 * (columns + 1))
-        self.inserts = List[Int32](unsafe_uninit_length=2 * (columns + 1))
-
-
 comptime SWEEP_LANES = 16
 """Cells a vector sweep fills at once in 32-bit lanes; twice that in 16-bit ones."""
 
@@ -803,7 +789,27 @@ comptime VECTOR_SWEEP_ROWS = 2 * SWEEP_LANES
 """Rows from which a half is swept by anti-diagonal in lanes: fewer would leave lanes idle."""
 
 
-def vector_sweep_bands[
+struct RollingBands(Movable):
+    """Two rows of each of the three layers for scalar sweeps (see `RollingRows`), plus reusable anti-diagonal
+    sweep workspaces for vector half-sweeps across Hirschberg splits."""
+
+    var scores: List[Int32]
+    var deletes: List[Int32]
+    var inserts: List[Int32]
+    var sweep16: AntiDiagonals[DType.int16, 2 * SWEEP_LANES]
+    var sweep32: AntiDiagonals[DType.int32, SWEEP_LANES]
+
+    def __init__(out self, columns: Int):
+        """Room for frames up to `columns` wide; every entry is written before it is read.
+        Vector sweep buffers start empty and grow on demand."""
+        self.scores = List[Int32](unsafe_uninit_length=2 * (columns + 1))
+        self.deletes = List[Int32](unsafe_uninit_length=2 * (columns + 1))
+        self.inserts = List[Int32](unsafe_uninit_length=2 * (columns + 1))
+        self.sweep16 = AntiDiagonals[DType.int16, 2 * SWEEP_LANES]()
+        self.sweep32 = AntiDiagonals[DType.int32, SWEEP_LANES]()
+
+
+def vector_sweep_bands_into[
     half: SweepHalf, dtype: DType, width: Int
 ](
     first: ImmSpan[Scalar[SymbolDType], _],
@@ -812,6 +818,7 @@ def vector_sweep_bands[
     entering: GapRun,
     lookup: SubstitutionLookup,
     gaps: AffineGapCosts,
+    mut sweep: AntiDiagonals[dtype, width],
     last_scores: MutSpan[Int32, _],
     last_deletes: MutSpan[Int32, _],
 ):
@@ -848,9 +855,7 @@ def vector_sweep_bands[
     var row_letters = first[area.row_from : area.row_to]
     var first_height = min(strip, rows)
     var first_letters = row_letters[rows - first_height : rows] if backward else row_letters[0:first_height]
-    var sweep = AntiDiagonals[dtype, width](
-        first_letters, second[area.column_from : area.column_to], 0, backward, backward
-    )
+    sweep.reset_area(first_letters, second[area.column_from : area.column_to], 0, backward, backward)
     for strip_start in range(0, rows, strip):
         var height = min(strip, rows - strip_start)
         var strip_end = strip_start + height
@@ -894,6 +899,25 @@ def vector_sweep_bands[
             cells.advance()
 
 
+def vector_sweep_bands[
+    half: SweepHalf, dtype: DType, width: Int
+](
+    first: ImmSpan[Scalar[SymbolDType], _],
+    second: ImmSpan[Scalar[SymbolDType], _],
+    area: Rectangle,
+    entering: GapRun,
+    lookup: SubstitutionLookup,
+    gaps: AffineGapCosts,
+    last_scores: MutSpan[Int32, _],
+    last_deletes: MutSpan[Int32, _],
+):
+    """Backward-compatible wrapper around `vector_sweep_bands_into` using a fresh `AntiDiagonals`."""
+    var sweep = AntiDiagonals[dtype, width]()
+    vector_sweep_bands_into[half, dtype, width](
+        first, second, area, entering, lookup, gaps, sweep, last_scores, last_deletes
+    )
+
+
 def sweep_half[
     half: SweepHalf
 ](
@@ -915,12 +939,12 @@ def sweep_half[
     else a row at a time through `rolling`."""
     if in_lanes:
         if fits_16:
-            vector_sweep_bands[half, DType.int16, 2 * SWEEP_LANES](
-                first, second, area, entering, lookup, gaps, last_scores, last_deletes
+            vector_sweep_bands_into[half, DType.int16, 2 * SWEEP_LANES](
+                first, second, area, entering, lookup, gaps, rolling.sweep16, last_scores, last_deletes
             )
         else:
-            vector_sweep_bands[half, DType.int32, SWEEP_LANES](
-                first, second, area, entering, lookup, gaps, last_scores, last_deletes
+            vector_sweep_bands_into[half, DType.int32, SWEEP_LANES](
+                first, second, area, entering, lookup, gaps, rolling.sweep32, last_scores, last_deletes
             )
         return
     var layout = RollingRows(area.width() + 1)

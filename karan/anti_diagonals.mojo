@@ -163,6 +163,20 @@ struct GapLanes[dtype: DType, width: Int](ImplicitlyCopyable):
         )
 
 
+@always_inline
+def _reverse_copy_bytes(to: MutPointer[UInt8, _], source: ImmPointer[UInt8, _], count: Int):
+    """Copies `source[0 ..< count]` in reverse order into `to[0 ..< count]` using 16-byte SIMD chunks."""
+    comptime LANES = 16
+    var i = 0
+    while i + LANES <= count:
+        var chunk = source.unsafe_offset(count - i - LANES).unsafe_load[width=LANES]()
+        to.unsafe_offset(i).unsafe_store(chunk.reversed())
+        i += LANES
+    while i < count:
+        to[unsafe_offset=i] = source[unsafe_offset=count - 1 - i]
+        i += 1
+
+
 def write_row_letters[width: Int](mut letters: List[UInt8], down: ImmSpan[UInt8, _], backward: Bool):
     """Writes `down`'s letters into `letters` in-place (reusing capacity when large enough), with a leading
     zero and `width` trailing zero pad bytes so no stale bytes from a taller strip remain."""
@@ -174,11 +188,27 @@ def write_row_letters[width: Int](mut letters: List[UInt8], down: ImmSpan[UInt8,
     var source = down.unsafe_ptr()
     to[unsafe_offset=0] = 0
     if backward:
-        for row in range(1, rows + 1):
-            to[unsafe_offset=row] = source[unsafe_offset=rows - row]
+        _reverse_copy_bytes(to.unsafe_offset(1), source, rows)
     elif rows > 0:
         unsafe_memcpy(dest=to.unsafe_offset(1), src=source, count=rows)
     unsafe_memset(to.unsafe_offset(rows + 1), UInt8(0), width)
+
+
+def write_column_letters[width: Int](mut letters: List[UInt8], across: ImmSpan[UInt8, _], backward: Bool):
+    """Writes `across`'s letters into `letters` in-place (reusing capacity when large enough), with `width`
+    trailing zero pad bytes so no stale bytes from a wider area remain."""
+    var columns = len(across)
+    var size = columns + width
+    if len(letters) < size:
+        letters.resize(unsafe_uninit_length=size)
+    var to = letters.unsafe_ptr()
+    var source = across.unsafe_ptr()
+    if backward:
+        if columns > 0:
+            unsafe_memcpy(dest=to, src=source, count=columns)
+    else:
+        _reverse_copy_bytes(to, source, columns)
+    unsafe_memset(to.unsafe_offset(columns), UInt8(0), width)
 
 
 @always_inline
@@ -192,8 +222,15 @@ def fill_buffer[dtype: DType](mut values: List[Scalar[dtype]], count: Int, value
     if value == Scalar[dtype](0):
         unsafe_memset(ptr, UInt8(0), count)
     else:
-        for i in range(count):
+        comptime LANES = 16
+        var vec = SIMD[dtype, LANES](value)
+        var i = 0
+        while i + LANES <= count:
+            ptr.unsafe_offset(i).unsafe_store(vec)
+            i += LANES
+        while i < count:
             ptr[unsafe_offset=i] = value
+            i += 1
 
 
 def row_letters[width: Int](down: ImmSpan[UInt8, _], backward: Bool = False) -> List[UInt8]:
@@ -201,16 +238,8 @@ def row_letters[width: Int](down: ImmSpan[UInt8, _], backward: Bool = False) -> 
     diagonal from row `i` on read them from `i`; padded past the end by code zero, a letter of every table,
     whose cells nothing reads. A `backward` sequence is read from its end, its last letter the first row."""
     var rows = len(down)
-    var letters = List[UInt8](length=rows + 1 + width, fill=0)
-    var to = letters.unsafe_ptr()
-    var source = down.unsafe_ptr()
-    # One loop each way, so each copies as a vector.
-    if backward:
-        for row in range(1, rows + 1):
-            to[unsafe_offset=row] = source[unsafe_offset=rows - row]
-    else:
-        for row in range(1, rows + 1):
-            to[unsafe_offset=row] = source[unsafe_offset=row - 1]
+    var letters = List[UInt8](unsafe_uninit_length=rows + 1 + width)
+    write_row_letters[width](letters, down, backward)
     return letters^
 
 
@@ -219,15 +248,8 @@ def column_letters[width: Int](across: ImmSpan[UInt8, _], backward: Bool = False
     cells of diagonal `d` from row `i` on read them from `len(across) - d + i`; padded as `row_letters` pads.
     A `backward` sequence is read from its end, its last letter the first column."""
     var columns = len(across)
-    var letters = List[UInt8](length=columns + width, fill=0)
-    var to = letters.unsafe_ptr()
-    var source = across.unsafe_ptr()
-    if backward:
-        for index in range(columns):
-            to[unsafe_offset=index] = source[unsafe_offset=index]
-    else:
-        for index in range(columns):
-            to[unsafe_offset=index] = source[unsafe_offset=columns - 1 - index]
+    var letters = List[UInt8](unsafe_uninit_length=columns + width)
+    write_column_letters[width](letters, across, backward)
     return letters^
 
 
@@ -258,6 +280,22 @@ struct AntiDiagonals[dtype: DType, width: Int, pieces: Int = 1](Movable):
     var inserts2_back: List[Self.Value]
     var inserts2: List[Self.Value]
 
+    def __init__(out self):
+        """An empty sweep whose buffers grow on the first `reset_area` call."""
+        self.letters = List[UInt8]()
+        self.others = List[UInt8]()
+        self.two_back = List[Self.Value]()
+        self.one_back = List[Self.Value]()
+        self.current = List[Self.Value]()
+        self.deletes_back = List[Self.Value]()
+        self.deletes = List[Self.Value]()
+        self.inserts_back = List[Self.Value]()
+        self.inserts = List[Self.Value]()
+        self.deletes2_back = List[Self.Value]()
+        self.deletes2 = List[Self.Value]()
+        self.inserts2_back = List[Self.Value]()
+        self.inserts2 = List[Self.Value]()
+
     def __init__(
         out self,
         down: ImmSpan[UInt8, _],
@@ -283,6 +321,20 @@ struct AntiDiagonals[dtype: DType, width: Int, pieces: Int = 1](Movable):
         self.deletes2 = List[Self.Value](length=size if two else 0, fill=gaps_fill)
         self.inserts2_back = List[Self.Value](length=size if two else 0, fill=gaps_fill)
         self.inserts2 = List[Self.Value](length=size if two else 0, fill=gaps_fill)
+
+    def reset_area(
+        mut self,
+        down: ImmSpan[UInt8, _],
+        across: ImmSpan[UInt8, _],
+        gaps_fill: Self.Value,
+        down_backward: Bool = False,
+        across_backward: Bool = False,
+    ):
+        """Re-prepare the sweep for a new area (`down` rows, `across` columns), reusing all buffer capacities.
+        Every cell is zeroed and every gap layer is filled with `gaps_fill`, leaving no stale data from a larger
+        previous area."""
+        write_column_letters[Self.width](self.others, across, across_backward)
+        self.reset_strip(down, gaps_fill, down_backward)
 
     def reset_strip(
         mut self,

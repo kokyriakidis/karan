@@ -420,6 +420,145 @@ def sweep_anywhere_strips[
     return (best, best_row, best_diagonal, dropped)
 
 
+def sweep_local_score_strips[
+    pieces: Int, dtype: DType, width: Int, transposed: Bool, compared: Bool
+](
+    down_letters: ImmSpan[UInt8, _],
+    across_letters: ImmSpan[UInt8, _],
+    costs: Costs,
+    rows: Int,
+    columns: Int,
+    substitute: SubstitutionLanes[width, dtype, compared],
+    gaps: GapLanes[dtype, width],
+    mut top: List[Scalar[dtype]],
+    mut top_deletes: List[Scalar[dtype]],
+    mut top_deletes2: List[Scalar[dtype]],
+    strip: Int,
+) -> Int:
+    """Score-only local (`ANYWHERE`) strip sweep without end coordinates, keeping all hot loop state local."""
+    comptime Lanes = SIMD[dtype, width]
+    comptime Value = Scalar[dtype]
+    comptime LOW = unreachable[dtype]()
+    var zero = Lanes(0)
+    var lane_index = lane_indices[dtype, width]()
+    var best_lanes = zero
+    var top_cells = top.unsafe_ptr()
+    var top_delete_cells = top_deletes.unsafe_ptr()
+    var top_delete2_cells = top_deletes2.unsafe_ptr()
+    var sweep = AntiDiagonals[dtype, width, pieces](down_letters[0 : min(strip, rows)], across_letters, LOW)
+    for strip_start in range(0, rows, strip):
+        var height = min(strip, rows - strip_start)
+        var strip_end = strip_start + height
+        var below = strip_end < rows
+        if strip_start > 0:
+            sweep.reset_strip(down_letters[strip_start:strip_end], LOW)
+        var cells = sweep.cells()
+        cells.two_back[unsafe_offset=0] = top_cells[unsafe_offset=0]
+        cells.one_back[unsafe_offset=0] = top_cells[unsafe_offset=1]
+        cells.deletes_back[unsafe_offset=0] = top_delete_cells[unsafe_offset=1]
+        comptime if pieces == 2:
+            cells.deletes2_back[unsafe_offset=0] = top_delete2_cells[unsafe_offset=1]
+        cells.one_back[unsafe_offset=1] = 0
+        for local_diagonal in range(2, height + columns + 1):
+            var diagonal = strip_start + local_diagonal
+            var low = max(1, local_diagonal - columns)
+            var high = min(height, local_diagonal - 1)
+            var lag = columns - local_diagonal
+            var row = low
+            while row + width - 1 <= high:
+                best_lanes = max(best_lanes, cells.step[True, transposed](row, lag, substitute, gaps))
+                row += width
+            if row <= high:
+                var score = cells.step[True, transposed](row, lag, substitute, gaps)
+                var counted = lane_index.lt(Lanes(Value(high - row + 1))).select(score, zero)
+                best_lanes = max(best_lanes, counted)
+            write_strip_borders[pieces, dtype, width, transposed](
+                cells,
+                local_diagonal,
+                diagonal,
+                height,
+                columns,
+                below,
+                costs,
+                Int.max,
+                top_cells,
+                top_delete_cells,
+                top_delete2_cells,
+            )
+            cells.advance()
+        top_cells[unsafe_offset=0] = 0
+    return Int(best_lanes.reduce_max())
+
+
+def swept_local_score_cells[
+    pieces: Int, dtype: DType, width: Int, transposed: Bool, compared: Bool
+](reference: Span[UInt8, _], query: Span[UInt8, _], costs: Costs, lookup: SubstitutionLookup,) -> Int:
+    """Best local alignment score without end coordinates (see `sweep_local_score_strips`)."""
+    comptime Value = Scalar[dtype]
+    comptime LOW = unreachable[dtype]()
+    var down_letters = query if transposed else reference
+    var across_letters = reference if transposed else query
+    var rows = len(down_letters)
+    var columns = len(across_letters)
+    if rows == 0 or columns == 0:
+        return 0
+    var gaps = make_gap_lanes[pieces, dtype, width, transposed](costs)
+    var substitute = lookup.lanes[width, dtype, compared]()
+    var strip = strip_rows[dtype, width, pieces]()
+    var top = List[Value](length=columns + 1 + width, fill=0)
+    var top_deletes = List[Value](length=columns + 1 + width, fill=LOW)
+    var top_deletes2 = List[Value](length=columns + 1 + width if pieces == 2 else 0, fill=LOW)
+    return sweep_local_score_strips[pieces, dtype, width, transposed, compared](
+        down_letters, across_letters, costs, rows, columns, substitute, gaps, top, top_deletes, top_deletes2, strip
+    )
+
+
+def local_score_only_in[
+    dtype: DType, width: Int
+](
+    reference: Span[UInt8, _],
+    query: Span[UInt8, _],
+    costs: Costs,
+    match_score: Int,
+    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
+    alphabet: Int,
+) -> Int:
+    """`local_score_only` in lanes of `dtype`, `width` of them."""
+    var transposed = len(query) < len(reference)
+    if alphabet > 0:
+        var table = SubstitutionLookup(substitutions, alphabet)
+        if transposed:
+            return swept_local_score_cells[1, dtype, width, True, False](reference, query, costs, table)
+        return swept_local_score_cells[1, dtype, width, False, False](reference, query, costs, table)
+    var lookup = SubstitutionLookup.uniform_of(match_score, -costs.mismatch)
+    if costs.pieces() == 2:
+        if transposed:
+            return swept_local_score_cells[2, dtype, width, True, True](reference, query, costs, lookup)
+        return swept_local_score_cells[2, dtype, width, False, True](reference, query, costs, lookup)
+    if transposed:
+        return swept_local_score_cells[1, dtype, width, True, True](reference, query, costs, lookup)
+    return swept_local_score_cells[1, dtype, width, False, True](reference, query, costs, lookup)
+
+
+def local_score_only(
+    reference: Span[UInt8, _],
+    query: Span[UInt8, _],
+    costs: Costs,
+    match_score: Int,
+    bits: Int,
+    substitutions: ImmSpan[Scalar[SubstitutionDType], _],
+    alphabet: Int,
+) -> Int:
+    """Best local (`ANYWHERE`) alignment score without end coordinates, in lanes of `bits` (16, 32 or 64)
+    along the shorter sequence, reading pair scores from `substitutions` over `alphabet` codes where
+    `alphabet > 0`, else a uniform match/mismatch scoring."""
+    if bits == 16:
+        return local_score_only_in[DType.int16, 32](reference, query, costs, match_score, substitutions, alphabet)
+    if bits == 32:
+        return local_score_only_in[DType.int32, 16](reference, query, costs, match_score, substitutions, alphabet)
+    return local_score_only_in[DType.int64, 8](reference, query, costs, match_score, substitutions, alphabet)
+
+
 def sweep_edge_strips[
     pieces: Int, dtype: DType, width: Int, transposed: Bool, compared: Bool
 ](

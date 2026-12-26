@@ -1116,6 +1116,13 @@ def pieced_band_costs[
     comptime WIDTH = lanes_of[value]()
     comptime Lanes = SIMD[value, WIDTH]
     comptime FAR = far_of[value]()
+    comptime if pieces == 1:
+        if every <= 0 and costs.deletion_opening == 0 and costs.insertion_opening == 0:
+            comptime if tabled:
+                return _linear_band_costs[value, True, False](space, low, high, costs)
+            if costs.mismatch == 1 and costs.deletion_extension == 1 and costs.insertion_extension == 1:
+                return _linear_band_costs[value, False, True](space, low, high, costs)
+            return _linear_band_costs[value, False, False](space, low, high, costs)
     var columns = space.columns
     space.stopped = False
     space.scores.resize(columns + 2, Lanes(FAR))
@@ -1625,6 +1632,176 @@ def swept[
             if stopping and (least.ge(stop) | row_ends.le(Int16(row))).reduce_and():
                 space.stopped = True
                 return
+
+
+def _first_row_linear[value: DType](mut space: LaneSpace[value], low: Int, high: Int, costs: LaneCosts):
+    """Row zero of the single-layer linear DP inside the band, without touching `space.deletions`."""
+    comptime Lanes = SIMD[value, lanes_of[value]()]
+    comptime FAR = far_of[value]()
+    var scores = space.scores.unsafe_ptr()
+    for column in range(space.columns + 2):
+        scores[unsafe_offset=column] = Lanes(FAR)
+    if space.free:
+        for column in range(max(low, 0), min(high, space.columns) + 1):
+            scores[unsafe_offset=column] = costs.gap_lanes[value](Int16(column) - space.start_columns, False)
+        return
+    for column in range(max(low, 0), min(high, space.columns) + 1):
+        scores[unsafe_offset=column] = Lanes(held[value](costs.inserted(column)))
+
+
+@always_inline
+def _swept_init_left_linear[
+    value: DType, free: Bool
+](
+    start_rows: SIMD[DType.int16, lanes_of[value]()],
+    costs: LaneCosts,
+    row: Int,
+    first: Int,
+    scores: MutPointer[SIMD[value, lanes_of[value]()], _],
+) -> Tuple[Int, SIMD[value, lanes_of[value]()], SIMD[value, lanes_of[value]()]]:
+    """Initializes the left edge or clears the column left of the band for linear DP."""
+    comptime Lanes = SIMD[value, lanes_of[value]()]
+    comptime FAR = far_of[value]()
+    if first == 0:
+        var diagonal = scores[unsafe_offset=0]
+        var left: Lanes
+        comptime if free:
+            left = costs.gap_lanes[value](Int16(row) - start_rows, True)
+        else:
+            left = Lanes(held[value](costs.deleted(row)))
+        scores[unsafe_offset=0] = left
+        return (1, left, diagonal)
+    var diagonal = scores[unsafe_offset=first - 1]
+    scores[unsafe_offset=first - 1] = Lanes(FAR)
+    return (first, Lanes(FAR), diagonal)
+
+
+@always_inline
+def _swept_columns_linear[
+    value: DType, tabled: Bool, unit: Bool
+](
+    first: Int,
+    last: Int,
+    letter: SIMD[DType.uint8, lanes_of[value]()],
+    row_entries: SIMD[DType.uint8, lanes_of[value]()],
+    table: SIMD[DType.uint8, TABLE_ENTRIES],
+    mismatch: SIMD[value, lanes_of[value]()],
+    delete_extend: SIMD[value, lanes_of[value]()],
+    insert_extend: SIMD[value, lanes_of[value]()],
+    column_source: ImmPointer[UInt8, _],
+    scores: MutPointer[SIMD[value, lanes_of[value]()], _],
+    var left: SIMD[value, lanes_of[value]()],
+    var diagonal: SIMD[value, lanes_of[value]()],
+) -> SIMD[value, lanes_of[value]()]:
+    """Sweeps columns `first ..= last` of one row for single-layer linear or unit-cost DP."""
+    comptime WIDTH = lanes_of[value]()
+    comptime Lanes = SIMD[value, WIDTH]
+    var least = left
+    for column in range(first, last + 1):
+        var other = column_source.unsafe_offset((column - 1) * WIDTH).unsafe_load[width=WIDTH]()
+        var above = scores[unsafe_offset=column]
+        var substituted: Lanes
+        comptime if tabled:
+            substituted = added(diagonal, looked_up[value, WIDTH, False](table, row_entries + other))
+        elif unit:
+            var equal = letter.eq(other)
+            substituted = added(diagonal, equal.select(Lanes(0), Lanes(1)))
+        else:
+            var equal = letter.eq(other)
+            substituted = added(diagonal, equal.select(Lanes(0), mismatch))
+        var score: Lanes
+        comptime if unit:
+            score = min(substituted, added(min(above, left), Lanes(1)))
+        else:
+            score = min(substituted, min(added(above, delete_extend), added(left, insert_extend)))
+        scores[unsafe_offset=column] = score
+        least = min(least, score)
+        diagonal = above
+        left = score
+    return least
+
+
+def _swept_linear[
+    value: DType, free: Bool = False, tabled: Bool = False, unit: Bool = False
+](
+    mut space: LaneSpace[value],
+    low: Int,
+    high: Int,
+    costs: LaneCosts,
+    start: Int,
+    end: Int,
+    mut found: SIMD[value, lanes_of[value]()],
+):
+    """Single-layer linear/unit-cost distance sweep over rows `start + 1 ..= end` of the band."""
+    comptime WIDTH = lanes_of[value]()
+    comptime Lanes = SIMD[value, WIDTH]
+    comptime FAR = far_of[value]()
+    var columns = space.columns
+    var scores = space.scores.unsafe_ptr()
+    var row_ends = space.row_ends
+    var mismatch = Lanes(held[value](costs.mismatch))
+    var delete_extend = Lanes(held[value](costs.deletion_extension))
+    var insert_extend = Lanes(held[value](costs.insertion_extension))
+    var row_source = space.row_letters.unsafe_ptr()
+    var column_source = space.column_letters.unsafe_ptr()
+    var stopping = space.stop <= FAR
+    var stop = Lanes(Scalar[value](min(space.stop, FAR)))
+    for row in range(start + 1, end + 1):
+        var first = max(row + low, 0)
+        var last = min(row + high, columns)
+        if first > last:
+            continue
+        var letter = row_source.unsafe_offset((row - 1) * WIDTH).unsafe_load[width=WIDTH]()
+        var row_entries = letter * UInt8(costs.letters)
+        var left: Lanes
+        var diagonal: Lanes
+        first, left, diagonal = _swept_init_left_linear[value, free](space.start_rows, costs, row, first, scores)
+        var least = _swept_columns_linear[value, tabled, unit](
+            first,
+            last,
+            letter,
+            row_entries,
+            costs.table,
+            mismatch,
+            delete_extend,
+            insert_extend,
+            column_source,
+            scores,
+            left,
+            diagonal,
+        )
+        var diagonals = space.found_diagonals
+        _record_row_ends[value, False, free](space, low, high, row, last, found, diagonals)
+        comptime if free:
+            space.found_diagonals = diagonals
+        if stopping and (least.ge(stop) | row_ends.le(Int16(row))).reduce_and():
+            space.stopped = True
+            return
+
+
+def _linear_band_costs[
+    value: DType, tabled: Bool, unit: Bool
+](mut space: LaneSpace[value], low: Int, high: Int, costs: LaneCosts) -> SIMD[value, lanes_of[value]()]:
+    """Single-layer distance path for one-piece zero-opening linear costs with `every <= 0`."""
+    comptime Lanes = SIMD[value, lanes_of[value]()]
+    comptime FAR = far_of[value]()
+    space.stopped = False
+    space.scores.resize(space.columns + 2, Lanes(FAR))
+    _first_row_linear[value](space, low, high, costs)
+    var found = Lanes(FAR)
+    if space.free:
+        space.found_diagonals = SIMD[DType.int16, lanes_of[value]()](0)
+        var diagonals = space.found_diagonals
+        ends_reached[value](space, low, high, 0, found, diagonals)
+        space.found_diagonals = diagonals
+        _swept_linear[value, True, tabled, unit](space, low, high, costs, 0, space.rows, found)
+        return found
+    for lane in range(len(space.members)):
+        var column = Int(space.column_ends[lane])
+        if space.row_ends[lane] == 0 and column >= low and column <= high:
+            found[lane] = space.scores[column][lane]
+    _swept_linear[value, False, tabled, unit](space, low, high, costs, 0, space.rows, found)
+    return found
 
 
 def lane_distances[

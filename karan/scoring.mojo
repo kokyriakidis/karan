@@ -76,7 +76,7 @@ from .lanes import (
 from .ksw2 import ksw_extension_stop
 from .modes import Alignment, Anchor, Band, Costs, Mode
 from .score_groups import grouped_scores
-from .scored import ANYWHERE, FROM_EDGE, FROM_ORIGIN, costs_deficit, started_span, sweep
+from .scored import ANYWHERE, FROM_EDGE, FROM_ORIGIN, costs_deficit, local_score_only, started_span, sweep
 from .substitutions import SubstitutionLookup, shuffled_table, table_extremes, uniform_pair
 from .vector_score import WIDTH as VECTOR_WIDTH, optimal_band, reach_back, vector_align, vector_bytes
 
@@ -387,7 +387,15 @@ def swept_score[mode: AlignmentMode](first: Span[UInt8, _], second: Span[UInt8, 
     comptime if mode == AlignmentMode.LOCAL:
         if empty:
             return 0
-        return tabulated_end[ANYWHERE](first, second, scoring, EndsFree(), True)[0]
+        return local_score_only(
+            first,
+            second,
+            gap_costs(scoring),
+            0,
+            table_bits[ANYWHERE](scoring, len(first), len(second)),
+            scoring.substitutions,
+            scoring.alphabet_size(),
+        )
     if empty:
         var letters = len(first) + len(second)
         return 0 if letters == 0 else Int(scoring.gaps.open) + (letters - 1) * Int(scoring.gaps.extend)
