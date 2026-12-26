@@ -1653,13 +1653,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w25-validation",
       "created_at": "2026-12-26T01:51:22+00:00",
-      "updated_at": "2026-12-26T01:51:22+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-26T02:07:49+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T02:06:26+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10269.113 ] 107 tests run: 107 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9672.926 ] 19 tests run: 19 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 563.075 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 9081.330 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_long  [ 477.728 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 490.243 ] 15 tests run: 15 passed , 0 failed , 0 skipped \nok    test_seeded  [ 19.200 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 48s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added Wave 24 Round 7 torture tests: (1) test_skewed_u8_swipe_and_target_clamp_torture in tests/test_redteam.mojo (local_width[uint8]>=32, _target_vector u8/i16 clamp, 10x6 rows x cols grid across 1p/2p sym/asym costs, search(..., Mode.local(2)), saturation 253..300 + mid-sweep 65x65, lane_local_ends known_scores 0..1000 rev=False/True, 0xFE/0xFF sentinel refusal via text_of); (2) test_scoring_fused_lane_spelling_parity in tests/test_alignment.mojo (96-pair mixed batch, scale=1/2/4, eqx=True/False, SSO 21..26+ CIGARs, byte-saturating, empty, exact scale=2 split-budget fallback, unknown-alphabet refusal); (3) test_scoring_fused_lane_spelling_determinism in tests/test_determinism.mojo (1T/4T/18T + single-pair parity + unknown-letter refusal). Format clean. verify r7-4 PASS (189/189, 0 warnings); all 7 suites under -D ASSERT=all -Werror PASS (189/189, 0 warnings, 51s). No production bugs found.",
+      "review_history": [],
+      "submitted_at": "2026-12-26T02:07:49+00:00"
     }
   ]
 }

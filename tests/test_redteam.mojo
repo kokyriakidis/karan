@@ -33,7 +33,7 @@ from karan.cigar import cigar_runs
 from karan.common import FIRST_SENTINEL, SECOND_SENTINEL
 from karan.engines import spelled_from_lanes
 from karan.cigar import reversed_list
-from karan.lane_local import LocalCosts, lane_local_ends, lane_local_scores
+from karan.lane_local import LocalCosts, _target_vector, lane_local_ends, lane_local_scores, local_width
 from karan.scored import end_of
 from karan.lanes import ByteTexts, StringTexts
 from karan.errors import AlignmentError
@@ -2311,6 +2311,395 @@ def test_search_local_ends_and_lane_parity_torture() raises:
     _ = rp[1][0]
     _ = qp[0][0]
     _ = qp[1][0]
+
+
+def _verify_local_ends_against_scored(
+    refs: List[List[UInt8]],
+    qs: List[List[UInt8]],
+    is_sent: List[Bool],
+    costs: Costs,
+    match_score: Int,
+    known: List[Int32],
+    pass_known: Bool,
+    reverse: Bool,
+    threads: Int,
+    label: String,
+) raises:
+    var n = len(refs)
+    var rp = _pack_byte_texts(refs)
+    var qp = _pack_byte_texts(qs)
+    var r_texts = ByteTexts(
+        rp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        rp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+    )
+    var q_texts = ByteTexts(
+        qp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        qp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+    )
+    var s_out = List[Int32](length=n, fill=-1)
+    var re_out = List[Int32](length=n, fill=-1)
+    var qe_out = List[Int32](length=n, fill=-1)
+    var done = List[Bool](length=n, fill=False)
+    var known_ptr = known.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var settled_n = lane_local_ends(
+        n,
+        r_texts,
+        q_texts,
+        LocalCosts.of(costs, match_score),
+        (FIRST_SENTINEL, SECOND_SENTINEL),
+        threads,
+        s_out.unsafe_ptr(),
+        re_out.unsafe_ptr(),
+        qe_out.unsafe_ptr(),
+        done.unsafe_ptr(),
+        reverse,
+        Optional[Pointer[Int32, ImmUntrackedOrigin]](known_ptr) if pass_known else None,
+    )
+    var clean_n = 0
+    for i in range(n):
+        if is_sent[i]:
+            assert_true(not done[i], String(label, " sentinel unsettled i=", i))
+            assert_equal(Int(s_out[i]), -1, String(label, " sentinel score untouched i=", i))
+            assert_equal(Int(re_out[i]), -1, String(label, " sentinel ref_end untouched i=", i))
+            assert_equal(Int(qe_out[i]), -1, String(label, " sentinel qry_end untouched i=", i))
+        else:
+            clean_n += 1
+            assert_true(done[i], String(label, " clean settled i=", i))
+            var want: Tuple[Int, Int, Int, Bool]
+            if reverse:
+                var rr = reversed_list(Span(refs[i]))
+                var qq = reversed_list(Span(qs[i]))
+                want = end_of(Span(rr), Span(qq), costs, match_score)
+            else:
+                want = end_of(Span(refs[i]), Span(qs[i]), costs, match_score)
+            assert_equal(Int(s_out[i]), want[0], String(label, " score i=", i))
+            assert_equal(Int(re_out[i]), want[1], String(label, " ref_end i=", i))
+            assert_equal(Int(qe_out[i]), want[2], String(label, " qry_end i=", i))
+    assert_equal(settled_n, clean_n, String(label, " settled count"))
+    _ = rp[0][0]
+    _ = rp[1][0]
+    _ = qp[0][0]
+    _ = qp[1][0]
+
+
+def test_skewed_u8_swipe_and_target_clamp_torture() raises:
+    """Tortures Wave 24's W32 skewed 2-row `u8` SWIPE (`_local_u8_pair_rows` / `_local_u8_single_row`),
+    `local_width[DType.uint8]() >= 32`, `_target_vector` defensive clamping, saturation boundaries
+    (253..300), `lane_local_ends` with `known_scores >= 255` (no modulo-256 wrap), `search(..., Mode.local(2))`,
+    and `0xFE`/`0xFF` sentinel refusal via `text_of`."""
+    assert_true(local_width[DType.uint8]() >= 32, "local_width[uint8] must be >= 32")
+
+    # 1. Direct `_target_vector` defensive clamp check (zero modulo wrap for u8 and int16).
+    var clamp_known: List[Int32] = [-5, 0, 1, 254, 255, 256, 257, 300, 1000, 32767, 32768, 40000]
+    var clamp_members = List[Int](capacity=len(clamp_known))
+    for i in range(len(clamp_known)):
+        clamp_members.append(i)
+    var clamp_ptr = clamp_known.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var tv_u8 = _target_vector[DType.uint8](clamp_members, True, clamp_ptr)
+    var want_u8: List[Int] = [0, 0, 1, 254, 255, 255, 255, 255, 255, 255, 255, 255]
+    for lane in range(len(clamp_known)):
+        assert_equal(Int(tv_u8[lane]), want_u8[lane], String("_target_vector u8 clamp lane=", lane))
+    var tv_i16 = _target_vector[DType.int16](clamp_members, True, clamp_ptr)
+    var want_i16: List[Int] = [0, 0, 1, 254, 255, 256, 257, 300, 1000, 32767, 32767, 32767]
+    for lane in range(len(clamp_known)):
+        assert_equal(Int(tv_i16[lane]), want_i16[lane], String("_target_vector i16 clamp lane=", lane))
+
+    # 2. Odd/even rows x columns grid covering empty, single-row, single-col, 2-row skewed, odd tail, and >W64.
+    var row_dims: List[Int] = [0, 1, 2, 3, 4, 5, 17, 63, 64, 65]
+    var col_dims: List[Int] = [0, 1, 2, 3, 17, 65]
+    var models: List[Costs] = [
+        Costs.affine(1, 2, 1),
+        Costs.affine(2, 5, 2).with_deletions(3, 1),
+        Costs.two_piece(2, 4, 2, 10, 1),
+        Costs.two_piece(2, 5, 2, 10, 1).with_deletions(3, 1, 12, 2),
+    ]
+    var model_names: List[String] = ["1p_sym", "1p_asym", "2p_sym", "2p_asym"]
+    var ms = 2
+    var group_n = 34  # exceeds W32 lane width and exercises a partial second group.
+    for m_idx in range(len(models)):
+        var costs = models[m_idx]
+        var lc = LocalCosts.of(costs, ms)
+        for r_len in row_dims:
+            for c_len in col_dims:
+                var refs = List[List[UInt8]](capacity=group_n)
+                var qs = List[List[UInt8]](capacity=group_n)
+                var is_sent = List[Bool](capacity=group_n)
+                for i in range(group_n):
+                    # First 24 pairs pin exact (r_len, c_len); remainder vary lengths to test lane padding.
+                    var rr = r_len if i < 24 else (r_len if r_len == 0 else (i % (r_len + 1)))
+                    var qq = c_len if i < 24 else (c_len if c_len == 0 else ((i * 7) % (c_len + 1)))
+                    var r = _pseudo_dna(rr, UInt64(10000 + m_idx * 1000 + r_len * 37 + c_len * 13 + i))
+                    var q: List[UInt8]
+                    if i % 5 == 0 and rr > 0 and qq > 0:
+                        q = _mutated_bytes(r, UInt64(20000 + i * 17), sub_pct=20, indel_pct=15)
+                        while len(q) > qq:
+                            _ = q.pop()
+                        while len(q) < qq:
+                            q.append(UInt8(ord("A")) if len(q) % 2 == 0 else UInt8(ord("T")))
+                    elif i % 5 == 1:
+                        q = _repeat_byte(UInt8(ord("N")), qq)  # guaranteed zero-score lane
+                    else:
+                        q = _pseudo_dna(qq, UInt64(30000 + m_idx * 1000 + r_len * 19 + c_len * 41 + i))
+                    var sent = False
+                    if (i == 32 and rr > 0) or (i == 33 and qq > 0):
+                        sent = True
+                        if i == 32 and rr > 0:
+                            r[rr // 2] = FIRST_SENTINEL
+                        if i == 33 and qq > 0:
+                            q[qq // 2] = SECOND_SENTINEL
+                    refs.append(r^)
+                    qs.append(q^)
+                    is_sent.append(sent)
+
+                var rp = _pack_byte_texts(refs)
+                var qp = _pack_byte_texts(qs)
+                var r_texts = ByteTexts(
+                    rp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+                    rp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+                )
+                var q_texts = ByteTexts(
+                    qp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+                    qp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+                )
+                var s_out = List[Int32](length=group_n, fill=-1)
+                var done = List[Bool](length=group_n, fill=False)
+                var settled_n = lane_local_scores(
+                    group_n,
+                    r_texts,
+                    q_texts,
+                    lc,
+                    (FIRST_SENTINEL, SECOND_SENTINEL),
+                    2,
+                    s_out.unsafe_ptr(),
+                    done.unsafe_ptr(),
+                )
+                var clean_n = 0
+                for i in range(group_n):
+                    if is_sent[i]:
+                        assert_true(
+                            not done[i],
+                            String("skewed sent unsettled ", model_names[m_idx], " ", r_len, "x", c_len, " i=", i),
+                        )
+                        assert_equal(Int(s_out[i]), -1, "skewed sent untouched")
+                    else:
+                        clean_n += 1
+                        assert_true(
+                            done[i],
+                            String("skewed settled ", model_names[m_idx], " ", r_len, "x", c_len, " i=", i),
+                        )
+                        var want = end_of(Span(refs[i]), Span(qs[i]), costs, ms)[0]
+                        assert_equal(
+                            Int(s_out[i]),
+                            want,
+                            String("skewed score ", model_names[m_idx], " ", r_len, "x", c_len, " i=", i),
+                        )
+                assert_equal(settled_n, clean_n, "skewed settled count")
+                _ = len(rp[0])
+                _ = len(rp[1])
+                _ = len(qp[0])
+                _ = len(qp[1])
+
+    # 3. `search(..., Mode.local(2), ...)` parity on odd/even sizes (0..65) across all 4 models.
+    var s_db = List[String]()
+    var s_refs_bytes = List[List[UInt8]]()
+    for r_len in row_dims:
+        for k in range(3):
+            var rb = _pseudo_dna(r_len, UInt64(40000 + r_len * 11 + k))
+            if k == 2 and r_len >= 4:
+                rb[r_len // 2] = UInt8(0xB5)  # valid non-UTF-8 non-sentinel byte via text_of
+            s_db.append(text_of(Span(rb)))
+            s_refs_bytes.append(rb^)
+    var s_qry_lens: List[Int] = [1, 2, 3, 17, 65]
+    for m_idx in range(len(models)):
+        var costs = models[m_idx]
+        for q_len in s_qry_lens:
+            var qb = _pseudo_dna(q_len, UInt64(50000 + m_idx * 100 + q_len))
+            var q_str = text_of(Span(qb))
+            var hits = search(s_db, q_str, costs, Mode.local(ms), best=len(s_db), aligned=True, threads=4)
+            for h in hits:
+                var want = end_of(Span(s_refs_bytes[h.index]), Span(qb), costs, ms)
+                assert_equal(
+                    h.score,
+                    want[0],
+                    String("search score ", model_names[m_idx], " q=", q_len, " idx=", h.index),
+                )
+                var aln = h.alignment.value().copy()
+                assert_equal(aln.score, want[0], "search aln score")
+                assert_equal(aln.reference_end, want[1], "search aln ref_end")
+                assert_equal(aln.query_end, want[2], "search aln qry_end")
+
+    # 4. Saturation boundaries (253, 254, 255, 256, 300) in `lane_local_scores`.
+    var sat_targets: List[Int] = [253, 254, 255, 256, 300]
+    var sat_models: List[Tuple[Costs, Int, String]] = [
+        (Costs.edit(), 1, "sat_edit"),
+        (Costs.affine(1, 6, 2), 2, "sat_aff2"),
+    ]
+    for sm in sat_models:
+        var c = sm[0]
+        var h = sm[1]
+        var nm = sm[2]
+        var refs = List[List[UInt8]]()
+        var qs = List[List[UInt8]]()
+        for i in range(40):
+            var tgt = sat_targets[i % len(sat_targets)]
+            var pair = _make_exact_score_pair(tgt, h)
+            var rb = List[UInt8]()
+            var qb = List[UInt8]()
+            for b in pair[0].as_bytes():
+                rb.append(b)
+            for b in pair[1].as_bytes():
+                qb.append(b)
+            var w = end_of(Span(rb), Span(qb), c, h)
+            assert_equal(w[0], tgt, String(nm, " constructed exact target ", tgt))
+            refs.append(rb^)
+            qs.append(qb^)
+        var rp = _pack_byte_texts(refs)
+        var qp = _pack_byte_texts(qs)
+        var r_texts = ByteTexts(
+            rp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+            rp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        )
+        var q_texts = ByteTexts(
+            qp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+            qp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        )
+        var s_out = List[Int32](length=40, fill=-1)
+        var done = List[Bool](length=40, fill=False)
+        var sn = lane_local_scores(
+            40,
+            r_texts,
+            q_texts,
+            LocalCosts.of(c, h),
+            (FIRST_SENTINEL, SECOND_SENTINEL),
+            2,
+            s_out.unsafe_ptr(),
+            done.unsafe_ptr(),
+        )
+        assert_equal(sn, 40, String(nm, " all settled"))
+        for i in range(40):
+            var w = end_of(Span(refs[i]), Span(qs[i]), c, h)
+            assert_equal(Int(s_out[i]), w[0], String(nm, " score i=", i))
+        _ = rp[0][0]
+        _ = rp[1][0]
+        _ = qp[0][0]
+        _ = qp[1][0]
+
+    # Mid-sweep skewed 65x65 saturation where row 2k hits 255 before row 2k+1 reads s0_prev.
+    var hi_costs = Costs.affine(1, 6, 2)
+    var hi_ms = 5
+    var hi_refs = List[List[UInt8]]()
+    var hi_qs = List[List[UInt8]]()
+    for i in range(40):
+        if i < 20:
+            var r = _pseudo_dna(65, UInt64(60000 + i))
+            var q = _repeat_byte(UInt8(ord("N")), 65)
+            for j in range(40):
+                q[j] = r[j]
+            hi_refs.append(r^)
+            hi_qs.append(q^)
+        elif i < 30:
+            var r = _pseudo_dna(65, UInt64(61000 + i))
+            var q = _repeat_byte(UInt8(ord("N")), 65)
+            var m_cnt = 50 if (i % 2 == 0) else 51
+            for j in range(m_cnt):
+                q[j] = r[j]
+            hi_refs.append(r^)
+            hi_qs.append(q^)
+        else:
+            var r = _pseudo_dna(65, UInt64(62000 + i))
+            var q = r.copy()
+            hi_refs.append(r^)
+            hi_qs.append(q^)
+    var hrp = _pack_byte_texts(hi_refs)
+    var hqp = _pack_byte_texts(hi_qs)
+    var hr_texts = ByteTexts(
+        hrp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        hrp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+    )
+    var hq_texts = ByteTexts(
+        hqp[0].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+        hqp[1].unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin](),
+    )
+    var hs_out = List[Int32](length=40, fill=-1)
+    var hdone = List[Bool](length=40, fill=False)
+    var hsn = lane_local_scores(
+        40,
+        hr_texts,
+        hq_texts,
+        LocalCosts.of(hi_costs, hi_ms),
+        (FIRST_SENTINEL, SECOND_SENTINEL),
+        2,
+        hs_out.unsafe_ptr(),
+        hdone.unsafe_ptr(),
+    )
+    assert_equal(hsn, 40, "mid-sweep saturation all settled")
+    for i in range(40):
+        var want = end_of(Span(hi_refs[i]), Span(hi_qs[i]), hi_costs, hi_ms)[0]
+        assert_equal(Int(hs_out[i]), want, String("mid-sweep sat i=", i))
+    _ = hrp[0][0]
+    _ = hrp[1][0]
+    _ = hqp[0][0]
+    _ = hqp[1][0]
+
+    # 5. Direct `lane_local_ends` with `known_scores` spanning 0, 253, 254, 255, 256, 257, 300, 1000
+    #    plus sentinels via `text_of`, both `reverse=False` and `reverse=True`.
+    var ends_targets: List[Int] = [0, 253, 254, 255, 256, 257, 300, 1000]
+    var e_refs = List[List[UInt8]]()
+    var e_qs = List[List[UInt8]]()
+    var e_sent = List[Bool]()
+    var e_known = List[Int32]()
+    var e_costs = Costs.edit()
+    for i in range(40):
+        if i == 38 or i == 39:
+            var r = _pseudo_dna(30, UInt64(70000 + i))
+            var q = _pseudo_dna(30, UInt64(71000 + i))
+            if i == 38:
+                r[10] = FIRST_SENTINEL
+            else:
+                q[12] = SECOND_SENTINEL
+            assert_equal(text_of(Span(r)).byte_length(), 30, "text_of preserves FIRST_SENTINEL")
+            assert_equal(text_of(Span(q)).byte_length(), 30, "text_of preserves SECOND_SENTINEL")
+            e_refs.append(r^)
+            e_qs.append(q^)
+            e_sent.append(True)
+            e_known.append(Int32(256))
+        else:
+            var tgt = ends_targets[i % len(ends_targets)]
+            var pair = _make_exact_score_pair(tgt, 1)
+            var rb = List[UInt8]()
+            var qb = List[UInt8]()
+            if tgt > 0:
+                rb.append(UInt8(ord("N")))
+                rb.append(UInt8(ord("X")))
+                qb.append(UInt8(ord("Y")))
+                qb.append(UInt8(ord("Z")))
+            for b in pair[0].as_bytes():
+                rb.append(b)
+            for b in pair[1].as_bytes():
+                qb.append(b)
+            if tgt > 0:
+                rb.append(UInt8(ord("N")))
+                qb.append(UInt8(ord("Y")))
+            var w = end_of(Span(rb), Span(qb), e_costs, 1)
+            assert_equal(w[0], tgt, String("ends exact target ", tgt))
+            e_refs.append(rb^)
+            e_qs.append(qb^)
+            e_sent.append(False)
+            e_known.append(Int32(tgt))
+    for rev in [False, True]:
+        for pass_known in [False, True]:
+            _verify_local_ends_against_scored(
+                e_refs,
+                e_qs,
+                e_sent,
+                e_costs,
+                1,
+                e_known,
+                pass_known,
+                rev,
+                4,
+                String("ends_k256_rev=", rev, "_known=", pass_known),
+            )
 
 
 def main() raises:

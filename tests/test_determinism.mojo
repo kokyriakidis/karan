@@ -12,7 +12,7 @@ Verifies exact equality of CIGARs, costs, scores, and start/end coordinates acro
 - GPU vs CPU parity (runtime-gated via `DeviceContext.number_of_devices()` and a live probe).
 """
 
-from std.testing import TestSuite, assert_equal, assert_true
+from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from karan.cigar import text_of
 from karan.wavefront import KEPT_BYTES
@@ -1520,6 +1520,132 @@ def test_fused_spelled_and_local_ends_determinism() raises:
         for t in thread_counts():
             var got_hits = search(db, qry, costs, local_mode, best=80, aligned=True, ties=ties, threads=t)
             assert_same_hits(got_hits, base_hits, String("local_ends_det t=", t))
+
+
+def test_scoring_fused_lane_spelling_determinism() raises:
+    """1T vs 4T vs 18T determinism and single-pair parity for `scoring.mojo` zero-alloc fused lane
+    spelling across `eqx=True/False`, `scale=1/2/4`, a mixed 96-pair batch (normal, unknown-alphabet,
+    empty, byte-saturating divergent, 21..26+ byte SSO CIGARs), and tight `max_memory` split-budget
+    fallback right around `scale=2`."""
+    var refs = List[String](capacity=96)
+    var qs = List[String](capacity=96)
+
+    # Empty sequences.
+    refs.append("")
+    qs.append("")
+    refs.append("")
+    qs.append("ACGTACGT")
+    refs.append("ACGTACGT")
+    qs.append("")
+    refs.append("A")
+    qs.append("C")
+
+    # Normal short/edge DNA pairs filling the valid 96-pair batch (unknown-letter refusal tested below).
+    refs.append("ACGTACGT")
+    qs.append("ACGTACGT")
+    refs.append("ACGT")
+    qs.append("TGCA")
+    refs.append("AAAA")
+    qs.append("A")
+    refs.append("G")
+    qs.append("TTTT")
+
+    # 23-byte SSO boundary CIGAR pairs (21..27 bytes).
+    var sso21_r = String("ACGTA", "C", "GTACGTACGT", "A", "CGTACGTACG", "T", "ACGTACGTAC", "G", "TACGT")
+    var sso21_q = String("ACGTA", "GTACGTACGT", "CGTACGTACG", "ACGTACGTAC", "TACGT")
+    refs.append(sso21_r)
+    qs.append(sso21_q)
+    for long_runs in range(6):
+        var gp = _det_sso_gap_pair(long_runs, 6)
+        refs.append(gp[0])
+        qs.append(gp[1])
+
+    # Divergent byte-saturating pairs.
+    for mm in [45, 63, 64, 90]:
+        var mr = List[UInt8](capacity=mm + 8)
+        var mq = List[UInt8](capacity=mm + 8)
+        for j in range(mm + 8):
+            if j < mm:
+                mr.append(UInt8(ord("A")))
+                mq.append(UInt8(ord("C")))
+            else:
+                var b = UInt8(ord("G")) if (j % 2 == 0) else UInt8(ord("T"))
+                mr.append(b)
+                mq.append(b)
+        refs.append(text_of(Span(mr)))
+        qs.append(text_of(Span(mq)))
+
+    # Remainder: deterministic DNA pairs (total 96 > 64).
+    var state: UInt64 = 0xD1B54A32D192ED03
+    while len(refs) < 96:
+        var r = make_dna(16 + Int(lcg_next(state) % 48), state)
+        var q = mutate_dna(r, 6 + Int(lcg_next(state) % 18), 4, state)
+        refs.append(r^)
+        qs.append(q^)
+
+    var models: List[Scoring] = [
+        Scoring.uniform(1, -1, -1, -1),
+        Scoring.dna(),
+        Scoring.uniform(2, -2, -4, -2),
+        Scoring.uniform(4, -4, -8, -4),
+    ]
+    var want_scales: List[Int] = [1, 2, 2, 4]
+    var names: List[String] = ["s1", "s2_mm2", "s2_2242", "s4"]
+
+    for m_idx in range(len(models)):
+        var scoring = models[m_idx].copy()
+        assert_equal(scoring.penalties().value().scale, want_scales[m_idx])
+        for eqx_flag in [True, False]:
+            var base = alignments(refs, qs, scoring, Mode.GLOBAL, eqx=eqx_flag, placement=Placement.on_cpu(1))
+            for i in range(len(refs)):
+                var single = align(refs[i], qs[i], scoring, Mode.GLOBAL, eqx=eqx_flag)
+                assert_same_alignment(
+                    base[i], single, String("sc_fused single ", names[m_idx], " eqx=", eqx_flag, " i=", i)
+                )
+            for t in thread_counts():
+                var got = alignments(refs, qs, scoring, Mode.GLOBAL, eqx=eqx_flag, placement=Placement.on_cpu(t))
+                assert_equal(len(got), len(base))
+                for i in range(len(base)):
+                    assert_same_alignment(
+                        got[i], base[i], String("sc_fused det ", names[m_idx], " eqx=", eqx_flag, " t=", t, " i=", i)
+                    )
+
+    # Exact split-budget fallback around `scale=2` across 1T / 4T / 18T.
+    var s2 = Scoring.uniform(2, -2, -4, -2)
+    var s2_pen = s2.penalties().value()
+    var probe_r = refs[20]
+    var probe_q = qs[20]
+    var probe_full = align(probe_r, probe_q, s2, Mode.GLOBAL, eqx=True)
+    var len_sum = probe_r.byte_length() + probe_q.byte_length()
+    var u_cost = (s2_pen.reward * len_sum - 2 * probe_full.score) // (2 * s2_pen.scale)
+    var exact_req = 2 * (u_cost + 1) * (len_sum + 1)
+    var wrong_half_req = 2 * (u_cost // 2 + 1) * (len_sum + 1)
+    var tight_mem = ((((wrong_half_req + exact_req) // 2) * KEPT_BYTES) // 60) * 60
+    assert_true(wrong_half_req <= tight_mem // KEPT_BYTES and tight_mem // KEPT_BYTES < exact_req)
+
+    for eqx_flag in [True, False]:
+        var base_t = alignments(
+            refs, qs, s2, Mode.GLOBAL, eqx=eqx_flag, placement=Placement.on_cpu(1), max_memory=tight_mem
+        )
+        for i in range(len(refs)):
+            var single_t = align(refs[i], qs[i], s2, Mode.GLOBAL, eqx=eqx_flag, max_memory=tight_mem)
+            assert_same_alignment(base_t[i], single_t, String("sc_tight single eqx=", eqx_flag, " i=", i))
+        for t in thread_counts():
+            var got_t = alignments(
+                refs, qs, s2, Mode.GLOBAL, eqx=eqx_flag, placement=Placement.on_cpu(t), max_memory=tight_mem
+            )
+            for i in range(len(base_t)):
+                assert_same_alignment(got_t[i], base_t[i], String("sc_tight det eqx=", eqx_flag, " t=", t, " i=", i))
+
+    # Unknown-letter pairs mixed into a >64-pair batch must raise consistently across 1T / 4T / 18T.
+    var bad_refs = refs.copy()
+    var bad_qs = qs.copy()
+    bad_refs[4] = "ACGTNACGT"
+    bad_refs[40] = "acgtACGT"
+    bad_refs[80] = "XYZ"
+    for t in [1, 4, 18]:
+        with assert_raises():
+            _ = alignments(bad_refs, bad_qs, s2, Mode.GLOBAL, eqx=True, placement=Placement.on_cpu(t))
 
 
 # endregion Determinism Tests

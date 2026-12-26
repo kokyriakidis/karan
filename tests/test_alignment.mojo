@@ -61,6 +61,7 @@ from karan.seeds import SEED_COLUMNS, SeedHeuristic
 from karan.diagonal import PROJECTION_ONLY, step_budget
 from karan.edit_search import edit_search
 from karan.cigar import text_of
+from karan.wavefront import KEPT_BYTES
 from karan.bit_parallel import Profile
 from karan.diagonal import DiagonalFronts, diagonal_transition, EDITS_PER_STEP, StepCost, trace_diagonals
 from karan.traceback import EditPath, cigar_string
@@ -4919,6 +4920,192 @@ def test_spread_from_threads_of_its_own_at_once() raises:
     var total = Atomic[Int64](0)
     start_threads(spreading, Pointer(to=total).unsafe_origin_cast[MutUntrackedOrigin]().unsafe_bitcast[NoneType](), 4)
     assert_equal(Int(total.load()), 4 * 200 * 36)
+
+
+def _scoring_sso_gap_pair(long_runs: Int, total_runs: Int) -> Tuple[String, String]:
+    """Builds an ACGT pair whose global alignment CIGAR crosses the 23-byte SSO boundary."""
+    var r = List[UInt8]()
+    var q = List[UInt8]()
+    var alphabet = "ACGT".as_bytes()
+    var step = 0
+    for block in range(total_runs):
+        var run_len = 10 if block < long_runs else 5
+        for _ in range(run_len):
+            var b = alphabet[(step * 3 + block) % 4]
+            r.append(b)
+            q.append(b)
+            step += 1
+        if block + 1 < total_runs:
+            var prev = r[len(r) - 1]
+            var del_b = UInt8(ord("A")) if prev != UInt8(ord("A")) else UInt8(ord("C"))
+            r.append(del_b)
+            step += 1
+    return (text_of(Span(r)), text_of(Span(q)))
+
+
+def test_scoring_fused_lane_spelling_parity() raises:
+    """Compares batched `Scoring` `alignments` (fused zero-alloc lane spelling in `laned_alignments`)
+    against single-pair `align` across `scale=1`, `scale=2`, and `scale=4`, `eqx=True/False`, a mixed
+    96-pair batch (normal, unknown-alphabet letters, empty sequences, byte-saturating divergent pairs,
+    and 21..26+ byte SSO-boundary CIGARs), and tight `max_memory` including exact split-budget fallback
+    right around `scale=2`."""
+    var refs = List[String](capacity=96)
+    var qs = List[String](capacity=96)
+
+    # Empty sequences.
+    refs.append("")
+    qs.append("")
+    refs.append("")
+    qs.append("ACGTACGT")
+    refs.append("ACGTACGT")
+    qs.append("")
+    refs.append("A")
+    qs.append("C")
+
+    # Normal short/edge DNA pairs filling the valid 96-pair batch (unknown-letter refusal tested below).
+    refs.append("ACGTACGT")
+    qs.append("ACGTACGT")
+    refs.append("ACGT")
+    qs.append("TGCA")
+    refs.append("AAAA")
+    qs.append("A")
+    refs.append("G")
+    qs.append("TTTT")
+
+    # 23-byte SSO boundary CIGAR pairs (spanning lengths 21..27).
+    # `5=1D10=1D10=1D10=1D5=` is exactly 21 bytes; `long_runs` 0..5 over 6 runs spans 22..27 bytes.
+    var sso21_r = String("ACGTA", "C", "GTACGTACGT", "A", "CGTACGTACG", "T", "ACGTACGTAC", "G", "TACGT")
+    var sso21_q = String("ACGTA", "GTACGTACGT", "CGTACGTACG", "ACGTACGTAC", "TACGT")
+    refs.append(sso21_r)
+    qs.append(sso21_q)
+    for long_runs in range(6):
+        var gp = _scoring_sso_gap_pair(long_runs, 6)
+        refs.append(gp[0])
+        qs.append(gp[1])
+
+    # Divergent byte-saturating pairs (wavefront cost > 255 in u8 units).
+    for mm in [45, 63, 64, 90]:
+        var mr = List[UInt8](capacity=mm + 8)
+        var mq = List[UInt8](capacity=mm + 8)
+        for j in range(mm + 8):
+            if j < mm:
+                mr.append(UInt8(ord("A")))
+                mq.append(UInt8(ord("C")))
+            else:
+                var b = UInt8(ord("G")) if (j % 2 == 0) else UInt8(ord("T"))
+                mr.append(b)
+                mq.append(b)
+        refs.append(text_of(Span(mr)))
+        qs.append(text_of(Span(mq)))
+
+    # Remainder: deterministic random normal DNA pairs (batch total 96 > 64).
+    var state: UInt64 = 0x243F6A8885A308D3
+    var bases = "ACGT".as_bytes()
+    while len(refs) < 96:
+        state = state * 6364136223846793005 + 1442695040888963407
+        var rlen = 12 + Int((state >> 56) % 52)
+        var r = List[UInt8](capacity=rlen)
+        var q = List[UInt8](capacity=rlen + 8)
+        for _ in range(rlen):
+            state = state * 6364136223846793005 + 1442695040888963407
+            var b = bases[Int(state >> 62)]
+            r.append(b)
+            state = state * 6364136223846793005 + 1442695040888963407
+            var roll = Int((state >> 52) % 20)
+            if roll < 15:
+                q.append(b)
+            elif roll < 18:
+                q.append(bases[(Int(state >> 60) + 1) % 4])
+            elif roll == 18:
+                q.append(b)
+                q.append(bases[Int(state >> 58) % 4])
+        refs.append(text_of(Span(r)))
+        qs.append(text_of(Span(q)))
+
+    var models: List[Scoring] = [
+        Scoring.uniform(1, -1, -1, -1),
+        Scoring.dna(),
+        Scoring.uniform(2, -2, -4, -2),
+        Scoring.uniform(4, -4, -8, -4),
+    ]
+    var want_scales: List[Int] = [1, 2, 2, 4]
+    var names: List[String] = ["s1_1m1m1m1", "s2_mm2", "s2_2m2m4m2", "s4_4m4m8m4"]
+
+    for m_idx in range(len(models)):
+        var scoring = models[m_idx].copy()
+        var pen = scoring.penalties().value()
+        assert_equal(pen.scale, want_scales[m_idx], String(names[m_idx], " expected scale"))
+        for eqx_flag in [True, False]:
+            var got = alignments(refs, qs, scoring, Mode.GLOBAL, eqx=eqx_flag, placement=Placement.on_cpu(4))
+            assert_equal(len(got), len(refs))
+            var saw_sso = List[Bool](length=6, fill=False)  # lengths 21..26
+            for i in range(len(refs)):
+                var single = align(refs[i], qs[i], scoring, Mode.GLOBAL, eqx=eqx_flag)
+                var lbl = String(names[m_idx], " eqx=", eqx_flag, " i=", i)
+                assert_equal(got[i].cost, single.cost, String(lbl, " cost"))
+                assert_equal(got[i].score, single.score, String(lbl, " score"))
+                assert_equal(got[i].reference_start, single.reference_start, String(lbl, " ref_start"))
+                assert_equal(got[i].reference_end, single.reference_end, String(lbl, " ref_end"))
+                assert_equal(got[i].query_start, single.query_start, String(lbl, " qry_start"))
+                assert_equal(got[i].query_end, single.query_end, String(lbl, " qry_end"))
+                assert_equal(got[i].cigar, single.cigar, String(lbl, " cigar"))
+                var clen = got[i].cigar.byte_length()
+                if clen >= 21 and clen <= 26:
+                    saw_sso[clen - 21] = True
+            for k in range(6):
+                assert_true(saw_sso[k], String(names[m_idx], " eqx=", eqx_flag, " missing SSO len ", 21 + k))
+
+    # Exact split-budget fallback right around `scale=2`:
+    # For `Scoring.uniform(2, -2, -4, -2)` (`scale=2`), a pair with wavefront cost `u` needs
+    # `2 * (u + 1) * (len1 + len2 + 1)` fronts. A buggy `scale=2` guard would divide `u` by 2 and
+    # falsely skip the split fallback when `2 * (u // 2 + 1) * (len1 + len2 + 1) <= budget // KEPT_BYTES < 2 * (u + 1) * (len1 + len2 + 1)`.
+    var s2 = Scoring.uniform(2, -2, -4, -2)
+    var s2_pen = s2.penalties().value()
+    assert_equal(s2_pen.scale, 2)
+    var probe_idx = 20  # divergent/normal pair inside batch with moderate cost
+    var probe_r = refs[probe_idx]
+    var probe_q = qs[probe_idx]
+    var probe_full = align(probe_r, probe_q, s2, Mode.GLOBAL, eqx=True)
+    var len_sum = probe_r.byte_length() + probe_q.byte_length()
+    var u_cost = (s2_pen.reward * len_sum - 2 * probe_full.score) // (2 * s2_pen.scale)
+    var exact_req = 2 * (u_cost + 1) * (len_sum + 1)
+    var wrong_half_req = 2 * (u_cost // 2 + 1) * (len_sum + 1)
+    assert_true(wrong_half_req < exact_req, "probe pair must separate true vs halved budget guard")
+    var mid_fronts = (wrong_half_req + exact_req) // 2
+    # Round to multiple of 60 = lcm(STORED_CELL_BYTES=12, KEPT_BYTES=5) so single & batch limits match exactly.
+    var tight_mem = ((mid_fronts * KEPT_BYTES) // 60) * 60
+    assert_true(wrong_half_req <= tight_mem // KEPT_BYTES, "tight_mem above halved guard")
+    assert_true(tight_mem // KEPT_BYTES < exact_req, "tight_mem below true unsplit guard")
+
+    for eqx_flag in [True, False]:
+        var got_tight = alignments(
+            refs, qs, s2, Mode.GLOBAL, eqx=eqx_flag, placement=Placement.on_cpu(4), max_memory=tight_mem
+        )
+        for i in range(len(refs)):
+            var single_tight = align(refs[i], qs[i], s2, Mode.GLOBAL, eqx=eqx_flag, max_memory=tight_mem)
+            var lbl = String("s2_tight eqx=", eqx_flag, " i=", i)
+            assert_equal(got_tight[i].cost, single_tight.cost, String(lbl, " cost"))
+            assert_equal(got_tight[i].score, single_tight.score, String(lbl, " score"))
+            assert_equal(got_tight[i].reference_start, single_tight.reference_start, String(lbl, " ref_start"))
+            assert_equal(got_tight[i].reference_end, single_tight.reference_end, String(lbl, " ref_end"))
+            assert_equal(got_tight[i].query_start, single_tight.query_start, String(lbl, " qry_start"))
+            assert_equal(got_tight[i].query_end, single_tight.query_end, String(lbl, " qry_end"))
+            assert_equal(got_tight[i].cigar, single_tight.cigar, String(lbl, " cigar"))
+
+    # Unknown-letter pairs mixed into a >64-pair batch: lanes must skip them so fallback raises cleanly.
+    var bad_refs = refs.copy()
+    var bad_qs = qs.copy()
+    bad_refs[4] = "ACGTNACGT"
+    bad_refs[37] = "acgtACGT"
+    bad_refs[71] = "XYZ"
+    bad_qs[95] = "ACGTQACGT"
+    for m_idx in range(len(models)):
+        var scoring = models[m_idx].copy()
+        for eqx_flag in [True, False]:
+            with assert_raises():
+                _ = alignments(bad_refs, bad_qs, scoring, Mode.GLOBAL, eqx=eqx_flag, placement=Placement.on_cpu(4))
+            with assert_raises():
+                _ = align(bad_refs[4], bad_qs[4], scoring, Mode.GLOBAL, eqx=eqx_flag)
 
 
 def main() raises:
