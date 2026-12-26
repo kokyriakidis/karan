@@ -949,28 +949,137 @@ def unsettle(refused: List[Bool], mut settled: List[Bool]):
             settled[index] = False
 
 
+@fieldwise_init
+struct _AlphabetFilter(Copyable, Movable):
+    """Fast per-byte membership test matching `code_table(alphabet) != UNKNOWN_SYMBOL`."""
+
+    comptime EMPTY = 0
+    comptime RAW_4 = 1
+    comptime FOLDED_4 = 2
+    comptime TABLE = 3
+
+    var mode: Int
+    var b0: UInt8
+    var b1: UInt8
+    var b2: UInt8
+    var b3: UInt8
+    var codes: Array[UInt8, 256]
+
+    @staticmethod
+    def from_codes(codes: Array[UInt8, 256]) -> Self:
+        """Builds a filter for `codes`: empty, raw `<= 4` bytes, case-folded ASCII `<= 4` letters, or table."""
+        var raw = Array[UInt8, 4](fill=0)
+        var raw_count = 0
+        var folded = Array[UInt8, 4](fill=0)
+        var folded_count = 0
+        var case_folded = True
+        for byte in range(256):
+            if codes[byte] == UNKNOWN_SYMBOL:
+                continue
+            if raw_count < 4:
+                raw[raw_count] = UInt8(byte)
+            raw_count += 1
+            var lower = byte | 0x20
+            var is_ascii_letter = lower >= 0x61 and lower <= 0x7A
+            if not is_ascii_letter or codes[byte ^ 0x20] == UNKNOWN_SYMBOL:
+                case_folded = False
+            elif byte >= 0x61:
+                if folded_count < 4:
+                    folded[folded_count] = UInt8(byte)
+                folded_count += 1
+        if raw_count == 0:
+            return Self(Self.EMPTY, 0, 0, 0, 0, codes.copy())
+        if raw_count <= 4:
+            var a = raw[0]
+            var b = raw[1] if raw_count > 1 else a
+            var c = raw[2] if raw_count > 2 else a
+            var d = raw[3] if raw_count > 3 else a
+            return Self(Self.RAW_4, a, b, c, d, codes.copy())
+        if case_folded and folded_count <= 4:
+            var a = folded[0]
+            var b = folded[1] if folded_count > 1 else a
+            var c = folded[2] if folded_count > 2 else a
+            var d = folded[3] if folded_count > 3 else a
+            return Self(Self.FOLDED_4, a, b, c, d, codes.copy())
+        return Self(Self.TABLE, 0, 0, 0, 0, codes.copy())
+
+    @always_inline
+    def _has_unknown_scalar(self, ptr: ImmPointer[UInt8, _], start: Int, length: Int) -> Bool:
+        for pos in range(start, length):
+            if self.codes[Int(ptr[unsafe_offset=pos])] == UNKNOWN_SYMBOL:
+                return True
+        return False
+
+    @always_inline
+    def has_unknown(self, text: String) -> Bool:
+        """True iff `text` contains any byte mapped to `UNKNOWN_SYMBOL`."""
+        var length = text.byte_length()
+        if length == 0:
+            return False
+        if self.mode == Self.EMPTY:
+            return True
+        var ptr = text.unsafe_ptr()
+        if self.mode == Self.TABLE:
+            return self._has_unknown_scalar(ptr, 0, length)
+        var v0 = SIMD[DType.uint8, 16](self.b0)
+        var v1 = SIMD[DType.uint8, 16](self.b1)
+        var v2 = SIMD[DType.uint8, 16](self.b2)
+        var v3 = SIMD[DType.uint8, 16](self.b3)
+        var pos = 0
+        if self.mode == Self.FOLDED_4:
+            while pos + 16 <= length:
+                var folded = ptr.unsafe_offset(pos).unsafe_load[width=16]() | UInt8(0x20)
+                if not (folded.eq(v0) | folded.eq(v1) | folded.eq(v2) | folded.eq(v3)).reduce_and():
+                    return True
+                pos += 16
+            if length >= 16:
+                if pos < length:
+                    var folded = ptr.unsafe_offset(length - 16).unsafe_load[width=16]() | UInt8(0x20)
+                    return not (folded.eq(v0) | folded.eq(v1) | folded.eq(v2) | folded.eq(v3)).reduce_and()
+                return False
+            return self._has_unknown_scalar(ptr, 0, length)
+        while pos + 16 <= length:
+            var chunk = ptr.unsafe_offset(pos).unsafe_load[width=16]()
+            if not (chunk.eq(v0) | chunk.eq(v1) | chunk.eq(v2) | chunk.eq(v3)).reduce_and():
+                return True
+            pos += 16
+        if length >= 16:
+            if pos < length:
+                var chunk = ptr.unsafe_offset(length - 16).unsafe_load[width=16]()
+                return not (chunk.eq(v0) | chunk.eq(v1) | chunk.eq(v2) | chunk.eq(v3)).reduce_and()
+            return False
+        return self._has_unknown_scalar(ptr, 0, length)
+
+
+def _unknown_letters(
+    firsts: List[String], seconds: List[String], codes_by_byte: Array[UInt8, 256], threads: Int
+) -> List[Bool]:
+    """Flags pairs holding a byte mapped to `UNKNOWN_SYMBOL` in `codes_by_byte`, using SIMD fast paths."""
+    var pairs = len(firsts)
+    var refused = List[Bool](length=pairs, fill=False)
+    if pairs == 0:
+        return refused^
+    var workers = max(min(short_workers(threads), pairs // 4096), 1)
+    var filter = _AlphabetFilter.from_codes(codes_by_byte)
+    var flags = refused.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def check_share(share: Int) {imm firsts, imm seconds, imm filter, imm pairs, imm workers, imm flags}:
+        """Flags the pairs of share `share` that hold a letter outside the alphabet."""
+        for index in range(pairs * share // workers, pairs * (share + 1) // workers):
+            if filter.has_unknown(firsts[index]) or filter.has_unknown(seconds[index]):
+                flags[unsafe_offset=index] = True
+
+    if workers == 1:
+        check_share(0)
+    else:
+        spread(check_share, workers, workers)
+    return refused^
+
+
 def unknown_letters(firsts: List[String], seconds: List[String], alphabet: String, threads: Int) -> List[Bool]:
     """Which pairs hold a letter outside `alphabet`, checked over `threads` threads (see `short_workers`). The
     lanes skip those, for their own calls to raise as they do."""
-    var pairs = len(firsts)
-    var workers = max(min(short_workers(threads), pairs // 4096), 1)
-    var codes_by_byte = code_table(alphabet)
-    var refused = List[Bool](length=pairs, fill=False)
-    var flags = refused.unsafe_ptr()
-
-    def check_share(share: Int) {imm firsts, imm seconds, imm codes_by_byte, imm pairs, imm workers, imm flags}:
-        """Flags the pairs of share `share` that hold a letter outside the alphabet."""
-        for index in range(pairs * share // workers, pairs * (share + 1) // workers):
-            var known = True
-            for letter in firsts[index].as_bytes():
-                known = known and codes_by_byte[Int(letter)] != UNKNOWN_SYMBOL
-            for letter in seconds[index].as_bytes():
-                known = known and codes_by_byte[Int(letter)] != UNKNOWN_SYMBOL
-            if not known:
-                flags[unsafe_offset=index] = True
-
-    spread(check_share, workers, workers)
-    return refused^
+    return _unknown_letters(firsts, seconds, code_table(alphabet), threads)
 
 
 def uniform_scores(scoring: Scoring) -> Optional[Tuple[Int, Int]]:
@@ -1079,6 +1188,8 @@ def laned_local_scores(
     past a sequence's end with two bytes the alphabet lacks, so a pair holding either is left for its own
     call."""
     var pairs = len(firsts)
+    if pairs == 0:
+        return List[Bool]()
     var workers = max(threads, 1)
     var uniform = uniform_scores(scoring)
     if not uniform:
@@ -1090,7 +1201,7 @@ def laned_local_scores(
             pads.append(UInt8(byte))
     if len(pads) < 2:
         return List[Bool](length=pairs, fill=False)
-    var refused = unknown_letters(firsts, seconds, scoring.alphabet, workers)
+    var refused = _unknown_letters(firsts, seconds, codes_by_byte, workers)
     var settled = refused.copy()
     var match_score, mismatch_score = uniform.value()
     _ = lane_local_scores(

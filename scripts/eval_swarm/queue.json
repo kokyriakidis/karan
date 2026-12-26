@@ -1701,6 +1701,125 @@
         }
       ],
       "submitted_at": "2026-12-26T02:07:49+00:00"
+    },
+    {
+      "id": "r8-1",
+      "title": "GCD local-cost normalization in lane_local.mojo for u8 SWIPE range doubling",
+      "category": "cpu-perf",
+      "pattern": "gcd-cost-scaling",
+      "target_files": [
+        "karan/lane_local.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w27-gcd-local-costs",
+      "created_at": "2026-12-26T02:44:50+00:00",
+      "updated_at": "2026-12-26T02:49:06+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T02:48:55+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 12118.749 ] 107 tests run: 107 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 10252.227 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_determinism  [ 11228.598 ] 19 tests run: 19 passed , 0 failed , 0 skipped \nok    test_redteam  [ 533.401 ] 15 tests run: 15 passed , 0 failed , 0 skipped \nTotal wall time: 61s (4 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added LocalCosts.gcd_scale()/scaled() and GCD cost normalization in lane_local_scores (when letters==0) and lane_local_ends (with divisibility check on unsettled positive known_scores and safe Int32 overflow guard when unscaling). Preserves pre-settled pairs and avoids early return before unscaling. Max LOC 112 (<=115), 0 DAG cycles across 46 modules, 0 warnings under -Werror and -D ASSERT=all -Werror; custom /tmp/k_r8_gcd_test.mojo parity test (scales 1/2/3/4/6, 1p/2p sym/asym, saturation 254g/255g/256g, sentinels, rev/known_scores, pre-settled, overflow guard) passed and cleaned up; board.py verify r8-1 PASS (test_alignment, test_ksw_ties, test_determinism, test_redteam).",
+      "review_history": [],
+      "submitted_at": "2026-12-26T02:49:06+00:00"
+    },
+    {
+      "id": "r8-2",
+      "title": "Direct padded and broadcast side_by_side fast paths plus legacy lane cleanup",
+      "category": "cpu-perf",
+      "pattern": "zero-staging-transpose",
+      "target_files": [
+        "karan/lanes.mojo",
+        "karan/engines.mojo",
+        "karan/batches.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w27-side-by-side-broadcast",
+      "created_at": "2026-12-26T02:44:50+00:00",
+      "updated_at": "2026-12-26T02:49:18+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T02:48:58+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 12208.895 ] 107 tests run: 107 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 10416.798 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_determinism  [ 11279.100 ] 19 tests run: 19 passed , 0 failed , 0 skipped \nok    test_redteam  [ 533.401 ] 15 tests run: 15 passed , 0 failed , 0 skipped \nTotal wall time: 45s (4 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added default @staticmethod is_broadcast()->False on trait Texts (True only on SpanTexts), zero-staging _side_by_side_broadcast using holds_sentinel once with full/partial masked forward/reverse/padded paths, enabled _side_by_side_direct for padded full forward groups with tail pad offset fixed to count-direct_end, removed dead alignments_in_lanes/spelled_from_lanes imports and updated docstring in batches.mojo, refactored alignment_in_lanes in engines.mojo to use spelled_alignments_in_lanes directly. Verified /tmp/k_r8_sbs_test.mojo across width=8,16,32,64 with -Werror and -D ASSERT=all -Werror (0 warnings), c/karan_c.mojo shared-lib build OK (-Werror), max LOC 106/93/89 (<=115), 0 import cycles, and board.py verify r8-2 PASS.",
+      "review_history": [],
+      "submitted_at": "2026-12-26T02:49:18+00:00"
+    },
+    {
+      "id": "r8-3",
+      "title": "SIMD unknown_letters fast path and scoring full-settlement check",
+      "category": "cpu-perf",
+      "pattern": "simd-alphabet-check",
+      "target_files": [
+        "karan/scoring.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_determinism"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w27-simd-unknown-letters",
+      "created_at": "2026-12-26T02:44:50+00:00",
+      "updated_at": "2026-12-26T02:49:17+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T02:49:06+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10004.057 ] 107 tests run: 107 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9458.901 ] 19 tests run: 19 passed , 0 failed , 0 skipped \nTotal wall time: 58s (2 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added _AlphabetFilter (EMPTY, RAW_4, FOLDED_4, TABLE) 16-byte SIMD fast path and early-exit scalar fallback to unknown_letters in karan/scoring.mojo, short-circuiting seconds[i] when firsts[i] fails and bypassing spread when workers==1. Reused code_table in laned_local_scores with pairs==0 early return; confirmed host_batch_scores already returns early when remaining==0. Verified exact byte-for-byte parity vs naive code_table across 0x00..0xFF (-Werror) and UTF-8+ASCII (-D ASSERT=all -Werror), 0 warnings, max fn 83 LOC, 0 DAG cycles, and board verify PASS. 50k x 150bp microbench: DNA raw 5.16ms->0.64ms(1t)/0.48ms(4t), DNA folded 5.74ms->0.70ms(1t)/0.44ms(4t), protein early-exit 4.67ms->0.22ms(1t).",
+      "review_history": [],
+      "submitted_at": "2026-12-26T02:49:17+00:00"
+    },
+    {
+      "id": "r8-4",
+      "title": "Round 8 GCD local-cost, side_by_side broadcast/padded, and SIMD unknown_letters torture tests",
+      "category": "validation",
+      "pattern": "adversarial-coverage",
+      "target_files": [
+        "tests/test_redteam.mojo",
+        "tests/test_determinism.mojo",
+        "tests/test_alignment.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-26T02:44:50+00:00",
+      "updated_at": "2026-12-26T02:44:50+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
     }
   ]
 }

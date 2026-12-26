@@ -70,6 +70,12 @@ trait Texts(ImplicitlyCopyable, TrivialRegisterPassable):
         """Sequence `index`'s first byte."""
         ...
 
+    @always_inline
+    @staticmethod
+    def is_broadcast() -> Bool:
+        """Whether every index refers to the same byte sequence (`SpanTexts`)."""
+        return False
+
 
 @fieldwise_init
 struct StringTexts(Texts, TrivialRegisterPassable):
@@ -112,6 +118,11 @@ struct SpanTexts(Texts, TrivialRegisterPassable):
     @always_inline
     def letters(self, index: Int) -> ImmPointer[UInt8, ImmUntrackedOrigin]:
         return self.bytes
+
+    @always_inline
+    @staticmethod
+    def is_broadcast() -> Bool:
+        return True
 
 
 @fieldwise_init
@@ -692,7 +703,7 @@ def pair_has_sentinel[R: Texts, Q: Texts](references: R, queries: Q, index: Int)
 def _side_by_side_direct[
     T: Texts, width: Int
 ](texts: T, members: List[Int], stride: Int, target: MutPointer[UInt8, _]) -> Tuple[Int, SIMD[DType.uint8, 64]]:
-    """Transposes full forward unpadded blocks up to the shortest lane directly into `target`."""
+    """Transposes full forward blocks up to the shortest lane directly into `target`."""
     comptime groups = width // 8
     comptime bytes = byte_order()
     comptime words = word_order[groups]()
@@ -746,7 +757,7 @@ def _side_by_side_stage[
         if pad >= 0:
             # Sixteen at a time, then the rest: padding is never folded into `max_tail`.
             var fill = SIMD[DType.uint8, CHUNK](UInt8(pad))
-            var position = count
+            var position = count - direct_end
             while position + CHUNK <= tail_stride:
                 destination.unsafe_offset(position).unsafe_store(fill)
                 position += CHUNK
@@ -818,6 +829,62 @@ def _side_by_side_flush[
             target.unsafe_offset(start * width).unsafe_bitcast[UInt64]().unsafe_store(turned.shuffle[words]())
 
 
+@always_inline
+def _side_by_side_broadcast[
+    T: Texts, width: Int
+](texts: T, member_count: Int, stride: Int, target: MutPointer[UInt8, _], reverse: Bool, pad: Int,) -> Bool:
+    """Broadcasts a single shared sequence across `member_count` lanes with one sentinel scan and no staging."""
+    var src = texts.letters(0)
+    var count = texts.length(0)
+    debug_assert(count <= stride, "broadcast text exceeds stride")
+    var has_sentinel = holds_sentinel(src, count)
+    if member_count == width:
+        if reverse:
+            for p in range(count):
+                target.unsafe_offset(p * width).unsafe_store[alignment=1](
+                    SIMD[DType.uint8, width](src[unsafe_offset=count - 1 - p])
+                )
+        else:
+            for p in range(count):
+                target.unsafe_offset(p * width).unsafe_store[alignment=1](
+                    SIMD[DType.uint8, width](src[unsafe_offset=p])
+                )
+        if pad >= 0:
+            var fill = SIMD[DType.uint8, width](UInt8(pad))
+            for p in range(count, stride):
+                target.unsafe_offset(p * width).unsafe_store[alignment=1](fill)
+        return has_sentinel
+
+    var lanes = SIMD[DType.uint8, width](0)
+    comptime for i in range(width):
+        lanes[i] = UInt8(i)
+    var mask = lanes.lt(UInt8(member_count))
+    if pad >= 0:
+        var fill = SIMD[DType.uint8, width](UInt8(pad))
+        if reverse:
+            for p in range(count):
+                var byte = SIMD[DType.uint8, width](src[unsafe_offset=count - 1 - p])
+                target.unsafe_offset(p * width).unsafe_store[alignment=1](mask.select(byte, fill))
+        else:
+            for p in range(count):
+                var byte = SIMD[DType.uint8, width](src[unsafe_offset=p])
+                target.unsafe_offset(p * width).unsafe_store[alignment=1](mask.select(byte, fill))
+        for p in range(count, stride):
+            target.unsafe_offset(p * width).unsafe_store[alignment=1](fill)
+    else:
+        if reverse:
+            for p in range(count):
+                target.unsafe_offset(p * width).unsafe_store[alignment=1](
+                    SIMD[DType.uint8, width](src[unsafe_offset=count - 1 - p])
+                )
+        else:
+            for p in range(count):
+                target.unsafe_offset(p * width).unsafe_store[alignment=1](
+                    SIMD[DType.uint8, width](src[unsafe_offset=p])
+                )
+    return has_sentinel
+
+
 def side_by_side[
     T: Texts, width: Int
 ](
@@ -833,18 +900,21 @@ def side_by_side[
     `target[p width:(p + 1) width]`, returning whether any lane's real bytes `[0..count)` hold
     `>= FIRST_SENTINEL` (padding bytes are never inspected).
 
-    For a full forward unpadded group (`width >= 8`), interior blocks up to every lane's shortest
-    prefix transpose straight from the source texts into `target` with no `staging` copy, accumulating
-    the maximum byte over the loaded vectors. Only unequal-length tails, partial groups, reversed
-    copies, or padded groups touch `staging`."""
+    Broadcast texts (`T.is_broadcast()`, e.g. `SpanTexts`) splat the single shared sequence directly
+    into `target` with one sentinel scan and no `staging` copy. For a full forward group (`width >= 8`),
+    interior blocks up to every lane's shortest prefix transpose straight from the source texts into
+    `target` with no `staging` copy, accumulating the maximum byte over the loaded vectors. Only
+    unequal-length tails, partial groups, or reversed copies touch `staging`."""
     var member_count = len(members)
     if member_count == 0:
         return False
     var stride = ceildiv(max(length, 1), BLOCK) * BLOCK
+    comptime if T.is_broadcast():
+        return _side_by_side_broadcast[T, width](texts, member_count, stride, target, reverse, pad)
     var direct_end = 0
     var max_direct = SIMD[DType.uint8, 64](0)
     comptime if width >= 8:
-        if not reverse and pad < 0 and member_count == width:
+        if not reverse and member_count == width:
             direct_end, max_direct = _side_by_side_direct[T, width](texts, members, stride, target)
             if direct_end == stride:
                 return max_direct.reduce_max() >= FIRST_SENTINEL

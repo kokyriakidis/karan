@@ -5,7 +5,7 @@ query) per lane, sweeping the whole matrix a row at a time as SWIPE does (Rognes
 
 from std.atomic import Atomic
 from std.bit import count_leading_zeros
-from std.math import ceildiv
+from std.math import ceildiv, gcd
 from std.sys import llvm_intrinsic, simd_width_of
 
 from .common import next_share, short_workers, spread
@@ -98,6 +98,92 @@ struct LocalCosts(ImplicitlyCopyable, TrivialRegisterPassable):
             losing = losing and max(self.deletion_extend2, self.insertion_extend2) <= 0
         return losing
 
+    def gcd_scale(self) -> Int:
+        """Largest positive integer dividing every active cost field, or 1 if none exceeds 1."""
+        var g = abs(self.hit)
+        g = gcd(g, abs(self.mismatch))
+        g = gcd(g, abs(self.deletion_open))
+        g = gcd(g, abs(self.deletion_extend))
+        g = gcd(g, abs(self.insertion_open))
+        g = gcd(g, abs(self.insertion_extend))
+        if self.pieces == 2:
+            g = gcd(g, abs(self.deletion_open2))
+            g = gcd(g, abs(self.deletion_extend2))
+            g = gcd(g, abs(self.insertion_open2))
+            g = gcd(g, abs(self.insertion_extend2))
+        return g if g > 1 else 1
+
+    def scaled(self, factor: Int) -> Self:
+        """Returns a copy with every cost field divided by `factor`, preserving `pieces`."""
+        return Self(
+            self.hit // factor,
+            self.mismatch // factor,
+            self.deletion_open // factor,
+            self.deletion_extend // factor,
+            self.insertion_open // factor,
+            self.insertion_extend // factor,
+            self.pieces,
+            self.deletion_open2 // factor,
+            self.deletion_extend2 // factor,
+            self.insertion_open2 // factor,
+            self.insertion_extend2 // factor,
+        )
+
+
+def _snapshot_settled(pairs: Int, settled: MutPointer[Bool, _]) -> List[Bool]:
+    """Copies the current `settled` flags for `0..pairs` before running scaled stages."""
+    var snap = List[Bool](unsafe_uninit_length=pairs)
+    var ptr = snap.unsafe_ptr()
+    for i in range(pairs):
+        ptr[unsafe_offset=i] = settled[unsafe_offset=i]
+    return snap^
+
+
+def _scale_newly_settled(
+    pairs: Int,
+    scale: Int,
+    before: List[Bool],
+    scores_out: MutPointer[Int32, _],
+    settled: MutPointer[Bool, _],
+) -> Int:
+    """Multiplies `scores_out` by `scale` for pairs settled after `before`; unsettles any Int32 overflow."""
+    var factor = Int64(scale)
+    var before_ptr = before.unsafe_ptr()
+    var unsettled_back = 0
+    for i in range(pairs):
+        if settled[unsafe_offset=i] and not before_ptr[unsafe_offset=i]:
+            var unscaled = Int64(scores_out[unsafe_offset=i]) * factor
+            if unscaled <= Int64(Int32.max):
+                scores_out[unsafe_offset=i] = Int32(unscaled)
+            else:
+                settled[unsafe_offset=i] = False
+                unsettled_back += 1
+    return unsettled_back
+
+
+def _try_scale_known_scores(
+    pairs: Int,
+    scale: Int,
+    settled: MutPointer[Bool, _],
+    known_ptr: Pointer[Int32, ImmUntrackedOrigin],
+) -> Tuple[Bool, List[Int32]]:
+    """If every unsettled positive `known_scores` entry divides by `scale`, returns `(True, scaled_copy)`."""
+    var factor = Int32(scale)
+    for i in range(pairs):
+        if not settled[unsafe_offset=i]:
+            var k = known_ptr[unsafe_offset=i]
+            if k > 0 and k % factor != 0:
+                return (False, List[Int32]())
+    var scaled_known = List[Int32](unsafe_uninit_length=pairs)
+    var out_ptr = scaled_known.unsafe_ptr()
+    for i in range(pairs):
+        if not settled[unsafe_offset=i]:
+            var k = known_ptr[unsafe_offset=i]
+            out_ptr[unsafe_offset=i] = k // factor if k > 0 else k
+        else:
+            out_ptr[unsafe_offset=i] = 0
+    return (True, scaled_known^)
+
 
 def lane_local_scores[
     R: Texts, Q: Texts
@@ -128,21 +214,27 @@ def lane_local_scores[
     that."""
     if not costs.pads_lose() or pairs == 0:
         return 0
+    var scale = costs.gcd_scale() if letters == 0 else 1
+    var run_costs = costs.scaled(scale) if scale > 1 else costs
+    var before = _snapshot_settled(pairs, settled) if scale > 1 else List[Bool]()
     var byte_settled = 0
-    if _u8_eligible(costs, letters):
-        var all_settled: Bool
+    var all_settled = False
+    if _u8_eligible(run_costs, letters):
         byte_settled, all_settled = _local_stage_u8(
-            pairs, references, queries, costs, pads, workers, scores_out, settled
+            pairs, references, queries, run_costs, pads, workers, scores_out, settled
         )
-        if all_settled:
-            return byte_settled
-    var narrow = local_stage[R, Q, DType.int16](
-        pairs, references, queries, costs, pads, workers, scores_out, settled, letters, table
-    )
-    var wide = local_stage[R, Q, DType.int32](
-        pairs, references, queries, costs, pads, workers, scores_out, settled, letters, table
-    )
-    return byte_settled + narrow + wide
+    var settled_total = byte_settled
+    if not all_settled:
+        var narrow = local_stage[R, Q, DType.int16](
+            pairs, references, queries, run_costs, pads, workers, scores_out, settled, letters, table
+        )
+        var wide = local_stage[R, Q, DType.int32](
+            pairs, references, queries, run_costs, pads, workers, scores_out, settled, letters, table
+        )
+        settled_total += narrow + wide
+    if scale > 1:
+        settled_total -= _scale_newly_settled(pairs, scale, before, scores_out, settled)
+    return settled_total
 
 
 def local_width[value: DType]() -> Int:
@@ -1617,14 +1709,25 @@ def lane_local_ends[
     var known_ptr = (
         known_scores.value() if has_known else Pointer(to=dummy).as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
     )
+    var scale = costs.gcd_scale()
+    var scaled_known = List[Int32]()
+    if scale > 1 and has_known:
+        var ok: Bool
+        ok, scaled_known = _try_scale_known_scores(pairs, scale, settled, known_ptr)
+        if ok:
+            known_ptr = scaled_known.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        else:
+            scale = 1
+    var run_costs = costs.scaled(scale) if scale > 1 else costs
+    var before = _snapshot_settled(pairs, settled) if scale > 1 else List[Bool]()
     var byte_settled = 0
-    if _u8_eligible(costs, 0):
-        var all_settled: Bool
+    var all_settled = False
+    if _u8_eligible(run_costs, 0):
         byte_settled, all_settled = _local_ends_stage_u8(
             pairs,
             references,
             queries,
-            costs,
+            run_costs,
             pads,
             workers,
             scores_out,
@@ -1635,36 +1738,40 @@ def lane_local_ends[
             has_known,
             known_ptr,
         )
-        if all_settled:
-            return byte_settled
-    var narrow = _local_ends_stage[R, Q, DType.int16](
-        pairs,
-        references,
-        queries,
-        costs,
-        pads,
-        workers,
-        scores_out,
-        ref_ends_out,
-        qry_ends_out,
-        settled,
-        reverse,
-        has_known,
-        known_ptr,
-    )
-    var wide = _local_ends_stage[R, Q, DType.int32](
-        pairs,
-        references,
-        queries,
-        costs,
-        pads,
-        workers,
-        scores_out,
-        ref_ends_out,
-        qry_ends_out,
-        settled,
-        reverse,
-        has_known,
-        known_ptr,
-    )
-    return byte_settled + narrow + wide
+    var settled_total = byte_settled
+    if not all_settled:
+        var narrow = _local_ends_stage[R, Q, DType.int16](
+            pairs,
+            references,
+            queries,
+            run_costs,
+            pads,
+            workers,
+            scores_out,
+            ref_ends_out,
+            qry_ends_out,
+            settled,
+            reverse,
+            has_known,
+            known_ptr,
+        )
+        var wide = _local_ends_stage[R, Q, DType.int32](
+            pairs,
+            references,
+            queries,
+            run_costs,
+            pads,
+            workers,
+            scores_out,
+            ref_ends_out,
+            qry_ends_out,
+            settled,
+            reverse,
+            has_known,
+            known_ptr,
+        )
+        settled_total += narrow + wide
+    if scale > 1:
+        settled_total -= _scale_newly_settled(pairs, scale, before, scores_out, settled)
+    _ = scaled_known^
+    return settled_total

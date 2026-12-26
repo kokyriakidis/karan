@@ -1,5 +1,5 @@
 """
-Many pairs at once: the lanes for short pairs (`distances_in_lanes`, `alignments_in_lanes`), the rest one at a time
+Many pairs at once: the lanes for short pairs (`distances_in_lanes`, `spelled_alignments_in_lanes`), the rest one at a time
 over the threads asked for, longest first (`longest_first`, `each_pair`), each through `engines`, and the GPU's
 unit-cost distances (`gpu_distances`). A pair that fails raises, after the rest, as a serial loop would first.
 """
@@ -12,12 +12,10 @@ from .device_edit import MAX_PATTERN_WORDS, device_edit_distances
 from .engines import (
     aligned_within,
     alignment_from_lanes,
-    alignments_in_lanes,
     cost_within,
     distances_in_lanes,
     optional,
     spelled_alignments_in_lanes,
-    spelled_from_lanes,
 )
 from .errors import AlignmentError
 from .gap_affine import outside

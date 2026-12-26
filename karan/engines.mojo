@@ -131,14 +131,11 @@ def alignment_in_lanes(
     eqx: Bool,
     limit: Int,
 ) -> Optional[Optional[Alignment]]:
-    """The pair's capped alignment as a batch of it alone settles it in the lanes (see `alignments_in_lanes`),
-    or None when they leave it (see `distance_in_lanes`)."""
-    var laned = List[Optional[Int]](length=1, fill=None)
-    var paths = List[List[UInt8]](capacity=1)
-    paths.append(List[UInt8]())
-    var spans = List[Int](length=4, fill=0)
+    """The pair's capped alignment as a batch of it alone settles it in the lanes
+    (see `spelled_alignments_in_lanes`), or None when they leave it (see `distance_in_lanes`)."""
+    var out = List[Optional[Alignment]](length=1, fill=None)
     var settled = List[Bool](length=1, fill=False)
-    var penalties = alignments_in_lanes(
+    var settled_count = spelled_alignments_in_lanes(
         1,
         SpanTexts.of(reference),
         SpanTexts.of(query),
@@ -147,32 +144,15 @@ def alignment_in_lanes(
         band,
         max_cost,
         ties,
+        eqx,
         1,
         limit,
-        laned.unsafe_ptr(),
-        paths.unsafe_ptr(),
-        spans.unsafe_ptr(),
+        out.unsafe_ptr(),
         settled.unsafe_ptr(),
     )
-    if not settled[0]:
+    if settled_count == 0 or not settled[0]:
         return None
-    if not laned[0]:
-        return Optional[Optional[Alignment]](Optional[Alignment]())
-    var moves = List[UInt8]()
-    swap(moves, paths[0])
-    var spelled = alignment_from_lanes(
-        reference,
-        query,
-        laned[0].value(),
-        moves^,
-        spans.unsafe_ptr(),
-        penalties.value(),
-        eqx,
-        limit,
-    )
-    if not spelled:
-        return None
-    return Optional[Optional[Alignment]](spelled^)
+    return Optional[Optional[Alignment]](out.pop())
 
 
 def cost_within(
