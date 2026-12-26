@@ -1542,6 +1542,124 @@
         }
       ],
       "submitted_at": "2026-12-26T01:32:09+00:00"
+    },
+    {
+      "id": "r7-1",
+      "title": "Target-aware W32 u8 SWIPE with 2-row skewed kernel and defensive _target_vector clamp",
+      "category": "cpu-perf",
+      "pattern": "skewed-u8-swipe",
+      "target_files": [
+        "karan/lane_local.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w24-skewed-swipe",
+      "created_at": "2026-12-26T01:51:22+00:00",
+      "updated_at": "2026-12-26T01:57:09+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T01:56:57+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10037.096 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 8950.970 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9458.655 ] 18 tests run: 18 passed , 0 failed , 0 skipped \nok    test_redteam  [ 427.585 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nTotal wall time: 33s (4 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Set local_width[DType.uint8]()=max(32, simd_width_of[DType.uint8]()) (32 on NEON/AVX2, 64 on AVX-512; int16/int32 unchanged at 32/16), decomposed _local_band_scores_u8 into _U8Costs + _local_u8_single_row + _local_u8_pair_rows (2-row skewed lockstep for pieces==1 and pieces==2 with empty/col==1/odd-row handling and sentinel flag preserved), and added defensive min(k, CAP) clamp in _target_vector using Scalar[value].max/Int32.max. Max function LOC=109 (_local_stage_u8), 0 DAG cycles, 0 warnings under -Werror and -D ASSERT=all -Werror. Parity test vs scored.end_of (60 rows x cols shapes, 1p/2p sym/asym, sat 253..300, sentinels 0xFE/0xFF incl empty, lane_local_ends known>=256 fwd/rev, _target_vector clamp) PASS in release and ASSERT=all. Direct 4096x300x300 u8 micro-bench (load 3.37): W64_single=17.610 ms, W32_single=18.711 ms, W32_skewed=16.761 ms (-4.8% vs W64_single, -10.4% vs W32_single), lane_local_scores 1t=17.511 ms / 18t=1.652 ms. wave_bench median-of-3 (load 4.07, vs r7_baseline): search_local_4k_18t 5.976->5.307 ms (best 4.841 ms), search_local_4k_1t 26.941->27.935 ms, batch_local_20k_1t 45.829->48.169 ms (tabled int16), batch_local_20k_18t 4.666->4.676 ms. board.py verify r7-1 PASS.",
+      "review_history": [],
+      "submitted_at": "2026-12-26T01:57:09+00:00"
+    },
+    {
+      "id": "r7-2",
+      "title": "Switch c/karan_c.mojo alignments_part to zero-alloc spelled_alignments_in_lanes and expand C++ parity tests",
+      "category": "cpu-c-api",
+      "pattern": "fused-c-spelling",
+      "target_files": [
+        "c/karan_c.mojo",
+        "tests/test_c_api.cpp"
+      ],
+      "acceptance_cmds": [
+        "pixi run test-c"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w24-c-fused-spelling",
+      "created_at": "2026-12-26T01:51:22+00:00",
+      "updated_at": "2026-12-26T01:55:39+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T01:55:23+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "pixi run test-c",
+            "returncode": 0,
+            "stdout_tail": "/Users/kokyriakidis/repos/karan/build/c: libkaran.dylib for apple-m1 with 7 runtime libraries,  11M\nC API: every check passed",
+            "stderr_tail": "\u2728 Pixi task (build-c): bash scripts/build_c.sh\n/Users/kokyriakidis/repos/karan/build/c/libkaran.dylib: replacing existing signature\n\n\u2728 Pixi task (test-c): c++ -std=c++17 -O2 -pthread -I build/c tests/test_c_api.cpp -L build/c -lkaran -Wl,-rpath,$PIXI_PROJECT_ROOT/build/c -o build/test_c_api && ./build/test_c_api"
+          }
+        ]
+      },
+      "summary": "Refactored c/karan_c.mojo alignments_part (103 -> 76 LOC; max top-level fn 89 LOC) to call zero-alloc spelled_alignments_in_lanes directly into List[Optional[Alignment]], removing found/paths/spans/laned allocations and unused imports (alignments_in_lanes, spelled_from_lanes, Penalties) while keeping ABOVE_MAX/OUTSIDE_BAND and unsettled fallback semantics identical. Expanded tests/test_c_api.cpp with parity checks across ties={0,1,2} x eqx={0,1} x threads={1,4} (global+infix), narrow band refusals (KARAN_OUTSIDE_BAND uncapped / KARAN_ABOVE_MAX capped), and exact 23-byte SSO boundary CIGAR lengths (21..29, 32). verify r7-2: PASS (pixi run test-c, 0 Mojo warnings, 0 new C++ warnings under -Wall -Wextra -Werror; only 4 pre-existing -Wmissing-field-initializers on end_bonus in build/c/karan.h and tests/test_c_api.cpp:280).",
+      "review_history": [],
+      "submitted_at": "2026-12-26T01:55:39+00:00"
+    },
+    {
+      "id": "r7-3",
+      "title": "Switch karan/scoring.mojo laned_alignments to zero-alloc lane_spelled_alignments",
+      "category": "cpu-perf",
+      "pattern": "fused-scoring-spelling",
+      "target_files": [
+        "karan/scoring.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_determinism"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w24-scoring-fused-spelling",
+      "created_at": "2026-12-26T01:51:22+00:00",
+      "updated_at": "2026-12-26T01:55:52+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T01:55:40+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10230.868 ] 106 tests run: 106 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9577.231 ] 18 tests run: 18 passed , 0 failed , 0 skipped \nTotal wall time: 48s (2 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Refactored karan/scoring.mojo laned_alignments (84->55 LOC) to call lane_spelled_alignments directly, eliminating costs/paths lists, per-pair move-list heap allocations, and the spell_share spread barrier. Critical catch: LaneCosts.of_penalties(found) is already divided by found.scale (wavefront units), so passed scale=1 to lane_spelled_alignments (preventing double-division in _fits_unsplit_budget) and computed score via found.score(aln.cost, aln.reference_end + aln.query_end). Verified zero warnings under -Werror and -D ASSERT=all -Werror with /tmp/k_scoring_fused_test (scale=1/2/4, exact +-KEPT_BYTES split-budget boundary, zero-mem, unknown letters, empty seqs, sentinels, 23-byte SSO boundary, eqx=True/False, threads=1/4/18), max LOC 83, 0 DAG cycles, and board.py verify r7-3 PASS (test_alignment, test_determinism).",
+      "review_history": [],
+      "submitted_at": "2026-12-26T01:55:52+00:00"
+    },
+    {
+      "id": "r7-4",
+      "title": "Round 7 skewed SWIPE, clamp, and scoring fused-spelling torture tests plus ASSERT=all -Werror check",
+      "category": "validation",
+      "pattern": "adversarial-coverage",
+      "target_files": [
+        "tests/test_redteam.mojo",
+        "tests/test_determinism.mojo",
+        "tests/test_alignment.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-26T01:51:22+00:00",
+      "updated_at": "2026-12-26T01:51:22+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
     }
   ]
 }

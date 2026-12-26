@@ -70,8 +70,8 @@ from .lanes import (
     CodeTexts,
     LaneCosts,
     StringTexts,
-    lane_alignments,
     lane_distances,
+    lane_spelled_alignments,
 )
 from .ksw2 import ksw_extension_stop
 from .modes import Alignment, Anchor, Band, Costs, Mode
@@ -1025,10 +1025,10 @@ def laned_alignments(
 ) -> List[Bool]:
     """Writes the global alignment of every pair the lanes settle to `alignments_out`, and returns which pairs
     those were, under a table of one match and one mismatch score. Each is the alignment `scoring_alignment`
-    gives, the wavefront's path by `Ties.LEFT`, traced from the decisions a group's band kept within `budget`
-    bytes (see `lanes.lane_alignments`). A pair is left for its own call if it holds a letter outside the
-    alphabet, if a side is empty, or if the searches might split it for memory, since each piece of a split
-    would follow the tie rule on its own."""
+    gives, the wavefront's path by `Ties.LEFT`, traced and spelled directly inside the lane workers within
+    `budget` bytes (see `lanes.lane_spelled_alignments`). A pair is left for its own call if it holds a letter
+    outside the alphabet, if a side is empty, or if the searches might split it for memory, since each piece of
+    a split would follow the tie rule on its own."""
     var pairs = len(firsts)
     var workers = max(threads, 1)
     var penalties = scoring.penalties()
@@ -1037,11 +1037,10 @@ def laned_alignments(
     var found = penalties.value()
     var refused = unknown_letters(firsts, seconds, scoring.alphabet, workers)
     var settled = refused.copy()
-    var costs = List[Optional[Int]](length=pairs, fill=None)
-    var paths = List[List[UInt8]](capacity=pairs)
-    for _ in range(pairs):
-        paths.append(List[UInt8]())
-    _ = lane_alignments(
+    var spelled = List[Optional[Alignment]](length=pairs, fill=None)
+    # `LaneCosts.of_penalties(found)` is already divided by `found.scale`, so `aln.cost` is already in
+    # wavefront units; pass `scale=1` so the split-budget guard checks `2 * (cost + 1) * (len1 + len2 + 1)`.
+    _ = lane_spelled_alignments(
         pairs,
         StringTexts.of(firsts),
         StringTexts.of(seconds),
@@ -1051,50 +1050,24 @@ def laned_alignments(
         True,
         workers,
         budget,
-        costs.unsafe_ptr(),
-        paths.unsafe_ptr(),
+        1,
+        budget // KEPT_BYTES,
+        eqx,
+        spelled.unsafe_ptr(),
         settled.unsafe_ptr(),
     )
     unsettle(refused, settled)
-    var settled_ptr = settled.unsafe_ptr()
-    var cost_ptr = costs.unsafe_ptr()
-    var path_ptr = paths.unsafe_ptr()
-    var spell_workers = max(min(workers, pairs // 4096), 1)
-
-    def spell_share(
-        share: Int,
-    ) {
-        imm firsts,
-        imm seconds,
-        imm found,
-        imm eqx,
-        imm pairs,
-        imm spell_workers,
-        imm budget,
-        imm settled_ptr,
-        imm cost_ptr,
-        imm path_ptr,
-        imm alignments_out,
-    }:
-        """Spells the CIGAR of each pair of share `share` the lanes traced, and unsettles any the searches
-        could have split."""
-        for index in range(pairs * share // spell_workers, pairs * (share + 1) // spell_workers):
-            if not settled_ptr[unsafe_offset=index]:
-                continue
-            var cost = cost_ptr[unsafe_offset=index].value()
-            var columns = firsts[index].byte_length()
-            var rows = seconds[index].byte_length()
-            # The searches split a pair whose fronts outgrow the budget's entries, which they cannot below this.
-            if 2 * (cost + 1) * (columns + rows + 1) > budget // KEPT_BYTES:
-                settled_ptr[unsafe_offset=index] = False
-                continue
-            var moves = List[UInt8]()
-            swap(moves, path_ptr[unsafe_offset=index])
-            var score = found.score(cost, columns + rows)
-            var cigar = cigar_of(firsts[index], seconds[index], moves^, cost, found, eqx)
-            alignments_out[unsafe_offset=index] = Alignment(-score, score, cigar^, 0, columns, 0, rows)
-
-    spread(spell_share, spell_workers, spell_workers)
+    for index in range(pairs):
+        if not settled[index]:
+            continue
+        if not spelled[index]:
+            settled[index] = False
+            continue
+        var aln = spelled[index].take()
+        var score = found.score(aln.cost, aln.reference_end + aln.query_end)
+        aln.cost = -score
+        aln.score = score
+        alignments_out[unsafe_offset=index] = aln^
     return settled^
 
 

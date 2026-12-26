@@ -6,7 +6,7 @@ query) per lane, sweeping the whole matrix a row at a time as SWIPE does (Rognes
 from std.atomic import Atomic
 from std.bit import count_leading_zeros
 from std.math import ceildiv
-from std.sys import llvm_intrinsic
+from std.sys import llvm_intrinsic, simd_width_of
 
 from .common import next_share, short_workers, spread
 from .lanes import BLOCK, TABLE_ENTRIES, Texts, lanes_of, pair_has_sentinel, side_by_side
@@ -146,12 +146,11 @@ def lane_local_scores[
 
 
 def local_width[value: DType]() -> Int:
-    """A local score's lanes a group: 64 in unsigned 8 bits, 32 in 16 bits, and 16 in 32, several
-    registers' worth where the CPU's are narrower: on the M2's 128 bits a step of 32 lanes, four registers'
-    work with none waiting on another, scored 20,000 references against a read in 83 ms where one register's
-    8 took 160, and 20,000 pairs under a table in 108 where they took 230."""
+    """A local score's lanes a group: at least 32 in unsigned 8 bits (64 on AVX-512), 32 in 16 bits, and
+    16 in 32, several registers' worth where the CPU's are narrower: on NEON, 32 lanes of `uint8` avoid the
+    register spills of 64 lanes and expose finer group granularity while keeping 32 in 16 bits and 16 in 32."""
     comptime if value == DType.uint8:
-        return max(lanes_of[DType.uint8](), 64)
+        return max(32, simd_width_of[DType.uint8]())
     return max(lanes_of[value](), 32 if value == DType.int16 else 16)
 
 
@@ -272,7 +271,7 @@ def _score_local_group_u8[
     scores_out: MutPointer[Int32, _],
     settled: MutPointer[Bool, _],
 ) -> Tuple[Int, Int]:
-    """Score one 64-lane unsigned byte group, returning `(settled_count, sentinel_skipped_count)`."""
+    """Score one unsigned byte group, returning `(settled_count, sentinel_skipped_count)`."""
     comptime WIDTH = local_width[DType.uint8]()
     space.members.clear()
     for slot in range(group * WIDTH, min(held_pairs, (group + 1) * WIDTH)):
@@ -408,6 +407,154 @@ def _local_stage_u8[
     return (total_settled, total_settled == held_pairs)
 
 
+@fieldwise_init
+struct _U8Costs[width: Int](ImplicitlyCopyable, TrivialRegisterPassable):
+    """Broadcast unsigned 8-bit SWIPE cost magnitudes for one SIMD lane group."""
+
+    var hit: SIMD[DType.uint8, Self.width]
+    var mismatch: SIMD[DType.uint8, Self.width]
+    var del_open: SIMD[DType.uint8, Self.width]
+    var del_extend: SIMD[DType.uint8, Self.width]
+    var ins_open: SIMD[DType.uint8, Self.width]
+    var ins_extend: SIMD[DType.uint8, Self.width]
+    var del_open2: SIMD[DType.uint8, Self.width]
+    var del_extend2: SIMD[DType.uint8, Self.width]
+    var ins_open2: SIMD[DType.uint8, Self.width]
+    var ins_extend2: SIMD[DType.uint8, Self.width]
+
+
+@always_inline
+def _local_u8_single_row[
+    pieces: Int
+](
+    row: Int,
+    columns: Int,
+    row_source: ImmPointer[UInt8, _],
+    column_source: ImmPointer[UInt8, _],
+    scores: MutPointer[SIMD[DType.uint8, local_width[DType.uint8]()], _],
+    deletions: MutPointer[SIMD[DType.uint8, local_width[DType.uint8]()], _],
+    deletions2: MutPointer[SIMD[DType.uint8, local_width[DType.uint8]()], _],
+    c: _U8Costs[local_width[DType.uint8]()],
+    mut best: SIMD[DType.uint8, local_width[DType.uint8]()],
+):
+    """Sweeps a single row `row` (0-indexed) across columns `1..columns` in unsigned saturating 8-bit lanes."""
+    comptime WIDTH = local_width[DType.uint8]()
+    comptime Lanes = SIMD[DType.uint8, WIDTH]
+    comptime two = pieces == 2
+    var zero = Lanes(0)
+    var letter = row_source.unsafe_offset(row * WIDTH).unsafe_load[width=WIDTH]()
+    var diagonal = zero
+    var left = zero
+    var insertion = zero
+    var insertion2 = zero
+    for column in range(1, columns + 1):
+        var other = column_source.unsafe_offset((column - 1) * WIDTH).unsafe_load[width=WIDTH]()
+        var above = scores[unsafe_offset=column]
+        var deletion = max(_usub_sat(above, c.del_open), _usub_sat(deletions[unsafe_offset=column], c.del_extend))
+        insertion = max(_usub_sat(left, c.ins_open), _usub_sat(insertion, c.ins_extend))
+        var paired = letter.eq(other).select(_uadd_sat(diagonal, c.hit), _usub_sat(diagonal, c.mismatch))
+        var score = max(max(paired, deletion), insertion)
+        comptime if two:
+            var deletion2 = max(
+                _usub_sat(above, c.del_open2), _usub_sat(deletions2[unsafe_offset=column], c.del_extend2)
+            )
+            insertion2 = max(_usub_sat(left, c.ins_open2), _usub_sat(insertion2, c.ins_extend2))
+            deletions2[unsafe_offset=column] = deletion2
+            score = max(score, max(deletion2, insertion2))
+        deletions[unsafe_offset=column] = deletion
+        scores[unsafe_offset=column] = score
+        best = max(best, score)
+        diagonal = above
+        left = score
+
+
+@always_inline
+def _local_u8_pair_rows[
+    pieces: Int
+](
+    row: Int,
+    columns: Int,
+    row_source: ImmPointer[UInt8, _],
+    column_source: ImmPointer[UInt8, _],
+    scores: MutPointer[SIMD[DType.uint8, local_width[DType.uint8]()], _],
+    deletions: MutPointer[SIMD[DType.uint8, local_width[DType.uint8]()], _],
+    deletions2: MutPointer[SIMD[DType.uint8, local_width[DType.uint8]()], _],
+    c: _U8Costs[local_width[DType.uint8]()],
+    mut best: SIMD[DType.uint8, local_width[DType.uint8]()],
+):
+    """Sweeps rows `(row, row + 1)` (0-indexed, `columns >= 2`) skewed by one column so `(row, c)` and
+    `(row + 1, c - 1)` execute in lockstep with disjoint DP row accesses and interleaved ILP."""
+    comptime WIDTH = local_width[DType.uint8]()
+    comptime Lanes = SIMD[DType.uint8, WIDTH]
+    comptime two = pieces == 2
+    var zero = Lanes(0)
+    var lr0 = row_source.unsafe_offset(row * WIDTH).unsafe_load[width=WIDTH]()
+    var lr1 = row_source.unsafe_offset((row + 1) * WIDTH).unsafe_load[width=WIDTH]()
+    var lc_prev = column_source.unsafe_load[width=WIDTH]()
+    var above0 = scores[unsafe_offset=1]
+    var d0_prev = max(_usub_sat(above0, c.del_open), _usub_sat(deletions[unsafe_offset=1], c.del_extend))
+    var paired0 = lr0.eq(lc_prev).select(c.hit, zero)
+    var s0_prev = max(paired0, d0_prev)
+    var d2_0_prev = zero
+    comptime if two:
+        d2_0_prev = max(_usub_sat(above0, c.del_open2), _usub_sat(deletions2[unsafe_offset=1], c.del_extend2))
+        s0_prev = max(s0_prev, d2_0_prev)
+    best = max(best, s0_prev)
+    var diag0 = above0
+    var left0 = s0_prev
+    var ins0 = zero
+    var ins2_0 = zero
+    var diag1 = zero
+    var left1 = zero
+    var ins1 = zero
+    var ins2_1 = zero
+    for column in range(2, columns + 1):
+        var lc = column_source.unsafe_offset((column - 1) * WIDTH).unsafe_load[width=WIDTH]()
+        var cur_above0 = scores[unsafe_offset=column]
+        var cur_del0 = deletions[unsafe_offset=column]
+        var d0 = max(_usub_sat(cur_above0, c.del_open), _usub_sat(cur_del0, c.del_extend))
+        ins0 = max(_usub_sat(left0, c.ins_open), _usub_sat(ins0, c.ins_extend))
+        var p0 = lr0.eq(lc).select(_uadd_sat(diag0, c.hit), _usub_sat(diag0, c.mismatch))
+        var s0 = max(max(p0, d0), ins0)
+        var d2_0 = zero
+        comptime if two:
+            d2_0 = max(_usub_sat(cur_above0, c.del_open2), _usub_sat(deletions2[unsafe_offset=column], c.del_extend2))
+            ins2_0 = max(_usub_sat(left0, c.ins_open2), _usub_sat(ins2_0, c.ins_extend2))
+            s0 = max(s0, max(d2_0, ins2_0))
+        var d1 = max(_usub_sat(s0_prev, c.del_open), _usub_sat(d0_prev, c.del_extend))
+        ins1 = max(_usub_sat(left1, c.ins_open), _usub_sat(ins1, c.ins_extend))
+        var p1 = lr1.eq(lc_prev).select(_uadd_sat(diag1, c.hit), _usub_sat(diag1, c.mismatch))
+        var s1 = max(max(p1, d1), ins1)
+        comptime if two:
+            var d2_1 = max(_usub_sat(s0_prev, c.del_open2), _usub_sat(d2_0_prev, c.del_extend2))
+            ins2_1 = max(_usub_sat(left1, c.ins_open2), _usub_sat(ins2_1, c.ins_extend2))
+            deletions2[unsafe_offset=column - 1] = d2_1
+            s1 = max(s1, max(d2_1, ins2_1))
+        deletions[unsafe_offset=column - 1] = d1
+        scores[unsafe_offset=column - 1] = s1
+        best = max(best, max(s0, s1))
+        diag0 = cur_above0
+        left0 = s0
+        diag1 = s0_prev
+        left1 = s1
+        s0_prev = s0
+        d0_prev = d0
+        d2_0_prev = d2_0
+        lc_prev = lc
+    var d1 = max(_usub_sat(s0_prev, c.del_open), _usub_sat(d0_prev, c.del_extend))
+    ins1 = max(_usub_sat(left1, c.ins_open), _usub_sat(ins1, c.ins_extend))
+    var p1 = lr1.eq(lc_prev).select(_uadd_sat(diag1, c.hit), _usub_sat(diag1, c.mismatch))
+    var s1 = max(max(p1, d1), ins1)
+    comptime if two:
+        var d2_1 = max(_usub_sat(s0_prev, c.del_open2), _usub_sat(d2_0_prev, c.del_extend2))
+        ins2_1 = max(_usub_sat(left1, c.ins_open2), _usub_sat(ins2_1, c.ins_extend2))
+        deletions2[unsafe_offset=columns] = d2_1
+        s1 = max(s1, max(d2_1, ins2_1))
+    deletions[unsafe_offset=columns] = d1
+    scores[unsafe_offset=columns] = s1
+    best = max(best, s1)
+
+
 def _local_band_scores_u8[
     R: Texts, Q: Texts, pieces: Int
 ](
@@ -438,6 +585,8 @@ def _local_band_scores_u8[
     )
     space.group_has_sentinel = row_sent or col_sent
     var zero = Lanes(0)
+    if rows == 0 or columns == 0:
+        return zero
     space.score_row.resize(unsafe_uninit_length=columns + 1)
     space.deletion_row.resize(unsafe_uninit_length=columns + 1)
     var scores = space.score_row.unsafe_ptr()
@@ -451,44 +600,31 @@ def _local_band_scores_u8[
         for column in range(columns + 1):
             deletions2_init[unsafe_offset=column] = zero
     var deletions2 = space.deletion2_row.unsafe_ptr()
-    var hit = Lanes(UInt8(costs.hit))
-    var mismatch_cost = Lanes(UInt8(-costs.mismatch))
-    var del_open = Lanes(UInt8(-costs.deletion_open))
-    var del_extend = Lanes(UInt8(-costs.deletion_extend))
-    var ins_open = Lanes(UInt8(-costs.insertion_open))
-    var ins_extend = Lanes(UInt8(-costs.insertion_extend))
-    var del_open2 = Lanes(UInt8(-costs.deletion_open2))
-    var del_extend2 = Lanes(UInt8(-costs.deletion_extend2))
-    var ins_open2 = Lanes(UInt8(-costs.insertion_open2))
-    var ins_extend2 = Lanes(UInt8(-costs.insertion_extend2))
+    var c = _U8Costs[WIDTH](
+        Lanes(UInt8(costs.hit)),
+        Lanes(UInt8(-costs.mismatch)),
+        Lanes(UInt8(-costs.deletion_open)),
+        Lanes(UInt8(-costs.deletion_extend)),
+        Lanes(UInt8(-costs.insertion_open)),
+        Lanes(UInt8(-costs.insertion_extend)),
+        Lanes(UInt8(-costs.deletion_open2)),
+        Lanes(UInt8(-costs.deletion_extend2)),
+        Lanes(UInt8(-costs.insertion_open2)),
+        Lanes(UInt8(-costs.insertion_extend2)),
+    )
     var best = zero
     var row_source = space.row_letters.unsafe_ptr()
     var column_source = space.column_letters.unsafe_ptr()
-    for row in range(1, rows + 1):
-        var letter = row_source.unsafe_offset((row - 1) * WIDTH).unsafe_load[width=WIDTH]()
-        var diagonal = zero
-        var left = zero
-        var insertion = zero
-        var insertion2 = zero
-        for column in range(1, columns + 1):
-            var other = column_source.unsafe_offset((column - 1) * WIDTH).unsafe_load[width=WIDTH]()
-            var above = scores[unsafe_offset=column]
-            var deletion = max(_usub_sat(above, del_open), _usub_sat(deletions[unsafe_offset=column], del_extend))
-            insertion = max(_usub_sat(left, ins_open), _usub_sat(insertion, ins_extend))
-            var paired = letter.eq(other).select(_uadd_sat(diagonal, hit), _usub_sat(diagonal, mismatch_cost))
-            var score = max(max(paired, deletion), insertion)
-            comptime if two:
-                var deletion2 = max(
-                    _usub_sat(above, del_open2), _usub_sat(deletions2[unsafe_offset=column], del_extend2)
-                )
-                insertion2 = max(_usub_sat(left, ins_open2), _usub_sat(insertion2, ins_extend2))
-                deletions2[unsafe_offset=column] = deletion2
-                score = max(score, max(deletion2, insertion2))
-            deletions[unsafe_offset=column] = deletion
-            scores[unsafe_offset=column] = score
-            best = max(best, score)
-            diagonal = above
-            left = score
+    if columns == 1:
+        for row in range(rows):
+            _local_u8_single_row[pieces](row, 1, row_source, column_source, scores, deletions, deletions2, c, best)
+        return best
+    var row = 0
+    while row + 1 < rows:
+        _local_u8_pair_rows[pieces](row, columns, row_source, column_source, scores, deletions, deletions2, c, best)
+        row += 2
+    if row < rows:
+        _local_u8_single_row[pieces](row, columns, row_source, column_source, scores, deletions, deletions2, c, best)
     return best
 
 
@@ -790,12 +926,13 @@ def _target_vector[
 ]:
     """Builds the per-lane initial threshold vector from `known_scores` when supplied, else zeros."""
     comptime WIDTH = local_width[value]()
+    comptime CAP = Int32(Scalar[value].max) if value == DType.uint8 or value == DType.int16 else Int32.max
     var target = SIMD[value, WIDTH](0)
     if has_known:
         for lane in range(len(members)):
             var k = known_ptr[unsafe_offset=members[lane]]
             if k > 0:
-                target[lane] = Scalar[value](k)
+                target[lane] = Scalar[value](min(k, CAP))
     return target
 
 
@@ -1047,7 +1184,7 @@ def _commit_local_ends_group_u8[
     qry_ends_out: MutPointer[Int32, _],
     settled: MutPointer[Bool, _],
 ) -> Tuple[Int, Int]:
-    """Runs one 64-lane unsigned byte ends group, returning `(settled_count, sentinel_skipped_count)`."""
+    """Runs one unsigned byte ends group, returning `(settled_count, sentinel_skipped_count)`."""
     comptime WIDTH = local_width[DType.uint8]()
     space.members.clear()
     for slot in range(group * WIDTH, min(held_pairs, (group + 1) * WIDTH)):

@@ -738,6 +738,148 @@ int main() {
         }
     }
 
+    // Fused lane spelling parity across all tie rules, narrow band refusals, and Mojo 23-byte SSO boundaries.
+    {
+        std::mt19937 rng(70707u);
+        static const char bases[] = "ACGT";
+        auto random_dna = [&](size_t len) {
+            std::string s;
+            s.reserve(len);
+            std::uniform_int_distribution<int> pick(0, 3);
+            for (size_t i = 0; i < len; ++i) s += bases[pick(rng)];
+            return s;
+        };
+
+        std::vector<std::string> refs, queries;
+        auto add_pair = [&](std::string r, std::string q) {
+            refs.push_back(std::move(r));
+            queries.push_back(std::move(q));
+        };
+        add_pair("", "");
+        add_pair("", "ACG");
+        add_pair("ACG", "");
+        add_pair("GCTACAGTG", "GCTGAGTG");
+        add_pair("ACGTTTTACG", "ACGTTTACG");
+        add_pair("AAAACCCC", "AAAACCC");
+        add_pair("ACGTACGTTTGCA", "ACGTCGTTTTGCA");
+        for (int i = 0; i < 64; ++i) {
+            size_t rlen = static_cast<size_t>(10 + (i * 5) % 60);
+            std::string r = random_dna(rlen);
+            std::string q = (i % 4 == 0) ? r : mutated(r, 0.1 + 0.03 * (i % 4), rng);
+            add_pair(std::move(r), std::move(q));
+        }
+
+        const karan_costs affine{4, 6, 2, -1, 0, 0, 0, 0, 0};
+        const karan_mode global_mode{KARAN_ENDS_FREE, 0, 0, 0, 0, 0, 0, 0, 0};
+        const karan_mode infix_mode{KARAN_ENDS_FREE, KARAN_ALL, KARAN_ALL, 0, 0, 0, 0, 0, 0};
+
+        // 1. All tie rules: 0=KSW2, 1=RIGHT, 2=LEFT x eqx={0,1} x threads={1,4} (global and infix).
+        for (int64_t ties : {int64_t{0}, int64_t{1}, int64_t{2}}) {
+            for (const karan_mode *m : {&global_mode, &infix_mode}) {
+                for (int64_t eqx : {int64_t{0}, int64_t{1}}) {
+                    for (int64_t threads : {int64_t{1}, int64_t{4}}) {
+                        karan_options opts{INT64_MIN, INT64_MAX, -1, eqx, ties, 0};
+                        check_ksw2_batch_parity(refs, queries, &affine, m, &opts, threads);
+                    }
+                }
+            }
+        }
+
+        // 2. Narrow band refusals: KARAN_OUTSIDE_BAND when uncapped, KARAN_ABOVE_MAX when capped.
+        std::vector<std::string> band_refs = {
+            "ACGT",           // len diff 2 -> outside [-1, 1]
+            "ACGTACGT",       // len diff 0 -> inside [-1, 1]
+            "ACGTACGTACGT",   // len diff 8 -> outside [-1, 1]
+            "ACGTACGT",       // len diff 1 -> inside [-1, 1]
+            "AAAAACCCCC",     // len diff 0 -> inside [-1, 1]
+            "AC",             // len diff -4 -> outside [-1, 1]
+        };
+        std::vector<std::string> band_queries = {
+            "AC",
+            "ACGAACGT",
+            "ACGT",
+            "ACGTACG",
+            "AAAACCCCCC",
+            "ACGTAC",
+        };
+        const int64_t n_band = static_cast<int64_t>(band_refs.size());
+        std::vector<const char *> br_ptrs(n_band), bq_ptrs(n_band);
+        std::vector<int64_t> br_lens(n_band), bq_lens(n_band);
+        for (int64_t i = 0; i < n_band; ++i) {
+            br_ptrs[i] = band_refs[i].data();
+            br_lens[i] = static_cast<int64_t>(band_refs[i].size());
+            bq_ptrs[i] = band_queries[i].data();
+            bq_lens[i] = static_cast<int64_t>(band_queries[i].size());
+        }
+        for (int64_t ties : {int64_t{0}, int64_t{1}, int64_t{2}}) {
+            for (int64_t threads : {int64_t{1}, int64_t{4}}) {
+                karan_options uncapped_band{-1, 1, -1, 1, ties, 0};
+                check_ksw2_batch_parity(band_refs, band_queries, &affine, &global_mode, &uncapped_band, threads);
+                std::vector<karan_alignment> alns(n_band);
+                std::vector<int64_t> statuses(n_band, -999);
+                CHECK(karan_alignments(n_band, br_ptrs.data(), br_lens.data(), bq_ptrs.data(), bq_lens.data(),
+                                       &affine, &global_mode, &uncapped_band, threads, alns.data(), statuses.data()) == 0);
+                CHECK(statuses[0] == KARAN_OUTSIDE_BAND && alns[0].cigar == nullptr);
+                CHECK(statuses[1] == 0 && alns[1].cigar != nullptr);
+                CHECK(statuses[2] == KARAN_OUTSIDE_BAND && alns[2].cigar == nullptr);
+                CHECK(statuses[3] == 0 && alns[3].cigar != nullptr);
+                CHECK(statuses[4] == 0 && alns[4].cigar != nullptr);
+                CHECK(statuses[5] == KARAN_OUTSIDE_BAND && alns[5].cigar == nullptr);
+                for (int64_t i = 0; i < n_band; ++i) karan_free(alns[i].cigar);
+
+                karan_options capped_band{-1, 1, 1000, 1, ties, 0};
+                check_ksw2_batch_parity(band_refs, band_queries, &affine, &global_mode, &capped_band, threads);
+                std::fill(statuses.begin(), statuses.end(), -999);
+                alns.assign(n_band, karan_alignment{});
+                CHECK(karan_alignments(n_band, br_ptrs.data(), br_lens.data(), bq_ptrs.data(), bq_lens.data(),
+                                       &affine, &global_mode, &capped_band, threads, alns.data(), statuses.data()) == 0);
+                CHECK(statuses[0] == KARAN_ABOVE_MAX && alns[0].cigar == nullptr);
+                CHECK(statuses[1] == 0 && alns[1].cigar != nullptr);
+                CHECK(statuses[2] == KARAN_ABOVE_MAX && alns[2].cigar == nullptr);
+                CHECK(statuses[3] == 0 && alns[3].cigar != nullptr);
+                CHECK(statuses[4] == 0 && alns[4].cigar != nullptr);
+                CHECK(statuses[5] == KARAN_ABOVE_MAX && alns[5].cigar == nullptr);
+                for (int64_t i = 0; i < n_band; ++i) karan_free(alns[i].cigar);
+            }
+        }
+
+        // 3. Mojo 23-byte SSO boundary CIGAR lengths: exact lengths 21, 22, 23, 24, 25, 26, 27, 28, 29, 32.
+        std::vector<std::string> sso_refs, sso_queries;
+        std::vector<int64_t> expected_lens = {21, 22, 23, 24, 25, 26, 27, 28, 29, 32};
+        for (int64_t target : expected_lens) {
+            int blocks = (target <= 25) ? 5 : ((target <= 29) ? 6 : 7);
+            int tens = static_cast<int>(target) - blocks * 4;
+            std::string r, q;
+            for (int b = 0; b < blocks; ++b) {
+                r += "A";
+                q += "G";
+                size_t run = (b < tens) ? 10 : 1;
+                r.append(run, 'C');
+                q.append(run, 'C');
+            }
+            sso_refs.push_back(std::move(r));
+            sso_queries.push_back(std::move(q));
+        }
+        // Verify the fixtures actually span exact CIGAR lengths 21..29 and 32 under eqx=1.
+        for (size_t i = 0; i < expected_lens.size(); ++i) {
+            karan_options eqx_opts{INT64_MIN, INT64_MAX, -1, 1, 0, 0};
+            karan_alignment single{};
+            int64_t st = karan_align(sso_refs[i].data(), static_cast<int64_t>(sso_refs[i].size()),
+                                     sso_queries[i].data(), static_cast<int64_t>(sso_queries[i].size()),
+                                     &affine, &global_mode, &eqx_opts, &single);
+            CHECK(st == 0 && single.cigar_length == expected_lens[i]);
+            karan_free(single.cigar);
+        }
+        for (int64_t ties : {int64_t{0}, int64_t{1}, int64_t{2}}) {
+            for (int64_t eqx : {int64_t{0}, int64_t{1}}) {
+                for (int64_t threads : {int64_t{1}, int64_t{4}}) {
+                    karan_options opts{INT64_MIN, INT64_MAX, -1, eqx, ties, 0};
+                    check_ksw2_batch_parity(sso_refs, sso_queries, &affine, &global_mode, &opts, threads);
+                }
+            }
+        }
+    }
+
     if (failures) {
         std::fprintf(stderr, "%d checks failed\n", failures);
         return 1;

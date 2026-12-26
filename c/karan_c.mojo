@@ -38,15 +38,15 @@ from karan import (
     scores,
     search,
 )
-from karan.batches import alignments_in_lanes, capped_distances_texts, distances_in_lanes, longest_first
-from karan.engines import aligned, aligned_within, cost_within, holds_sentinel, spelled_from_lanes
+from karan.batches import capped_distances_texts, distances_in_lanes, longest_first
+from karan.engines import aligned, aligned_within, cost_within, holds_sentinel, spelled_alignments_in_lanes
 from karan.cigar import text_of
 from karan.common import FIRST_SENTINEL, IeeeFloats, Raw, SECOND_SENTINEL, short_workers, spread, start_threads
 from karan.lane_local import LocalCosts, lane_local_scores
 from karan.gap_affine import KEPT_BYTES
 from karan.search_space import SearchSpace
 from karan.lanes import SpanTexts, Texts
-from karan.penalties import Penalties, penalties_of
+from karan.penalties import penalties_of
 
 comptime UNSUPPORTED_SYMBOLS = -1
 """A 0xFE or 0xFF byte, which the wavefront's sentinels are and UTF-8 never holds."""
@@ -778,26 +778,18 @@ def alignments_part(
 ):
     """`karan_alignments` of `pairs` pairs on the caller's thread alone."""
     var workers = 1
-    # As `alignments` sends them (see `api.alignments_in_lanes`): the lanes first, every pair whose bytes the
-    # library takes, each one's CIGAR spelled from their path; a pair the library refuses, every pair of costs it
-    # refuses or of a mode that scores, and a pair the searches might split, one at a time for its own code, the
-    # longest first.
+    # As `alignments` sends them: the fused lanes spell CIGARs directly into `spelled` for every pair whose bytes
+    # the library takes; refused pairs, unsupported costs/modes, and pairs exceeding the unsplit budget fall back
+    # to `align_into`, longest first.
     var capped = asked.max_cost >= 0
     var settled = refused_pairs(pairs, references, reference_lengths, queries, query_lengths, workers)
     var before = settled.copy()
-    var found = List[Optional[Int]](length=pairs, fill=None)
-    var paths = List[List[UInt8]](capacity=pairs)
-    for _ in range(pairs):
-        paths.append(List[UInt8]())
-    var spans = List[Int](length=4 * pairs, fill=0)
-    var found_ptr = found.unsafe_ptr()
-    var path_ptr = paths.unsafe_ptr()
-    var span_ptr = spans.unsafe_ptr()
+    var spelled = List[Optional[Alignment]](length=pairs, fill=None)
     var limit = asked.max_memory // KEPT_BYTES
     var reference_texts = ByteTexts.of(references, reference_lengths)
     var query_texts = ByteTexts.of(queries, query_lengths)
-    # The lanes trace `KSW2`'s ties directly for both global and free-end modes.
-    var penalties = alignments_in_lanes(
+    # The lanes trace `KSW2`'s ties directly for both global and free-end modes and spell CIGARs inline.
+    _ = spelled_alignments_in_lanes(
         pairs,
         reference_texts,
         query_texts,
@@ -806,55 +798,30 @@ def alignments_part(
         asked.band,
         asked.max_cost if capped else Int.max,
         asked.ties,
+        asked.eqx,
         workers,
         limit,
-        found_ptr,
-        path_ptr,
-        span_ptr,
+        spelled.unsafe_ptr(),
         settled.unsafe_ptr(),
     )
-    var laned = List[Bool](length=pairs, fill=False)
-    var all_laned = True
+    var remaining = 0
     for index in range(pairs):
-        var taken = settled[index] and not before[index]
-        laned[index] = taken
-        if not taken:
-            all_laned = False
-    var laned_ptr = laned.unsafe_ptr()
-
-    var order = List[Int]()
-    if not all_laned:
-        order = longest_first(pairs, reference_texts, query_texts, workers)
-    var total = pairs if all_laned else len(order)
-    for slot in range(total):
-        var index = slot if all_laned else order[slot]
-        if laned_ptr[unsafe_offset=index]:
-            if not found_ptr[unsafe_offset=index]:
+        if settled[index] and not before[index]:
+            if not spelled[index]:
                 statuses[unsafe_offset=index] = ABOVE_MAX if capped else OUTSIDE_BAND
-                continue
-            var moves = List[UInt8]()
-            swap(moves, path_ptr[unsafe_offset=index])
-            var spelled = spelled_from_lanes(
-                _byte_span(references[unsafe_offset=index], reference_lengths[unsafe_offset=index]),
-                _byte_span(queries[unsafe_offset=index], query_lengths[unsafe_offset=index]),
-                found_ptr[unsafe_offset=index].value(),
-                moves^,
-                span_ptr.unsafe_offset(4 * index),
-                penalties.value(),
-                wanted_costs,
-                wanted_mode,
-                asked.band,
-                asked.ties,
-                asked.eqx,
-                limit,
-                space,
-                ksw2_traced=(asked.ties == Ties.KSW2),
-            )
-            if spelled:
+            else:
                 statuses[unsafe_offset=index] = written(
-                    spelled.take(), alignments.unsafe_offset(index * ALIGNMENT_FIELDS)
+                    spelled[index].take(), alignments.unsafe_offset(index * ALIGNMENT_FIELDS)
                 )
-                continue
+        else:
+            remaining += 1
+    if remaining == 0:
+        return
+    var order = longest_first(pairs, reference_texts, query_texts, workers)
+    for slot in range(len(order)):
+        var index = order[slot]
+        if settled[index] and not before[index]:
+            continue
         statuses[unsafe_offset=index] = align_into(
             references[unsafe_offset=index],
             reference_lengths[unsafe_offset=index],
