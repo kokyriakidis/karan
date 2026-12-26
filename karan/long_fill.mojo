@@ -5,9 +5,11 @@ Z-drop tested on each fill and the chain split where it drops, an inversion betw
 fixed and scored. Internal: the bodies keep the C's shape and names so that each function reads against its namesake.
 """
 
+from std.memory import unsafe_memcpy
 from std.sys.info import simd_width_of
 
 from .chaining import SEED_IGNORE, SEED_LONG_JOIN, SEED_TANDEM, Packed, mg_log2
+from .cigar import reversed_into
 from .ksw2 import KSW_EZ_APPROX_MAX, KSW_EZ_EXTZ_ONLY, KSW_EZ_REV_CIGAR, KSW_EZ_RIGHT, KswBuffers, KswResult, ksw_extd2
 from .long_regions import PARENT_TMP_PRI, PARENT_UNSET, Region, split_reg
 from .errors import AlignmentError
@@ -87,17 +89,38 @@ def gen_mat(a: Int, b: Int, ambi: Int) -> List[Int8]:
     return mat^
 
 
+@always_inline
+def revcomp_into(destination: MutPointer[UInt8, _], source: ImmPointer[UInt8, _], count: Int):
+    """Reverse-complement `count` NT4-encoded bytes from `source` into `destination`, 16 at a time."""
+    comptime CHUNK = 16
+    var k = 0
+    while k + CHUNK <= count:
+        var v = source.unsafe_offset(count - k - CHUNK).unsafe_load[width=CHUNK]().reversed()
+        var rc = v.lt(UInt8(4)).select(UInt8(3) - v, UInt8(4))
+        destination.unsafe_offset(k).unsafe_store(rc)
+        k += CHUNK
+    while k < count:
+        var c = source[unsafe_offset=count - 1 - k]
+        destination[unsafe_offset=k] = 3 - c if c < 4 else 4
+        k += 1
+
+
 def append_cigar(mut r: Region, cigar: List[UInt32]):
     """`mm_append_cigar`: runs joined where the ops meet."""
-    if len(cigar) == 0:
+    var n = len(cigar)
+    if n == 0:
         return
     r.has_p = True
+    var src_ptr = cigar.unsafe_ptr()
     var start = 0
-    if len(r.cigar) > 0 and (r.cigar[len(r.cigar) - 1] & 0xF) == (cigar[0] & 0xF):
-        r.cigar[len(r.cigar) - 1] += (cigar[0] >> 4) << 4
+    if len(r.cigar) > 0 and (r.cigar[len(r.cigar) - 1] & 0xF) == (src_ptr[unsafe_offset=0] & 0xF):
+        r.cigar[len(r.cigar) - 1] += (src_ptr[unsafe_offset=0] >> 4) << 4
         start = 1
-    for index in range(start, len(cigar)):
-        r.cigar.append(cigar[index])
+    var rem = n - start
+    if rem > 0:
+        var base = len(r.cigar)
+        r.cigar.resize(unsafe_uninit_length=base + rem)
+        unsafe_memcpy(dest=r.cigar.unsafe_ptr().unsafe_offset(base), src=src_ptr.unsafe_offset(start), count=rem)
 
 
 def fix_cigar(mut r: Region, qseq: Span[UInt8, _], tseq: Span[UInt8, _]) -> Tuple[Int, Int]:
@@ -214,6 +237,9 @@ def update_extra(
     r.mlen = 0
     var s = 0.0
     var best = 0.0
+    var q_ptr = qseq.unsafe_ptr()
+    var t_ptr = tseq.unsafe_ptr()
+    var mat_ptr = mat.unsafe_ptr()
     var toff = 0
     var qoff = 0
     for run in r.cigar:
@@ -223,13 +249,13 @@ def update_extra(
             var n_ambi = 0
             var n_diff = 0
             for l in range(length):
-                var cq = Int(qseq[qoff + l])
-                var ct = Int(tseq[toff + l])
+                var cq = Int(q_ptr[unsafe_offset=qoff + l])
+                var ct = Int(t_ptr[unsafe_offset=toff + l])
                 if ct > 3 or cq > 3:
                     n_ambi += 1
                 elif ct != cq:
                     n_diff += 1
-                s += Float64(mat[ct * 5 + cq])
+                s += Float64(mat_ptr[unsafe_offset=ct * 5 + cq])
                 if s < 0:
                     s = 0
                 else:
@@ -242,7 +268,7 @@ def update_extra(
         elif op == CIGAR_INSERTION or op == CIGAR_DELETION:
             var n_ambi = 0
             for l in range(length):
-                var c = qseq[qoff + l] if op == CIGAR_INSERTION else tseq[toff + l]
+                var c = q_ptr[unsafe_offset=qoff + l] if op == CIGAR_INSERTION else t_ptr[unsafe_offset=toff + l]
                 if c > 3:
                     n_ambi += 1
             r.blen += length - n_ambi
@@ -542,6 +568,9 @@ def test_zdrop(
     """`mm_test_zdrop` on a fill's CIGAR: 2 where its worst drop holds an inversion, 1 where it passes the Z-drop,
     else 0."""
     var drop = Drop()
+    var q_ptr = qseq.unsafe_ptr()
+    var t_ptr = tseq.unsafe_ptr()
+    var mat_ptr = mat.unsafe_ptr()
     var score = 0
     var i = 0
     var j = 0
@@ -550,7 +579,9 @@ def test_zdrop(
         var length = Int(run >> 4)
         if op == CIGAR_MATCH:
             for l in range(length):
-                score += Int(mat[Int(tseq[i + l]) * 5 + Int(qseq[j + l])])
+                score += Int(
+                    mat_ptr[unsafe_offset=Int(t_ptr[unsafe_offset=i + l]) * 5 + Int(q_ptr[unsafe_offset=j + l])]
+                )
                 drop.update(score, i + l, j + l, preset.gap_extend)
             i += length
             j += length
@@ -564,10 +595,10 @@ def test_zdrop(
     var q_len = drop.q1 - drop.q0
     var t_len = drop.t1 - drop.t0
     if drop.max_zdrop > preset.zdrop_inv and q_len < preset.max_gap and t_len < preset.max_gap:
-        var qseq2 = List[UInt8](capacity=q_len)
-        for index in range(q_len):
-            var c = qseq[drop.q1 - index - 1]
-            qseq2.append(4 if c >= 4 else 3 - c)
+        var qseq2 = List[UInt8](capacity=max(q_len, 0))
+        if q_len > 0:
+            qseq2.resize(unsafe_uninit_length=q_len)
+            revcomp_into(qseq2.unsafe_ptr(), q_ptr.unsafe_offset(drop.q0), q_len)
         var local = ksw_ll(Span(qseq2), tseq[drop.t0 : drop.t0 + t_len], mat, preset.gap_open, preset.gap_extend)
         if local[0] >= preset.min_chain_score * preset.match_score and local[0] >= preset.min_dp_max:
             return 2
@@ -662,14 +693,12 @@ def _align_left_end(
     # Unequal spans can put qs0 past qs: the piece is then empty, as the C's negative length leaves KSW2 nothing.
     var qrev_len = max(qs - qs0, 0)
     qrev.resize(unsafe_uninit_length=qrev_len)
-    var qrev_ptr = qrev.unsafe_ptr()
-    for off in range(qrev_len):
-        qrev_ptr[unsafe_offset=off] = qseq_all[qs - 1 - off]
+    if qrev_len > 0:
+        reversed_into(qrev.unsafe_ptr(), qseq_all.unsafe_ptr().unsafe_offset(qs - qrev_len), qrev_len)
     var trev_len = max(rs - rs0, 0)
     trev.resize(unsafe_uninit_length=trev_len)
-    var trev_ptr = trev.unsafe_ptr()
-    for off in range(trev_len):
-        trev_ptr[unsafe_offset=off] = reference[rs - 1 - off]
+    if trev_len > 0:
+        reversed_into(trev.unsafe_ptr(), reference.unsafe_ptr().unsafe_offset(rs - trev_len), trev_len)
     align_pair(
         preset,
         Span(qrev),
@@ -968,13 +997,11 @@ def align1_inv(
     var tseq = reference[r1.re : r1.re + tl]
     check_codes("reference", tseq, r1.re)
     qrev.resize(unsafe_uninit_length=ql)
-    var qrev_ptr = qrev.unsafe_ptr()
-    for off in range(ql):
-        qrev_ptr[unsafe_offset=off] = qseq[ql - 1 - off]
+    if ql > 0:
+        reversed_into(qrev.unsafe_ptr(), qseq.unsafe_ptr(), ql)
     trev.resize(unsafe_uninit_length=tl)
-    var trev_ptr = trev.unsafe_ptr()
-    for off in range(tl):
-        trev_ptr[unsafe_offset=off] = tseq[tl - 1 - off]
+    if tl > 0:
+        reversed_into(trev.unsafe_ptr(), tseq.unsafe_ptr(), tl)
     var local = ksw_ll(Span(qrev), Span(trev), mat, preset.gap_open, preset.gap_extend)
     if local[0] < preset.min_dp_max:
         return None

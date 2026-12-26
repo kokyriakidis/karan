@@ -1861,6 +1861,125 @@
         }
       ],
       "submitted_at": "2026-12-26T02:59:16+00:00"
+    },
+    {
+      "id": "r9-1",
+      "title": "LaneCosts GCD cost normalization across all lane distance and alignment entry points",
+      "category": "cpu-perf",
+      "pattern": "gcd-cost-scaling",
+      "target_files": [
+        "karan/lanes.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w30-lane-gcd-costs",
+      "created_at": "2026-12-26T03:08:00+00:00",
+      "updated_at": "2026-12-26T03:17:51+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T03:17:39+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_alignment test_ksw_ties test_determinism test_redteam",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10219.801 ] 108 tests run: 108 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 8879.757 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9617.871 ] 20 tests run: 20 passed , 0 failed , 0 skipped \nok    test_redteam  [ 684.696 ] 17 tests run: 17 passed , 0 failed , 0 skipped \nTotal wall time: 50s (4 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added LaneCosts.gcd_scale()/scaled() plus _scaled_max_cost/_snapshot_settled/_unscale_newly_settled helpers in karan/lanes.mojo, normalizing costs across all 5 lane entry points (lane_distances, lane_alignments, lane_free_alignments, lane_spelled_alignments, lane_spelled_free_alignments) with exact out_scale propagation in spelled paths (_fits_unsplit_budget and Alignment cost/score). Extracted _dispatch_traced_spelled to keep max function LOC at 106 (<=115) and 0 DAG cycles. Also fixed pre-existing pre-settled clobbering in lane_free_alignments and lane_spelled_free_alignments (clearing framed.spanning for already-settled pairs and guarding frame_costs/frame_settled). Formatted with mojo format -l 120; temporary parity test covering scales 1/2/3/4/6, 1p/2p sym/asym, GLOBAL/INFIX/ends_free, LEFT/RIGHT/KSW2, eqx, odd/even/negative caps, pre-settled protection, u8/KSW2 saturation boundaries (246*g..256*g), 0xFE/0xFF sentinels, and tight split budgets passed under both -Werror -O3 and -D ASSERT=all -Werror -O2 (0 warnings). board.py verify r9-1 PASS (51s).",
+      "review_history": [],
+      "submitted_at": "2026-12-26T03:17:51+00:00"
+    },
+    {
+      "id": "r9-2",
+      "title": "KSW2 core loop W==L dead-load guard, smax cleanup, and register-accumulated _backtrack",
+      "category": "cpu-perf",
+      "pattern": "simd-ksw2-backtrack",
+      "target_files": [
+        "karan/ksw2.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_ksw2 test_long test_ksw_ties"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w30-ksw2-core",
+      "created_at": "2026-12-26T03:08:00+00:00",
+      "updated_at": "2026-12-26T03:14:51+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T03:14:26+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_ksw2 test_long test_ksw_ties",
+            "returncode": 0,
+            "stdout_tail": "ok    test_ksw2  [ 547.394 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_long  [ 445.131 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 8528.527 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nTotal wall time: 20s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Optimized karan/ksw2.mojo: hoisted p/off/off_end pointers + incremental p_row + branch-local register-accumulated (cur_op, cur_len) in _backtrack (avoiding csel dependency chain on i/j); hoisted off/off_end pointers in _ksw_run_diagonals; guarded dead xo/vo/x2o loads with comptime if W > L, switched clamps to max(a, zero_) / smax, used tree-max for not-right d (0..4) and paired 0x08/0x10/0x20/0x40 masks in _ksw_core_loop. Verified max fn LOC 105 (<=115), 0 DAG cycles (46 modules), 0 warnings under -Werror & -D ASSERT=all -Werror, board.py verify r9-2 PASS (test_ksw2 test_long test_ksw_ties), fuzz-long 300 2 PASS (794 alignments). M5 Pro best-of-5 (3 interleaved rounds, min): rand_60_2000_cigar 4.297->4.121ms (-4.1%), rand_250_200_cigar 4.289->4.238ms (-1.2%), rand_combo_cigar 8.604->8.382ms (-2.6%), rand_combo_score 6.970->6.854ms (-1.7%), real_60_2000_cigar 4.133->3.946ms (-4.5%), real_250_200_cigar 4.384->4.294ms (-2.1%).",
+      "review_history": [],
+      "submitted_at": "2026-12-26T03:14:51+00:00"
+    },
+    {
+      "id": "r9-3",
+      "title": "SIMD _build_qseq0 reverse-complement and long_fill/chaining hot-path audit",
+      "category": "cpu-perf",
+      "pattern": "simd-long-align",
+      "target_files": [
+        "karan/long_align.mojo",
+        "karan/long_fill.mojo",
+        "karan/chaining.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh test_long test_ksw2 test_determinism"
+      ],
+      "status": "ready_for_review",
+      "claimed_by": "w30-long-align-simd",
+      "created_at": "2026-12-26T03:08:00+00:00",
+      "updated_at": "2026-12-26T03:12:40+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T03:12:02+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh test_long test_ksw2 test_determinism",
+            "returncode": 0,
+            "stdout_tail": "ok    test_long  [ 449.418 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 543.636 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9077.490 ] 20 tests run: 20 passed , 0 failed , 0 skipped \nTotal wall time: 30s (3 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "SIMD-vectorized NT4 reverse-complement (shared 16-byte revcomp_into in long_fill.mojo used by _build_qseq0 and test_zdrop) with unsafe_memcpy forward copy; switched qrev/trev reversals in _align_left_end and align1_inv to SIMD reversed_into; replaced per-element append loops with bulk unsafe_memcpy in append_cigar, _squeeze_anchors, and compact_into; moved CIGARs zero-copy in _collect_alignments; packed (fwd_end<<32)|span in _pack_and_collect_minimizers for default UInt64 sort and register-tracked dedup; hoisted unsafe_ptr() in update_extra/test_zdrop match loops and reused pj in chain_dp_into. Verified: edge-case parity test (lens 0..35, vals 0..5/255) PASS under -Werror and -D ASSERT=all -Werror; board.py verify r9-3 PASS (test_long, test_ksw2, test_determinism); test_long 14/14 PASS under -D ASSERT=all -Werror; fuzz-long 300 2 PASS (300 cases, 794 alignments, 188 poisoned caught); max LOC: long_align=96, long_fill=107, chaining=106; 0 DAG cycles.",
+      "review_history": [],
+      "submitted_at": "2026-12-26T03:12:40+00:00"
+    },
+    {
+      "id": "r9-4",
+      "title": "Round 9 LaneCosts GCD, KSW2 backtrack, and _build_qseq0 torture tests plus ASSERT=all -Werror check",
+      "category": "validation",
+      "pattern": "adversarial-coverage",
+      "target_files": [
+        "tests/test_ksw_ties.mojo",
+        "tests/test_ksw2.mojo",
+        "tests/test_redteam.mojo"
+      ],
+      "acceptance_cmds": [
+        "bash tests/run.sh"
+      ],
+      "status": "open",
+      "claimed_by": null,
+      "created_at": "2026-12-26T03:08:00+00:00",
+      "updated_at": "2026-12-26T03:08:00+00:00",
+      "verify": null,
+      "summary": null,
+      "review_history": []
     }
   ]
 }

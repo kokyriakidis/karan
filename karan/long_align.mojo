@@ -41,6 +41,7 @@ minimap2 is looked up by name:
 """
 
 from std.atomic import Atomic
+from std.memory import unsafe_memcpy
 
 from .chaining import (
     SEED_TANDEM,
@@ -52,7 +53,7 @@ from .chaining import (
     radix_sort_128x,
 )
 from .ksw2 import KswBuffers, KswResult
-from .long_fill import align1, align1_inv, gen_mat_into
+from .long_fill import align1, align1_inv, gen_mat_into, revcomp_into
 from .common import next_share, spread, thread_count
 from .errors import AlignmentError, ErrorKind
 from .long_regions import (
@@ -121,41 +122,47 @@ def _pack_and_collect_minimizers(
     # reference position; then minimap2's radix sort by x, which orders equal ones its own way.
     input_order.resize(unsafe_uninit_length=n_seeds)
     var order_ptr = input_order.unsafe_ptr()
+    var seeds_ptr = seeds.unsafe_ptr()
     for index in range(n_seeds):
-        order_ptr[unsafe_offset=index] = (seeds[index].query, seeds[index].reference, index)
+        var s = seeds_ptr[unsafe_offset=index]
+        order_ptr[unsafe_offset=index] = (s.query, s.reference, index)
     sort(Span(input_order))
     packed.resize(unsafe_uninit_length=n_seeds)
     mini.resize(unsafe_uninit_length=n_seeds)
     var packed_ptr = packed.unsafe_ptr()
     var mini_ptr = mini.unsafe_ptr()
     for i in range(n_seeds):
-        var s = seeds[order_ptr[unsafe_offset=i][2]]
+        var s = seeds_ptr[unsafe_offset=order_ptr[unsafe_offset=i][2]]
         var span = UInt64(s.span & 0xFF)
         var x = UInt64(s.reference + s.span - 1)
         var y = span << 32
+        var fwd_end = UInt64(s.query + s.span - 1)
         if s.reverse:
             x |= UInt64(1) << 63
             y |= UInt64(qlen - s.query - 1)
         else:
-            y |= UInt64(s.query + s.span - 1)
+            y |= fwd_end
         if s.tandem:
             y |= SEED_TANDEM
         packed_ptr[unsafe_offset=i] = Packed(x, y)
-        mini_ptr[unsafe_offset=i] = span << 32 | UInt64(s.query + s.span - 1)
+        # Pack (fwd_end << 32) | span so default UInt64 sort matches (pos, span) order.
+        mini_ptr[unsafe_offset=i] = (fwd_end << 32) | span
 
     radix_sort_128x(packed)
 
     # The query's seeded minimizers, by position, once each (mm_collect_matches' mini_pos).
-    def by_pos(left: UInt64, right: UInt64) -> Bool:
-        return (left & 0xFFFFFFFF) < (right & 0xFFFFFFFF) or (
-            (left & 0xFFFFFFFF) == (right & 0xFFFFFFFF) and left < right
-        )
-
-    sort(Span(mini), by_pos)
-    mini_pos.reserve(n_seeds)
-    for value in mini:
-        if len(mini_pos) == 0 or (mini_pos[len(mini_pos) - 1] & 0xFFFFFFFF) != (value & 0xFFFFFFFF):
-            mini_pos.append(value)
+    sort(Span(mini))
+    if n_seeds > 0:
+        mini_pos.reserve(n_seeds)
+        var first = mini_ptr[unsafe_offset=0]
+        var last_pos = first >> 32
+        mini_pos.append(((first & 0xFFFFFFFF) << 32) | last_pos)
+        for i in range(1, n_seeds):
+            var value = mini_ptr[unsafe_offset=i]
+            var pos = value >> 32
+            if pos != last_pos:
+                mini_pos.append(((value & 0xFFFFFFFF) << 32) | pos)
+                last_pos = pos
 
 
 def _maybe_long_join(
@@ -382,12 +389,11 @@ struct LongAligner(Movable):
         """Populate `self.qseq0` with the forward query followed by its reverse complement."""
         var qlen = len(query)
         self.qseq0.resize(unsafe_uninit_length=2 * qlen)
-        var qseq0_ptr = self.qseq0.unsafe_ptr()
-        for index in range(qlen):
-            qseq0_ptr[unsafe_offset=index] = query[index]
-        for index in range(qlen):
-            var c = query[qlen - 1 - index]
-            qseq0_ptr[unsafe_offset=qlen + index] = 3 - c if c < 4 else 4
+        if qlen > 0:
+            var qseq0_ptr = self.qseq0.unsafe_ptr()
+            var q_ptr = query.unsafe_ptr()
+            unsafe_memcpy(dest=qseq0_ptr, src=q_ptr, count=qlen)
+            revcomp_into(qseq0_ptr.unsafe_offset(qlen), q_ptr, qlen)
 
     @always_inline
     def _squeeze_anchors(mut self):
@@ -398,13 +404,24 @@ struct LongAligner(Movable):
         for index in range(n_regs):
             by_start_ptr[unsafe_offset=index] = (self.regs[index].as_, index)
         sort(Span(self.by_start))
-        self.squeezed.clear()
-        self.squeezed.reserve(len(self.a))
+        var a_ptr = self.a.unsafe_ptr()
+        var total = 0
         for entry in self.by_start:
-            var start = len(self.squeezed)
-            for index in range(self.regs[entry[1]].as_, self.regs[entry[1]].as_ + self.regs[entry[1]].cnt):
-                self.squeezed.append(self.a[index])
-            self.regs[entry[1]].as_ = start
+            total += self.regs[entry[1]].cnt
+        self.squeezed.resize(unsafe_uninit_length=total)
+        var dst_ptr = self.squeezed.unsafe_ptr()
+        var offset = 0
+        for entry in self.by_start:
+            var reg_idx = entry[1]
+            var cnt = self.regs[reg_idx].cnt
+            if cnt > 0:
+                unsafe_memcpy(
+                    dest=dst_ptr.unsafe_offset(offset),
+                    src=a_ptr.unsafe_offset(self.regs[reg_idx].as_),
+                    count=cnt,
+                )
+            self.regs[reg_idx].as_ = offset
+            offset += cnt
         swap(self.a, self.squeezed)
 
     @always_inline
@@ -452,12 +469,15 @@ struct LongAligner(Movable):
             i += 1
 
     @always_inline
-    def _collect_alignments(self) -> List[LongAlignment]:
+    def _collect_alignments(mut self) -> List[LongAlignment]:
         """Materialize public `LongAlignment` records for all regions with aligned output."""
-        var out = List[LongAlignment]()
-        for r in self.regs:
+        var out = List[LongAlignment](capacity=len(self.regs))
+        for i in range(len(self.regs)):
+            ref r = self.regs[i]
             if not r.has_p:
                 continue
+            var cigar = List[UInt32]()
+            swap(cigar, r.cigar)
             out.append(
                 LongAlignment(
                     r.qs,
@@ -465,7 +485,7 @@ struct LongAligner(Movable):
                     r.rs,
                     r.re,
                     r.rev,
-                    r.cigar.copy(),
+                    cigar^,
                     r.score,
                     r.subsc,
                     r.dp_score,

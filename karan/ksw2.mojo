@@ -148,34 +148,61 @@ def _backtrack(mut ez: KswResult, buf: KswBuffers, n_col: Int, i0: Int, j0: Int,
     var j = j0
     var state = 0
     ez.cigar.clear()
+    var p_ptr = buf.p.unsafe_ptr().as_imm()
+    var off_ptr = buf.off.unsafe_ptr().as_imm()
+    var off_end_ptr = buf.off_end.unsafe_ptr().as_imm()
+    var r = i + j
+    var p_row = r * n_col
+    var cur_op = -1
+    var cur_len = 0
     while i >= 0 and j >= 0:
-        var force_state = -1
-        var r = i + j
-        if i < buf.off[r]:
-            force_state = 2
-        if i > buf.off_end[r]:
-            force_state = 1
-        var tmp = 0
-        if force_state < 0:
-            tmp = Int(buf.p[r * n_col + i - buf.off[r]])
-        if state == 0:
-            state = tmp & 7
-        elif ((tmp >> (state + 2)) & 1) == 0:
-            state = 0
-        if state == 0:
-            state = tmp & 7
-        if force_state >= 0:
-            state = force_state
-        if state == 0:
-            _push_cigar(ez.cigar, KSW_CIGAR_MATCH, 1)
-            i -= 1
-            j -= 1
-        elif state == 1 or state == 3:
-            _push_cigar(ez.cigar, KSW_CIGAR_DEL, 1)
-            i -= 1
+        var off_r = off_ptr[unsafe_offset=r]
+        if i > off_end_ptr[unsafe_offset=r]:
+            state = 1
+        elif i < off_r:
+            state = 2
         else:
-            _push_cigar(ez.cigar, KSW_CIGAR_INS, 1)
+            var tmp = Int(p_ptr[unsafe_offset=p_row + i - off_r])
+            if state == 0:
+                state = tmp & 7
+            elif ((tmp >> (state + 2)) & 1) == 0:
+                state = tmp & 7
+        if state == 0:
+            i -= 1
             j -= 1
+            r -= 2
+            p_row -= n_col * 2
+            if cur_op == KSW_CIGAR_MATCH:
+                cur_len += 1
+            else:
+                if cur_op >= 0:
+                    ez.cigar.append(UInt32(cur_len << 4 | cur_op))
+                cur_op = KSW_CIGAR_MATCH
+                cur_len = 1
+        elif state == 1 or state == 3:
+            i -= 1
+            r -= 1
+            p_row -= n_col
+            if cur_op == KSW_CIGAR_DEL:
+                cur_len += 1
+            else:
+                if cur_op >= 0:
+                    ez.cigar.append(UInt32(cur_len << 4 | cur_op))
+                cur_op = KSW_CIGAR_DEL
+                cur_len = 1
+        else:
+            j -= 1
+            r -= 1
+            p_row -= n_col
+            if cur_op == KSW_CIGAR_INS:
+                cur_len += 1
+            else:
+                if cur_op >= 0:
+                    ez.cigar.append(UInt32(cur_len << 4 | cur_op))
+                cur_op = KSW_CIGAR_INS
+                cur_len = 1
+    if cur_op >= 0:
+        ez.cigar.append(UInt32(cur_len << 4 | cur_op))
     if i >= 0:
         _push_cigar(ez.cigar, KSW_CIGAR_DEL, i + 1)
     if j >= 0:
@@ -411,15 +438,19 @@ def _ksw_core_loop[
     var at = st + (en - st) // W * W
     while at >= st:
         var z = s.unsafe_offset(at).unsafe_load[width=W]()
-        var xo = x.unsafe_offset(at).unsafe_load[width=W]()
+        var xo = zero_
+        var vo = zero_
+        var x2o = zero_
+        comptime if W > L:
+            xo = x.unsafe_offset(at).unsafe_load[width=W]()
+            vo = v.unsafe_offset(at).unsafe_load[width=W]()
+            x2o = x2.unsafe_offset(at).unsafe_load[width=W]()
         var xt1 = x.unsafe_offset(at - 1).unsafe_load[width=W]()
-        var vo = v.unsafe_offset(at).unsafe_load[width=W]()
         var vt1 = v.unsafe_offset(at - 1).unsafe_load[width=W]()
         var a = xt1 + vt1
         var ut = u.unsafe_offset(at).unsafe_load[width=W]()
         var yo = y.unsafe_offset(at).unsafe_load[width=W]()
         var b = yo + ut
-        var x2o = x2.unsafe_offset(at).unsafe_load[width=W]()
         var x2t1 = x2.unsafe_offset(at - 1).unsafe_load[width=W]()
         var a2 = x2t1 + vt1
         var y2o = y2.unsafe_offset(at).unsafe_load[width=W]()
@@ -427,21 +458,18 @@ def _ksw_core_loop[
         var cells = en - at + 1
         var d = V(0)
         comptime if not with_cigar:
-            z = max(z, a)
-            z = max(z, b)
-            z = max(z, a2)
-            z = max(z, b2)
-            z = min(z, params.sc_mch_)
+            var zab = max(z, a)
+            var z2 = max(b, a2)
+            z = min(max(max(zab, z2), b2), params.sc_mch_)
         elif not right:
-            d = a.gt(z).select(V(1), V(0))
-            z = max(z, a)
-            d = b.gt(z).select(V(2), d)
-            z = max(z, b)
-            d = a2.gt(z).select(V(3), d)
-            z = max(z, a2)
-            d = b2.gt(z).select(V(4), d)
-            z = max(z, b2)
-            z = min(z, params.sc_mch_)
+            var d1 = a.gt(z).select(V(1), V(0))
+            var zab = max(z, a)
+            var d2 = a2.gt(b).select(V(3), V(2))
+            var z2 = max(b, a2)
+            d = z2.gt(zab).select(d2, d1)
+            var z0 = max(zab, z2)
+            d = b2.gt(z0).select(V(4), d)
+            z = min(max(z0, b2), params.sc_mch_)
         else:
             d = z.gt(a).select(V(0), V(1))
             z = max(z, a)
@@ -461,33 +489,19 @@ def _ksw_core_loop[
         tmp = z - params.q2_
         a2 = a2 - tmp
         b2 = b2 - tmp
-        comptime if not with_cigar or not right:
-            var ka = a.gt(zero_)
-            var kb = b.gt(zero_)
-            var ka2 = a2.gt(zero_)
-            var kb2 = b2.gt(zero_)
-            x.unsafe_offset(at).unsafe_store(_keep[L](ka.select(a, zero_) - params.qe_, xo, cells))
-            y.unsafe_offset(at).unsafe_store(_keep[L](kb.select(b, zero_) - params.qe_, yo, cells))
-            x2.unsafe_offset(at).unsafe_store(_keep[L](ka2.select(a2, zero_) - params.qe2_, x2o, cells))
-            y2.unsafe_offset(at).unsafe_store(_keep[L](kb2.select(b2, zero_) - params.qe2_, y2o, cells))
-            comptime if with_cigar:
-                d = d | ka.select(V(0x08), zero_)
-                d = d | kb.select(V(0x10), zero_)
-                d = d | ka2.select(V(0x20), zero_)
-                d = d | kb2.select(V(0x40), zero_)
-        else:
-            var na = zero_.gt(a)
-            var nb = zero_.gt(b)
-            var na2 = zero_.gt(a2)
-            var nb2 = zero_.gt(b2)
-            x.unsafe_offset(at).unsafe_store(_keep[L](na.select(zero_, a) - params.qe_, xo, cells))
-            y.unsafe_offset(at).unsafe_store(_keep[L](nb.select(zero_, b) - params.qe_, yo, cells))
-            x2.unsafe_offset(at).unsafe_store(_keep[L](na2.select(zero_, a2) - params.qe2_, x2o, cells))
-            y2.unsafe_offset(at).unsafe_store(_keep[L](nb2.select(zero_, b2) - params.qe2_, y2o, cells))
-            d = d | na.select(zero_, V(0x08))
-            d = d | nb.select(zero_, V(0x10))
-            d = d | na2.select(zero_, V(0x20))
-            d = d | nb2.select(zero_, V(0x40))
+        x.unsafe_offset(at).unsafe_store(_keep[L](max(a, zero_) - params.qe_, xo, cells))
+        y.unsafe_offset(at).unsafe_store(_keep[L](max(b, zero_) - params.qe_, yo, cells))
+        x2.unsafe_offset(at).unsafe_store(_keep[L](max(a2, zero_) - params.qe2_, x2o, cells))
+        y2.unsafe_offset(at).unsafe_store(_keep[L](max(b2, zero_) - params.qe2_, y2o, cells))
+        comptime if with_cigar and not right:
+            var f0 = a.gt(zero_).select(V(0x08), zero_) | b.gt(zero_).select(V(0x10), zero_)
+            var f1 = a2.gt(zero_).select(V(0x20), zero_) | b2.gt(zero_).select(V(0x40), zero_)
+            d = (d | f0) | f1
+        elif with_cigar:
+            d = d | zero_.gt(a).select(zero_, V(0x08))
+            d = d | zero_.gt(b).select(zero_, V(0x10))
+            d = d | zero_.gt(a2).select(zero_, V(0x20))
+            d = d | zero_.gt(b2).select(zero_, V(0x40))
         comptime if with_cigar:
             pr.unsafe_offset(at).unsafe_store(d.cast[DType.uint8]())
         at -= W
@@ -672,6 +686,8 @@ def _ksw_run_diagonals[
     var qr = sf.unsafe_offset(params.tlen_ * L)
     var h = buf.h.unsafe_ptr()
     var p = buf.p.unsafe_ptr()
+    var off = buf.off.unsafe_ptr()
+    var off_end = buf.off_end.unsafe_ptr()
     var h0 = 0
     var last_h0_t = 0
     var last_st = -1
@@ -708,8 +724,8 @@ def _ksw_run_diagonals[
         _ksw_fill_scores[L, W](params, m, mat, sf, qr.unsafe_offset(qlen - 1 - r), s, st0, en0)
         var pr = p.unsafe_offset(r * params.n_col_ * L - st)
         comptime if with_cigar:
-            buf.off[r] = st
-            buf.off_end[r] = en
+            off[unsafe_offset=r] = st
+            off_end[unsafe_offset=r] = en
         var kept_x = x[unsafe_offset=st - 1]
         var kept_v = v[unsafe_offset=st - 1]
         var kept_x2 = x2[unsafe_offset=st - 1]

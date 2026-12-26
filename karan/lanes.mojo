@@ -45,7 +45,7 @@ traceback sweeps each stretch between two again, from the last, keeping its flag
 """
 
 from std.bit import count_leading_zeros
-from std.math import ceildiv
+from std.math import ceildiv, gcd
 from std.memory import bitcast
 from std.sys import llvm_intrinsic, simd_width_of, size_of
 from std.atomic import Atomic
@@ -527,6 +527,70 @@ struct LaneCosts(ImplicitlyCopyable, TrivialRegisterPassable):
             return self.deleted(start_low - diagonal) + self.inserted(end_low - diagonal)
         return 0
 
+    def gcd_scale(self) -> Int:
+        """Largest common divisor of active non-negative cost fields, or 1 when tabled, non-positive, or unsafe."""
+        if self.letters > 0:
+            return 1
+        if (
+            self.mismatch < 0
+            or self.deletion_opening < 0
+            or self.deletion_extension < 0
+            or self.insertion_opening < 0
+            or self.insertion_extension < 0
+        ):
+            return 1
+        var g = gcd(self.mismatch, self.deletion_opening)
+        g = gcd(g, self.deletion_extension)
+        g = gcd(g, self.insertion_opening)
+        g = gcd(g, self.insertion_extension)
+        if self.pieces == 2:
+            if (
+                self.deletion_opening2 < 0
+                or self.deletion_extension2 < 0
+                or self.insertion_opening2 < 0
+                or self.insertion_extension2 < 0
+            ):
+                return 1
+            g = gcd(g, self.deletion_opening2)
+            g = gcd(g, self.deletion_extension2)
+            g = gcd(g, self.insertion_opening2)
+            g = gcd(g, self.insertion_extension2)
+        if g <= 1 or g > Int.max // 32768:
+            return 1
+        return g
+
+    def scaled(self, factor: Int) -> Self:
+        """These costs with every active cost field divided by `factor`, preserving shape and table metadata."""
+        if self.pieces == 2:
+            return Self(
+                self.mismatch // factor,
+                self.deletion_opening // factor,
+                self.deletion_extension // factor,
+                self.insertion_opening // factor,
+                self.insertion_extension // factor,
+                self.pieces,
+                self.deletion_opening2 // factor,
+                self.deletion_extension2 // factor,
+                self.insertion_opening2 // factor,
+                self.insertion_extension2 // factor,
+                self.letters,
+                self.table,
+            )
+        return Self(
+            self.mismatch // factor,
+            self.deletion_opening // factor,
+            self.deletion_extension // factor,
+            self.insertion_opening // factor,
+            self.insertion_extension // factor,
+            self.pieces,
+            self.deletion_opening2,
+            self.deletion_extension2,
+            self.insertion_opening2,
+            self.insertion_extension2,
+            self.letters,
+            self.table,
+        )
+
 
 @always_inline
 def _ksw2_ordered_costs(costs: LaneCosts) -> LaneCosts:
@@ -555,6 +619,37 @@ def _ksw2_max_opening(costs: LaneCosts) -> Int:
     if costs.pieces == 2:
         max_open = max(max_open, max(costs.deletion_opening2, costs.insertion_opening2))
     return max_open
+
+
+@always_inline
+def _scaled_max_cost(max_cost: Int, scale: Int) -> Int:
+    """Scales `max_cost` into `scale`-divided cost units without wrapping sentinels or negative caps."""
+    if max_cost == Int.max:
+        return Int.max
+    if max_cost < 0:
+        return -1
+    return max_cost // scale
+
+
+def _snapshot_settled(pairs: Int, settled: ImmPointer[Bool, _]) -> List[Bool]:
+    """Captures which pairs are already settled before a scaled lane call."""
+    var snapshot = List[Bool](length=pairs, fill=False)
+    for index in range(pairs):
+        snapshot[index] = settled[unsafe_offset=index]
+    return snapshot^
+
+
+def _unscale_newly_settled(
+    pairs: Int,
+    scale: Int,
+    before: List[Bool],
+    costs_out: MutPointer[Optional[Int], _],
+    settled: MutPointer[Bool, _],
+):
+    """Multiplies `costs_out` by `scale` only for pairs settled during this call with a value."""
+    for index in range(pairs):
+        if settled[unsafe_offset=index] and not before[index] and costs_out[unsafe_offset=index]:
+            costs_out[unsafe_offset=index] = Optional(costs_out[unsafe_offset=index].value() * scale)
 
 
 struct LaneSpace[value: DType](Movable):
@@ -1552,18 +1647,22 @@ def lane_distances[
     path inside the band, and `settled` set; the others left for the caller, a pair with an empty side
     among them when an end is free. The pairs settled here: first in bytes, where every step's cost fits
     one, then in 16 bits."""
+    var g = costs.gcd_scale()
+    var run_costs = costs.scaled(g) if g > 1 else costs
+    var run_max = _scaled_max_cost(max_cost, g) if g > 1 else max_cost
+    var snap = _snapshot_settled(pairs, settled.as_imm()) if g > 1 else List[Bool]()
     var before = 0
     for index in range(pairs):
         before += Int(settled[unsafe_offset=index])
     var unlocated = List[Int](length=1, fill=0)
-    if costs.fits_bytes():
+    if run_costs.fits_bytes():
         lane_stage[R, Q, DType.uint8](
             pairs,
             references,
             queries,
-            costs,
+            run_costs,
             reference_band,
-            max_cost,
+            run_max,
             workers,
             costs_out,
             settled,
@@ -1576,14 +1675,16 @@ def lane_distances[
         for index in range(pairs):
             after8 += Int(settled[unsafe_offset=index])
         if after8 == pairs:
+            if g > 1:
+                _unscale_newly_settled(pairs, g, snap, costs_out, settled)
             return after8 - before
     lane_stage[R, Q, DType.int16](
         pairs,
         references,
         queries,
-        costs,
+        run_costs,
         reference_band,
-        max_cost,
+        run_max,
         workers,
         costs_out,
         settled,
@@ -1591,6 +1692,8 @@ def lane_distances[
         unlocated.unsafe_ptr(),
         max_length=max_length,
     )
+    if g > 1:
+        _unscale_newly_settled(pairs, g, snap, costs_out, settled)
     # A stage leaves what its lanes cannot hold, so the pairs settled are counted, not assumed.
     var after = 0
     for index in range(pairs):
@@ -2451,10 +2554,14 @@ def lane_alignments[
     Bytes alone, 64 pairs a register under AVX-512: a pair whose cost a byte cannot hold is left too. In
     16 bits, half as many lanes sweep the wide band such a pair's proof needs, which on the Skylake-X
     took as long as the searches on 1 kbp reads at 10%, and twice as long on NEON's eight lanes."""
+    var g = costs.gcd_scale()
+    var run_costs = costs.scaled(g) if g > 1 else costs
+    var run_max = _scaled_max_cost(max_cost, g) if g > 1 else max_cost
+    var snap = _snapshot_settled(pairs, settled.as_imm()) if g > 1 else List[Bool]()
     var before = 0
     for index in range(pairs):
         before += Int(settled[unsafe_offset=index])
-    var lane_costs = _ksw2_ordered_costs(costs) if ksw2 else costs
+    var lane_costs = _ksw2_ordered_costs(run_costs) if ksw2 else run_costs
     var sweep_left = False if ksw2 else left
     if lane_costs.fits_bytes() and (not ksw2 or _ksw2_max_opening(lane_costs) < far_of[DType.uint8]()):
         lane_alignment_stage[T, DType.uint8](
@@ -2463,7 +2570,7 @@ def lane_alignments[
             queries,
             lane_costs,
             reference_band,
-            max_cost,
+            run_max,
             sweep_left,
             workers,
             budget,
@@ -2472,6 +2579,8 @@ def lane_alignments[
             settled,
             ksw2,
         )
+    if g > 1:
+        _unscale_newly_settled(pairs, g, snap, costs_out, settled)
     var after = 0
     for index in range(pairs):
         after += Int(settled[unsafe_offset=index])
@@ -3212,10 +3321,31 @@ def lane_free_alignments[
     cost. A pair whose end lies on the first row or column, a path running along it, is left."""
     if pairs == 0:
         return
+    var g = costs.gcd_scale()
+    var run_costs = costs.scaled(g) if g > 1 else costs
+    var run_max = _scaled_max_cost(max_cost, g) if g > 1 else max_cost
+    var snap = _snapshot_settled(pairs, settled.as_imm())
+    var frame_settled = snap.copy()
+    var frame_costs = List[Optional[Int]](length=pairs, fill=None)
     var find_right = right and not ksw2
     var framed = _framed_free_spans(
-        pairs, references, queries, costs, mode, max_cost, find_right, workers, costs_out, settled
+        pairs,
+        references,
+        queries,
+        run_costs,
+        mode,
+        run_max,
+        find_right,
+        workers,
+        frame_costs.unsafe_ptr(),
+        frame_settled.unsafe_ptr(),
     )
+    for index in range(pairs):
+        if snap[index]:
+            framed.spanning[index] = False
+        elif frame_settled[index] and not frame_costs[index]:
+            costs_out[unsafe_offset=index] = None
+            settled[unsafe_offset=index] = True
 
     # The span's global alignment, at the same cost, the tie rule its own way, sliced in place without copying.
     var span_settled = List[Bool](length=pairs, fill=True)
@@ -3226,9 +3356,9 @@ def lane_free_alignments[
         pairs,
         SlicedTexts[T](references, span_view, 0),
         SlicedTexts[T](queries, span_view, 2),
-        costs,
+        run_costs,
         Band(),
-        max_cost,
+        run_max,
         not find_right,
         workers,
         budget,
@@ -3238,6 +3368,8 @@ def lane_free_alignments[
         ksw2,
     )
     _commit_free_alignments(pairs, framed, span_settled, span_costs, costs_out, spans_out, settled)
+    if g > 1:
+        _unscale_newly_settled(pairs, g, snap, costs_out, settled)
 
 
 def _reuse_walk[
@@ -3258,9 +3390,11 @@ def _reuse_walk[
 
 
 @always_inline
-def _fits_unsplit_budget(cost: Int, first_len: Int, second_len: Int, scale: Int, limit: Int) -> Bool:
+def _fits_unsplit_budget(
+    cost: Int, first_len: Int, second_len: Int, scale: Int, limit: Int, out_scale: Int = 1
+) -> Bool:
     """True when the wavefront search would not split this pair under `limit`."""
-    var units = cost // scale
+    var units = (cost * out_scale) // scale
     return 2 * (units + 1) * (first_len + second_len + 1) <= limit
 
 
@@ -3281,6 +3415,7 @@ def _traced_spelled_group[
     alignments_out: MutPointer[Optional[Alignment], _],
     settled: MutPointer[Bool, _],
     spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]] = None,
+    out_scale: Int = 1,
 ):
     """Traces `walks` and spells each CIGAR directly into `alignments_out` using `space.cigar_buf`,
     returning every move buffer to `space.walk_moves` with zero per-pair heap move-list allocation."""
@@ -3289,7 +3424,7 @@ def _traced_spelled_group[
         ref walk = walks[slot]
         var first_len = references.length(walk.index)
         var second_len = queries.length(walk.index)
-        if _fits_unsplit_budget(walk.cost, first_len, second_len, scale, limit):
+        if _fits_unsplit_budget(walk.cost, first_len, second_len, scale, limit, out_scale):
             if not left:
                 # Swept forward (right-to-left traceback): reverse once to left-to-right.
                 reverse_bytes(walk.moves.unsafe_ptr(), len(walk.moves))
@@ -3312,13 +3447,74 @@ def _traced_spelled_group[
                 first_end = sp[unsafe_offset=1]
                 second_start = sp[unsafe_offset=2]
                 second_end = sp[unsafe_offset=3]
+            var out_cost = walk.cost * out_scale
             alignments_out[unsafe_offset=walk.index] = Optional(
-                Alignment(walk.cost, -walk.cost, cigar^, first_start, first_end, second_start, second_end)
+                Alignment(out_cost, -out_cost, cigar^, first_start, first_end, second_start, second_end)
             )
             settled[unsafe_offset=walk.index] = True
         var recycled = List[UInt8]()
         swap(recycled, walk.moves)
         swap(recycled, space.walk_moves[slot])
+
+
+@always_inline
+def _dispatch_traced_spelled[
+    T: Texts, value: DType
+](
+    mut space: LaneSpace[value],
+    mut walks: List[Walk],
+    low: Int,
+    high: Int,
+    costs: LaneCosts,
+    references: T,
+    queries: T,
+    left: Bool,
+    scale: Int,
+    limit: Int,
+    eqx: Bool,
+    alignments_out: MutPointer[Optional[Alignment], _],
+    settled: MutPointer[Bool, _],
+    ksw2: Bool,
+    spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
+    out_scale: Int,
+):
+    """Dispatches `_traced_spelled_group` specialized on `ksw2`."""
+    if ksw2:
+        _traced_spelled_group[T, value, True](
+            space,
+            walks,
+            low,
+            high,
+            costs,
+            references,
+            queries,
+            left,
+            scale,
+            limit,
+            eqx,
+            alignments_out,
+            settled,
+            spans,
+            out_scale,
+        )
+    else:
+        _traced_spelled_group[T, value, False](
+            space,
+            walks,
+            low,
+            high,
+            costs,
+            references,
+            queries,
+            left,
+            scale,
+            limit,
+            eqx,
+            alignments_out,
+            settled,
+            spans,
+            out_scale,
+        )
 
 
 @always_inline
@@ -3337,6 +3533,7 @@ def _queue_spelled_walk[
     ksw2: Bool,
     ksw2_limit: Int,
     expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+    out_scale: Int,
 ):
     """Appends a reusable walk for `index` if it passes KSW2, free-end cost, and split-budget guards."""
     if ksw2 and cost >= ksw2_limit:
@@ -3347,7 +3544,7 @@ def _queue_spelled_walk[
             return
     var first_len = references.length(index)
     var second_len = queries.length(index)
-    if not _fits_unsplit_budget(cost, first_len, second_len, scale, limit):
+    if not _fits_unsplit_budget(cost, first_len, second_len, scale, limit, out_scale):
         return
     var slot = len(walks)
     walks.append(_reuse_walk(space.walk_moves, slot, lane, index, cost, references, queries))
@@ -3377,6 +3574,7 @@ def _spelled_first_group[
     ksw2: Bool,
     spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
     expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+    out_scale: Int,
 ):
     """Sweeps, traces, and spells one first-pass fused alignment group."""
     comptime WIDTH = lanes_of[value]()
@@ -3420,46 +3618,42 @@ def _spelled_first_group[
         )
         if verdict == PROVEN and cost <= max_cost:
             _queue_spelled_walk(
-                space, walks, lane, index, cost, references, queries, scale, limit, ksw2, ksw2_limit, expected_costs
+                space,
+                walks,
+                lane,
+                index,
+                cost,
+                references,
+                queries,
+                scale,
+                limit,
+                ksw2,
+                ksw2_limit,
+                expected_costs,
+                out_scale,
             )
         elif not expected_costs and (verdict == PROVEN or verdict == REFUSED):
             alignments_out[unsafe_offset=index] = None
             settled[unsafe_offset=index] = True
     if len(walks) > 0:
-        if ksw2:
-            _traced_spelled_group[T, value, True](
-                space,
-                walks,
-                low,
-                high,
-                costs,
-                references,
-                queries,
-                left,
-                scale,
-                limit,
-                eqx,
-                alignments_out,
-                settled,
-                spans,
-            )
-        else:
-            _traced_spelled_group[T, value, False](
-                space,
-                walks,
-                low,
-                high,
-                costs,
-                references,
-                queries,
-                left,
-                scale,
-                limit,
-                eqx,
-                alignments_out,
-                settled,
-                spans,
-            )
+        _dispatch_traced_spelled[T, value](
+            space,
+            walks,
+            low,
+            high,
+            costs,
+            references,
+            queries,
+            left,
+            scale,
+            limit,
+            eqx,
+            alignments_out,
+            settled,
+            ksw2,
+            spans,
+            out_scale,
+        )
 
 
 @always_inline
@@ -3485,6 +3679,7 @@ def _spelled_retry_group[
     ksw2: Bool,
     spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
     expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+    out_scale: Int,
 ):
     """Sweeps, traces, and spells one wide-band retry fused alignment group."""
     var low, high = _fill_retry_group[value](space.members, retry_ptr, group, unproven)
@@ -3505,46 +3700,42 @@ def _spelled_retry_group[
         var cost = Int(found[lane])
         if cost <= max_cost:
             _queue_spelled_walk(
-                space, walks, lane, index, cost, references, queries, scale, limit, ksw2, ksw2_limit, expected_costs
+                space,
+                walks,
+                lane,
+                index,
+                cost,
+                references,
+                queries,
+                scale,
+                limit,
+                ksw2,
+                ksw2_limit,
+                expected_costs,
+                out_scale,
             )
         elif not expected_costs:
             alignments_out[unsafe_offset=index] = None
             settled[unsafe_offset=index] = True
     if len(walks) > 0:
-        if ksw2:
-            _traced_spelled_group[T, value, True](
-                space,
-                walks,
-                low,
-                high,
-                costs,
-                references,
-                queries,
-                left,
-                scale,
-                limit,
-                eqx,
-                alignments_out,
-                settled,
-                spans,
-            )
-        else:
-            _traced_spelled_group[T, value, False](
-                space,
-                walks,
-                low,
-                high,
-                costs,
-                references,
-                queries,
-                left,
-                scale,
-                limit,
-                eqx,
-                alignments_out,
-                settled,
-                spans,
-            )
+        _dispatch_traced_spelled[T, value](
+            space,
+            walks,
+            low,
+            high,
+            costs,
+            references,
+            queries,
+            left,
+            scale,
+            limit,
+            eqx,
+            alignments_out,
+            settled,
+            ksw2,
+            spans,
+            out_scale,
+        )
 
 
 def _run_spelled_first_pass[
@@ -3568,6 +3759,7 @@ def _run_spelled_first_pass[
     ksw2: Bool,
     spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
     expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+    out_scale: Int,
 ) -> List[Int]:
     """Runs the first narrow-band fused alignment pass across workers and returns gathered retry tuples."""
     comptime WIDTH = lanes_of[value]()
@@ -3601,6 +3793,7 @@ def _run_spelled_first_pass[
         imm ksw2,
         imm spans,
         imm expected_costs,
+        imm out_scale,
     }:
         var space = LaneSpace[value]()
         space.stop = _initial_stop[value](max_cost)
@@ -3632,6 +3825,7 @@ def _run_spelled_first_pass[
                     ksw2,
                     spans,
                     expected_costs,
+                    out_scale,
                 )
 
     if first_workers == 1:
@@ -3660,6 +3854,7 @@ def _run_spelled_second_pass[
     ksw2: Bool,
     spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
     expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+    out_scale: Int,
 ):
     """Runs the wide-band retry fused alignment pass across workers."""
     comptime WIDTH = lanes_of[value]()
@@ -3691,6 +3886,7 @@ def _run_spelled_second_pass[
         imm ksw2,
         imm spans,
         imm expected_costs,
+        imm out_scale,
     }:
         var space = LaneSpace[value]()
         space.stop = _initial_stop[value](max_cost)
@@ -3720,6 +3916,7 @@ def _run_spelled_second_pass[
                     ksw2,
                     spans,
                     expected_costs,
+                    out_scale,
                 )
 
     if second_workers == 1:
@@ -3748,6 +3945,7 @@ def _lane_spelled_alignment_stage[
     ksw2: Bool,
     spans: Optional[ImmPointer[Int, ImmUntrackedOrigin]],
     expected_costs: Optional[ImmPointer[Optional[Int], ImmUntrackedOrigin]],
+    out_scale: Int = 1,
 ):
     """Fused `lane_alignment_stage` spelling CIGARs directly into `alignments_out` inside workers."""
     if pairs == 0:
@@ -3791,6 +3989,7 @@ def _lane_spelled_alignment_stage[
         ksw2,
         spans,
         expected_costs,
+        out_scale,
     )
     if len(retries) < 4:
         return
@@ -3811,6 +4010,7 @@ def _lane_spelled_alignment_stage[
         ksw2,
         spans,
         expected_costs,
+        out_scale,
     )
 
 
@@ -3839,7 +4039,10 @@ def lane_spelled_alignments[
     var before = 0
     for index in range(pairs):
         before += Int(settled[unsafe_offset=index])
-    var lane_costs = _ksw2_ordered_costs(costs) if ksw2 else costs
+    var g = costs.gcd_scale()
+    var run_costs = costs.scaled(g) if g > 1 else costs
+    var run_max = _scaled_max_cost(max_cost, g) if g > 1 else max_cost
+    var lane_costs = _ksw2_ordered_costs(run_costs) if ksw2 else run_costs
     var sweep_left = False if ksw2 else left
     if lane_costs.fits_bytes() and (not ksw2 or _ksw2_max_opening(lane_costs) < far_of[DType.uint8]()):
         _lane_spelled_alignment_stage[T, DType.uint8](
@@ -3848,7 +4051,7 @@ def lane_spelled_alignments[
             queries,
             lane_costs,
             reference_band,
-            max_cost,
+            run_max,
             sweep_left,
             workers,
             budget,
@@ -3860,6 +4063,7 @@ def lane_spelled_alignments[
             ksw2,
             spans,
             None,
+            g,
         )
     var after = 0
     for index in range(pairs):
@@ -3897,28 +4101,33 @@ def lane_spelled_free_alignments[
         frame_settled[index] = done
         before += Int(done)
     var frame_costs = List[Optional[Int]](length=pairs, fill=None)
+    var g = costs.gcd_scale()
+    var run_costs = costs.scaled(g) if g > 1 else costs
+    var run_max = _scaled_max_cost(max_cost, g) if g > 1 else max_cost
     var find_right = right and not ksw2
     var framed = _framed_free_spans(
         pairs,
         references,
         queries,
-        costs,
+        run_costs,
         mode,
-        max_cost,
+        run_max,
         find_right,
         workers,
         frame_costs.unsafe_ptr(),
         frame_settled.unsafe_ptr(),
     )
     for index in range(pairs):
-        if not settled[unsafe_offset=index] and frame_settled[index] and not frame_costs[index]:
+        if settled[unsafe_offset=index]:
+            framed.spanning[index] = False
+        elif frame_settled[index] and not frame_costs[index]:
             alignments_out[unsafe_offset=index] = None
             settled[unsafe_offset=index] = True
     var span_settled = List[Bool](length=pairs, fill=True)
     _prepare_frame_spans(pairs, references, queries, find_right, framed, span_settled)
     var span_view = framed.spans.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
     var expected_view = framed.found.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
-    var lane_costs = _ksw2_ordered_costs(costs) if ksw2 else costs
+    var lane_costs = _ksw2_ordered_costs(run_costs) if ksw2 else run_costs
     var sweep_left = False if ksw2 else not find_right
     if lane_costs.fits_bytes() and (not ksw2 or _ksw2_max_opening(lane_costs) < far_of[DType.uint8]()):
         _lane_spelled_alignment_stage[SlicedTexts[T], DType.uint8](
@@ -3927,7 +4136,7 @@ def lane_spelled_free_alignments[
             SlicedTexts[T](queries, span_view, 2),
             lane_costs,
             Band(),
-            max_cost,
+            run_max,
             sweep_left,
             workers,
             budget,
@@ -3939,6 +4148,7 @@ def lane_spelled_free_alignments[
             ksw2,
             Optional(span_view),
             Optional(expected_view),
+            g,
         )
     for index in range(pairs):
         if framed.spanning[index] and span_settled[index]:

@@ -18,7 +18,7 @@ anti-diagonal: the segment tree takes the one earlier in query order, the AVL tr
 
 
 from std.bit import count_leading_zeros
-from std.memory import bitcast, unsafe_memset
+from std.memory import bitcast, unsafe_memcpy, unsafe_memset
 
 comptime SEED_LONG_JOIN = UInt64(1) << 40
 """Set by the alignment on an anchor that closes a gap two of minimap2's filters found joined colinear chains."""
@@ -325,16 +325,21 @@ def compact_into(
         w_ptr[unsafe_offset=i] = Packed(b_ptr[unsafe_offset=s].x, UInt64(s) << 32 | UInt64(i))
 
     radix_sort_128x(w)
-    out_a.reserve(k)
-    out_u.reserve(n_u)
+    var w_sorted = w.unsafe_ptr()
+    out_a.resize(unsafe_uninit_length=k)
+    out_u.resize(unsafe_uninit_length=n_u)
+    var out_a_ptr = out_a.unsafe_ptr()
+    var out_u_ptr = out_u.unsafe_ptr()
+    var out_off = 0
     for idx in range(n_u):
-        var j = Int(w[idx].y & 0xFFFFFFFF)
+        var j = Int(w_sorted[unsafe_offset=idx].y & 0xFFFFFFFF)
         var uj = u_ptr[unsafe_offset=j]
-        out_u.append(uj)
+        out_u_ptr[unsafe_offset=idx] = uj
         var ni = Int(uj & 0xFFFFFFFF)
         var s = starts_ptr[unsafe_offset=j]
-        for index in range(s, s + ni):
-            out_a.append(b_ptr[unsafe_offset=index])
+        if ni > 0:
+            unsafe_memcpy(dest=out_a_ptr.unsafe_offset(out_off), src=b_ptr.unsafe_offset(s), count=ni)
+        out_off += ni
 
 
 def compact(u: List[UInt64], v: List[Int], a: List[Packed]) -> ChainSet:
@@ -462,8 +467,9 @@ def chain_dp_into(
                 n_skip += 1
                 if n_skip > max_skip:
                     break
-            if p_ptr[unsafe_offset=j] >= 0:
-                t_ptr[unsafe_offset=p_ptr[unsafe_offset=j]] = Int32(i)
+            var pj = p_ptr[unsafe_offset=j]
+            if pj >= 0:
+                t_ptr[unsafe_offset=pj] = Int32(i)
             j -= 1
         var end_j = j
         if max_ii < 0 or ai.x - a_ptr[unsafe_offset=max_ii].x > UInt64(Int(max_dist_x)):
