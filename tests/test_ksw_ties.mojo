@@ -11,7 +11,17 @@ from karan.cigar import run_length, run_letter, runs_of, text_of
 from karan.common import FIRST_SENTINEL, SECOND_SENTINEL
 from karan.engines import spelled_alignments_in_lanes
 from karan.errors import AlignmentError
-from karan.lanes import StringTexts
+from karan import distance
+from karan.lanes import (
+    LaneCosts,
+    StringTexts,
+    TABLE_ENTRIES,
+    lane_alignments,
+    lane_distances,
+    lane_free_alignments,
+    lane_spelled_alignments,
+    lane_spelled_free_alignments,
+)
 from karan.wavefront import KEPT_BYTES
 from karan.ksw2 import KswBuffers, KswResult, ksw_extd2
 from karan.ksw_ties import TieBuffers, ksw_cigar
@@ -946,6 +956,1023 @@ def test_fused_spelled_lanes_caps_band_budget_and_sentinels() raises:
                         )
                 assert_equal(n_settled, counted, "settled count must match clean settled entries")
                 assert_true(counted >= 60, "most clean pairs in mixed sentinel wave must settle in lanes")
+
+
+def _scale_costs(base: Costs, factor: Int) raises -> Costs:
+    if base.pieces() == 2:
+        return Costs(
+            base.mismatch * factor,
+            base.opening * factor,
+            base.extension * factor,
+            base.opening2 * factor,
+            base.extension2 * factor,
+        ).with_deletions(
+            base.deletion_opening * factor,
+            base.deletion_extension * factor,
+            base.deletion_opening2 * factor,
+            base.deletion_extension2 * factor,
+        )
+    return Costs(
+        base.mismatch * factor,
+        base.opening * factor,
+        base.extension * factor,
+        base.opening2,
+        base.extension2,
+    ).with_deletions(base.deletion_opening * factor, base.deletion_extension * factor)
+
+
+def _assert_moves_equal(a: List[UInt8], b: List[UInt8], label: String) raises:
+    assert_equal(len(a), len(b), String(label, " moves len"))
+    for i in range(len(a)):
+        assert_equal(Int(a[i]), Int(b[i]), String(label, " moves[", i, "]"))
+
+
+def _assert_lane_costs_eq(got: LaneCosts, want: LaneCosts, label: String) raises:
+    assert_equal(got.mismatch, want.mismatch, String(label, " mismatch"))
+    assert_equal(got.deletion_opening, want.deletion_opening, String(label, " del_o"))
+    assert_equal(got.deletion_extension, want.deletion_extension, String(label, " del_e"))
+    assert_equal(got.insertion_opening, want.insertion_opening, String(label, " ins_o"))
+    assert_equal(got.insertion_extension, want.insertion_extension, String(label, " ins_e"))
+    assert_equal(got.pieces, want.pieces, String(label, " pieces"))
+    assert_equal(got.deletion_opening2, want.deletion_opening2, String(label, " del_o2"))
+    assert_equal(got.deletion_extension2, want.deletion_extension2, String(label, " del_e2"))
+    assert_equal(got.insertion_opening2, want.insertion_opening2, String(label, " ins_o2"))
+    assert_equal(got.insertion_extension2, want.insertion_extension2, String(label, " ins_e2"))
+    assert_equal(got.letters, want.letters, String(label, " letters"))
+    for i in range(TABLE_ENTRIES):
+        assert_equal(Int(got.table[i]), Int(want.table[i]), String(label, " table[", i, "]"))
+
+
+def test_lane_costs_gcd_scale_and_scaled_edge_cases() raises:
+    """Tests `LaneCosts.gcd_scale()` and `scaled()` across 1p/2p, dirty piece-2 ignored on 1p,
+    zeros, all-zero, tabled metadata, negative active fields, and `Int.max // 32768` boundary."""
+    var empty_tbl = SIMD[DType.uint8, TABLE_ENTRIES](0)
+
+    # 1-piece normal scales.
+    for g in [1, 2, 3, 4, 6]:
+        var c = LaneCosts.one_piece(2 * g, 6 * g, 2 * g, 4 * g, 2 * g)
+        assert_equal(c.gcd_scale(), 2 * g, String("1p g=", g))
+        var sc = c.scaled(c.gcd_scale())
+        _assert_lane_costs_eq(sc, LaneCosts.one_piece(1, 3, 1, 2, 1), String("1p scaled g=", g))
+
+    # 2-piece symmetric & asymmetric.
+    var c2_sym = LaneCosts(6, 12, 6, 12, 6, 2, 36, 3, 36, 3, 0, empty_tbl)
+    assert_equal(c2_sym.gcd_scale(), 3, "2p sym gcd")
+    _assert_lane_costs_eq(c2_sym.scaled(3), LaneCosts(2, 4, 2, 4, 2, 2, 12, 1, 12, 1, 0, empty_tbl), "2p sym scaled")
+
+    var c2_asym = LaneCosts(6, 12, 6, 18, 6, 2, 30, 6, 48, 12, 0, empty_tbl)
+    assert_equal(c2_asym.gcd_scale(), 6, "2p asym gcd")
+    _assert_lane_costs_eq(c2_asym.scaled(6), LaneCosts(1, 2, 1, 3, 1, 2, 5, 1, 8, 2, 0, empty_tbl), "2p asym scaled")
+
+    # Dirty piece-2 fields (negative and coprime) must be ignored by gcd_scale() on 1p and preserved verbatim.
+    var dirty_1p = LaneCosts(8, 12, 4, 16, 4, 1, -7, 5, -13, 11, 0, empty_tbl)
+    assert_equal(dirty_1p.gcd_scale(), 4, "dirty piece-2 ignored on 1p")
+    _assert_lane_costs_eq(
+        dirty_1p.scaled(4), LaneCosts(2, 3, 1, 4, 1, 1, -7, 5, -13, 11, 0, empty_tbl), "dirty piece-2 preserved on 1p"
+    )
+
+    # Zeros in subset of active fields vs all-zero active fields.
+    assert_equal(LaneCosts.one_piece(0, 0, 6, 0, 12).gcd_scale(), 6, "linear with zero mismatch")
+    assert_equal(LaneCosts.one_piece(4, 0, 0, 0, 0).gcd_scale(), 4, "mismatch only")
+    assert_equal(LaneCosts.one_piece(0, 0, 0, 0, 0).gcd_scale(), 1, "all-zero 1p")
+    assert_equal(LaneCosts(0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, empty_tbl).gcd_scale(), 1, "all-zero 2p")
+    assert_equal(LaneCosts(0, 0, 0, 0, 0, 2, 0, 6, 0, 9, 0, empty_tbl).gcd_scale(), 3, "only piece-2 nonzero")
+
+    # Tabled costs must return gcd_scale() == 1 and scaled() preserves letters & table.
+    var tbl = SIMD[DType.uint8, TABLE_ENTRIES](0)
+    tbl[1] = 4
+    tbl[4] = 4
+    tbl[10] = 6
+    var tabled = LaneCosts.one_piece(4, 6, 2, 6, 2).tabled(4, tbl)
+    assert_equal(tabled.gcd_scale(), 1, "tabled returns 1")
+    _assert_lane_costs_eq(
+        tabled.scaled(2), LaneCosts(tabled.mismatch // 2, 3, 1, 3, 1, 1, 0, 0, 0, 0, 4, tbl), "tabled scaled metadata"
+    )
+
+    # Any negative active field returns 1 (1p and 2p).
+    assert_equal(LaneCosts.one_piece(-4, 6, 2, 6, 2).gcd_scale(), 1, "neg mismatch")
+    assert_equal(LaneCosts.one_piece(4, -6, 2, 6, 2).gcd_scale(), 1, "neg del_o")
+    assert_equal(LaneCosts.one_piece(4, 6, -2, 6, 2).gcd_scale(), 1, "neg del_e")
+    assert_equal(LaneCosts.one_piece(4, 6, 2, -6, 2).gcd_scale(), 1, "neg ins_o")
+    assert_equal(LaneCosts.one_piece(4, 6, 2, 6, -2).gcd_scale(), 1, "neg ins_e")
+    assert_equal(LaneCosts(4, 6, 2, 6, 2, 2, -4, 2, 6, 2, 0, empty_tbl).gcd_scale(), 1, "neg del_o2")
+    assert_equal(LaneCosts(4, 6, 2, 6, 2, 2, 4, -2, 6, 2, 0, empty_tbl).gcd_scale(), 1, "neg del_e2")
+    assert_equal(LaneCosts(4, 6, 2, 6, 2, 2, 4, 2, -6, 2, 0, empty_tbl).gcd_scale(), 1, "neg ins_o2")
+    assert_equal(LaneCosts(4, 6, 2, 6, 2, 2, 4, 2, 6, -2, 0, empty_tbl).gcd_scale(), 1, "neg ins_e2")
+
+    # Exact Int.max // 32768 boundary.
+    var max_safe = Int.max // 32768
+    var safe_c = LaneCosts.one_piece(max_safe, max_safe, max_safe, max_safe, max_safe)
+    assert_equal(safe_c.gcd_scale(), max_safe, "exact Int.max // 32768 must be allowed")
+    var unsafe_c = LaneCosts.one_piece(max_safe + 1, max_safe + 1, max_safe + 1, max_safe + 1, max_safe + 1)
+    assert_equal(unsafe_c.gcd_scale(), 1, "Int.max // 32768 + 1 must fall back to 1")
+
+
+def _build_gcd_torture_pairs() -> Tuple[List[String], List[String]]:
+    """72 diverse pairs (full 64-lane group + tail) covering identical, empty, homopolymers,
+    short repeats, mismatches, indels, and flanked INFIX/ends_free targets."""
+    seed(9042026)
+    var refs = List[String](capacity=72)
+    var qs = List[String](capacity=72)
+    # Include identical pair (cost 0) and empty pairs early.
+    refs.append("ACGTACGTACGT")
+    qs.append("ACGTACGTACGT")
+    refs.append("")
+    qs.append("")
+    refs.append("ACGTAC")
+    qs.append("")
+    refs.append("")
+    qs.append("TGCA")
+    var p_sso = _make_sso_gap_pair(2, 4)
+    refs.append(p_sso[0])
+    qs.append(p_sso[1])
+    var p_mm = _make_mismatch_pair(18, 5)
+    refs.append(p_mm[0])
+    qs.append(p_mm[1])
+    while len(refs) < 72:
+        var idx = len(refs)
+        var t_len = 14 + (idx % 28)
+        var piece = _piece(t_len, 80 + (idx % 5) * 40)
+        var tb = piece[0].copy()
+        var qb = piece[1].copy()
+        if idx % 3 == 0:
+            var host = String("TTTTT", text_of(Span(tb)), "GGGGG")
+            refs.append(host)
+            qs.append(text_of(Span(qb)))
+        elif idx % 7 == 0:
+            refs.append(text_of(Span(tb)))
+            qs.append(String("CCC", text_of(Span(qb)), "AAA"))
+        else:
+            refs.append(text_of(Span(tb)))
+            qs.append(text_of(Span(qb)))
+    return (refs^, qs^)
+
+
+def test_lane_costs_gcd_parity_all_five_entry_points() raises:
+    """Verifies exact GCD scaling parity across `scale = 1, 2, 3, 4, 6`, 1p & 2p sym/asym,
+    `GLOBAL`/`INFIX`/`ends_free` x `LEFT`/`RIGHT`/`KSW2` x `eqx=True/False` on ALL 5 lane entry points:
+    `lane_distances`, `lane_alignments`, `lane_free_alignments`, `lane_spelled_alignments`,
+    `lane_spelled_free_alignments`."""
+    var corpus = _build_gcd_torture_pairs()
+    var refs = corpus[0].copy()
+    var qs = corpus[1].copy()
+    var n = len(refs)
+    var r_texts = StringTexts.of(refs)
+    var q_texts = StringTexts.of(qs)
+
+    var base_models = List[Costs]()
+    base_models.append(Costs.affine(2, 3, 1))  # 1p affine
+    base_models.append(Costs.affine(2, 3, 1).with_deletions(5, 2))  # 1p asym
+    base_models.append(Costs.two_piece(2, 3, 1, 9, 1))  # 2p sym (piece 2 cheaper first step? 10 vs 4)
+    base_models.append(Costs.two_piece(1, 10, 1, 2, 2).with_deletions(3, 2, 8, 1))  # 2p asym swapped order
+
+    var scales = [1, 2, 3, 4, 6]
+    var free_modes = [
+        Mode.INFIX,
+        Mode.ends_free(reference_start=5, reference_end=5, query_start=4, query_end=4),
+    ]
+    var tie_rules = [Ties.LEFT, Ties.RIGHT, Ties.KSW2]
+    var big_budget = 4 * 1024 * 1024
+    var big_limit = 65536
+
+    for m_idx in range(len(base_models)):
+        var base = base_models[m_idx]
+        var base_lc = LaneCosts.of(base, Mode.GLOBAL, free_ends=True).value()
+
+        # Baseline (scale = 1) outputs for cross-scale parity checks.
+        var base_dist_g = List[Optional[Int]](length=n, fill=None)
+        var base_dist_g_s = List[Bool](length=n, fill=False)
+        _ = lane_distances(
+            n, r_texts, q_texts, base_lc, Band(), Int.max, 2, base_dist_g.unsafe_ptr(), base_dist_g_s.unsafe_ptr()
+        )
+
+        for scale in scales:
+            var scaled_c = _scale_costs(base, scale)
+            var lc = LaneCosts.of(scaled_c, Mode.GLOBAL, free_ends=True).value()
+            var g = lc.gcd_scale()
+            assert_true(
+                g >= scale and g % scale == 0, String("expected gcd divisible by scale m=", m_idx, " s=", scale)
+            )
+
+            # 1. lane_distances (GLOBAL, INFIX, ends_free).
+            var d_modes = [Mode.GLOBAL, free_modes[0], free_modes[1]]
+            for dm_idx in range(len(d_modes)):
+                var dm = d_modes[dm_idx]
+                var d_out = List[Optional[Int]](length=n, fill=None)
+                var d_set = List[Bool](length=n, fill=False)
+                var n_d = lane_distances(
+                    n, r_texts, q_texts, lc, Band(), Int.max, 2, d_out.unsafe_ptr(), d_set.unsafe_ptr(), dm
+                )
+                var counted = 0
+                for i in range(n):
+                    if d_set[i]:
+                        counted += 1
+                        var want = distance(refs[i], qs[i], scaled_c, dm)
+                        assert_equal(
+                            d_out[i].value(),
+                            want,
+                            String("lane_distances m=", m_idx, " dm=", dm_idx, " s=", scale, " i=", i),
+                        )
+                        if dm_idx == 0 and base_dist_g_s[i]:
+                            assert_equal(
+                                d_out[i].value(),
+                                base_dist_g[i].value() * scale,
+                                String("lane_distances scale parity i=", i),
+                            )
+                assert_equal(n_d, counted, "lane_distances return count")
+                assert_true(counted >= 64, "lane_distances must settle most pairs")
+
+            # 2 & 4. Global alignment entry points across Ties.LEFT / RIGHT / KSW2.
+            for t_idx in range(len(tie_rules)):
+                var ties = tie_rules[t_idx]
+                var is_left = ties == Ties.LEFT
+                var is_right = ties == Ties.RIGHT
+                var is_ksw = ties == Ties.KSW2
+
+                # 2. lane_alignments (GLOBAL).
+                var a_costs = List[Optional[Int]](length=n, fill=None)
+                var a_moves = List[List[UInt8]](capacity=n)
+                for _ in range(n):
+                    a_moves.append(List[UInt8]())
+                var a_set = List[Bool](length=n, fill=False)
+                var n_a = lane_alignments(
+                    n,
+                    r_texts,
+                    q_texts,
+                    lc,
+                    Band(),
+                    Int.max,
+                    is_left,
+                    2,
+                    big_budget,
+                    a_costs.unsafe_ptr(),
+                    a_moves.unsafe_ptr(),
+                    a_set.unsafe_ptr(),
+                    is_ksw,
+                )
+                var a_counted = 0
+                for i in range(n):
+                    if a_set[i]:
+                        a_counted += 1
+                        var want = align(refs[i], qs[i], scaled_c, Mode.GLOBAL, ties=ties)
+                        assert_equal(
+                            a_costs[i].value(),
+                            want.cost,
+                            String("lane_alignments m=", m_idx, " t=", t_idx, " s=", scale, " i=", i),
+                        )
+                assert_equal(n_a, a_counted, "lane_alignments return count")
+                assert_true(a_counted >= 55, "lane_alignments must settle clean pairs")
+
+                # Compare moves against scale=1 lane_alignments.
+                var b_costs = List[Optional[Int]](length=n, fill=None)
+                var b_moves = List[List[UInt8]](capacity=n)
+                for _ in range(n):
+                    b_moves.append(List[UInt8]())
+                var b_set = List[Bool](length=n, fill=False)
+                _ = lane_alignments(
+                    n,
+                    r_texts,
+                    q_texts,
+                    base_lc,
+                    Band(),
+                    Int.max,
+                    is_left,
+                    2,
+                    big_budget,
+                    b_costs.unsafe_ptr(),
+                    b_moves.unsafe_ptr(),
+                    b_set.unsafe_ptr(),
+                    is_ksw,
+                )
+                for i in range(n):
+                    assert_equal(
+                        a_set[i], b_set[i], String("lane_alignments settled parity m=", m_idx, " s=", scale, " i=", i)
+                    )
+                    if a_set[i]:
+                        assert_equal(a_costs[i].value(), b_costs[i].value() * scale, "lane_alignments cost parity")
+                        _assert_moves_equal(
+                            a_moves[i], b_moves[i], String("lane_alignments moves m=", m_idx, " s=", scale, " i=", i)
+                        )
+
+                # 4. lane_spelled_alignments (GLOBAL x eqx=True/False).
+                for eqx_flag in [True, False]:
+                    var sp_out = List[Optional[Alignment]](capacity=n)
+                    for _ in range(n):
+                        sp_out.append(None)
+                    var sp_set = List[Bool](length=n, fill=False)
+                    var n_sp = lane_spelled_alignments(
+                        n,
+                        r_texts,
+                        q_texts,
+                        lc,
+                        Band(),
+                        Int.max,
+                        is_left,
+                        2,
+                        big_budget,
+                        scale,
+                        big_limit,
+                        eqx_flag,
+                        sp_out.unsafe_ptr(),
+                        sp_set.unsafe_ptr(),
+                        is_ksw,
+                    )
+                    var sp_counted = 0
+                    for i in range(n):
+                        if sp_set[i]:
+                            sp_counted += 1
+                            var want = align(refs[i], qs[i], scaled_c, Mode.GLOBAL, ties=ties, eqx=eqx_flag)
+                            _assert_same_full_alignment(
+                                sp_out[i].value(),
+                                want,
+                                String(
+                                    "lane_spelled m=", m_idx, " t=", t_idx, " s=", scale, " eqx=", eqx_flag, " i=", i
+                                ),
+                            )
+                    assert_equal(n_sp, sp_counted, "lane_spelled return count")
+                    assert_true(sp_counted >= 55, "lane_spelled must settle clean pairs")
+
+                # 3 & 5. Free-end entry points (INFIX and ends_free).
+                for fm_idx in range(len(free_modes)):
+                    var fm = free_modes[fm_idx]
+                    # 3. lane_free_alignments.
+                    var fa_costs = List[Optional[Int]](length=n, fill=None)
+                    var fa_moves = List[List[UInt8]](capacity=n)
+                    for _ in range(n):
+                        fa_moves.append(List[UInt8]())
+                    var fa_spans = List[Int](length=4 * n, fill=0)
+                    var fa_set = List[Bool](length=n, fill=False)
+                    lane_free_alignments(
+                        n,
+                        r_texts,
+                        q_texts,
+                        lc,
+                        fm,
+                        Int.max,
+                        is_right,
+                        2,
+                        big_budget,
+                        fa_costs.unsafe_ptr(),
+                        fa_moves.unsafe_ptr(),
+                        fa_spans.unsafe_ptr(),
+                        fa_set.unsafe_ptr(),
+                        is_ksw,
+                    )
+                    var fb_costs = List[Optional[Int]](length=n, fill=None)
+                    var fb_moves = List[List[UInt8]](capacity=n)
+                    for _ in range(n):
+                        fb_moves.append(List[UInt8]())
+                    var fb_spans = List[Int](length=4 * n, fill=0)
+                    var fb_set = List[Bool](length=n, fill=False)
+                    lane_free_alignments(
+                        n,
+                        r_texts,
+                        q_texts,
+                        base_lc,
+                        fm,
+                        Int.max,
+                        is_right,
+                        2,
+                        big_budget,
+                        fb_costs.unsafe_ptr(),
+                        fb_moves.unsafe_ptr(),
+                        fb_spans.unsafe_ptr(),
+                        fb_set.unsafe_ptr(),
+                        is_ksw,
+                    )
+                    var fa_counted = 0
+                    for i in range(n):
+                        assert_equal(fa_set[i], fb_set[i], "lane_free settled parity")
+                        if fa_set[i]:
+                            fa_counted += 1
+                            assert_equal(
+                                fa_costs[i].value(),
+                                fb_costs[i].value() * scale,
+                                String("lane_free cost parity m=", m_idx, " fm=", fm_idx, " s=", scale, " i=", i),
+                            )
+                            for s_off in range(4):
+                                assert_equal(
+                                    fa_spans[i * 4 + s_off],
+                                    fb_spans[i * 4 + s_off],
+                                    String("lane_free span parity i=", i, " off=", s_off),
+                                )
+                            _assert_moves_equal(fa_moves[i], fb_moves[i], String("lane_free moves i=", i))
+                            var want = align(refs[i], qs[i], scaled_c, fm, ties=ties)
+                            assert_equal(fa_costs[i].value(), want.cost, "lane_free vs scalar cost")
+                    assert_true(fa_counted >= 50, "lane_free must settle clean pairs")
+
+                    # 5. lane_spelled_free_alignments (x eqx=True/False).
+                    for eqx_flag in [True, False]:
+                        var sf_out = List[Optional[Alignment]](capacity=n)
+                        for _ in range(n):
+                            sf_out.append(None)
+                        var sf_set = List[Bool](length=n, fill=False)
+                        var n_sf = lane_spelled_free_alignments(
+                            n,
+                            r_texts,
+                            q_texts,
+                            lc,
+                            fm,
+                            Int.max,
+                            is_right,
+                            2,
+                            big_budget,
+                            scale,
+                            big_limit,
+                            eqx_flag,
+                            sf_out.unsafe_ptr(),
+                            sf_set.unsafe_ptr(),
+                            is_ksw,
+                        )
+                        var sf_counted = 0
+                        for i in range(n):
+                            if sf_set[i]:
+                                sf_counted += 1
+                                var want = align(refs[i], qs[i], scaled_c, fm, ties=ties, eqx=eqx_flag)
+                                _assert_same_full_alignment(
+                                    sf_out[i].value(),
+                                    want,
+                                    String(
+                                        "lane_spelled_free m=",
+                                        m_idx,
+                                        " fm=",
+                                        fm_idx,
+                                        " t=",
+                                        t_idx,
+                                        " s=",
+                                        scale,
+                                        " eqx=",
+                                        eqx_flag,
+                                        " i=",
+                                        i,
+                                    ),
+                                )
+                        assert_equal(n_sf, sf_counted, "lane_spelled_free return count")
+                        assert_true(sf_counted >= 50, "lane_spelled_free must settle clean pairs")
+
+
+def test_lane_costs_gcd_caps_presettled_saturation_and_sentinels() raises:
+    """Tortures odd/even `max_cost` caps (`opt-1`, `opt`, `opt+1`, `0`, `-1`), W30-A pre-settled
+    protection across ALL 5 lane entry points, non-KSW2 `254*g..256*g` and KSW2 `246*g..250*g`
+    saturation boundaries, `0xFE`/`0xFF` sentinels via `text_of`, and exact tight `max_memory`
+    split budgets with `out_scale > 1`."""
+    var base = Costs.affine(2, 3, 1)
+    # Flanked interior mismatches (12M + 4X + 12M) so GLOBAL and INFIX both have exact opt = 8 * scale.
+    var p_nonzero = ("ACGTACGTACGTAAAAGTACGTACGTAC", "ACGTACGTACGTCCCCGTACGTACGTAC")
+    var p_zero = ("ACGTACGTACGT", "ACGTACGTACGT")  # opt = 0
+    var refs = List[String]()
+    var qs = List[String]()
+    # 0: pre-settled Some(98765) / Alignment(777)
+    # 1: pre-settled None
+    # 2: zero-cost identical
+    # 3..69: nonzero mismatch pairs (opt = 8 * scale)
+    refs.append(p_nonzero[0])
+    qs.append(p_nonzero[1])
+    refs.append(p_nonzero[0])
+    qs.append(p_nonzero[1])
+    refs.append(p_zero[0])
+    qs.append(p_zero[1])
+    for _ in range(67):
+        refs.append(p_nonzero[0])
+        qs.append(p_nonzero[1])
+    var n = len(refs)
+    var r_texts = StringTexts.of(refs)
+    var q_texts = StringTexts.of(qs)
+    var sentinel_aln = Alignment(777, -777, "3=", 1, 4, 2, 5)
+    var big_budget = 4 * 1024 * 1024
+    var big_limit = 65536
+
+    # 1. Odd/even max_cost caps AND pre-settled protection (W30-A regression) across all 5 entry points.
+    for scale in [1, 2, 3, 4, 6]:
+        var c = _scale_costs(base, scale)
+        var lc = LaneCosts.of(c, Mode.GLOBAL, free_ends=True).value()
+        var opt = 8 * scale
+        assert_equal(distance(p_nonzero[0], p_nonzero[1], c, Mode.GLOBAL), opt, "p_nonzero global opt")
+        assert_equal(distance(p_nonzero[0], p_nonzero[1], c, Mode.INFIX), opt, "p_nonzero infix opt")
+        var caps = [opt - 1, opt, opt + 1, 0, -1]
+        for cap in caps:
+            # 1a. lane_distances
+            var d_out = List[Optional[Int]](length=n, fill=None)
+            d_out[0] = Optional(98765)
+            d_out[1] = None
+            var d_set = List[Bool](length=n, fill=False)
+            d_set[0] = True
+            d_set[1] = True
+            var n_d = lane_distances(
+                n, r_texts, q_texts, lc, Band(), cap, 2, d_out.unsafe_ptr(), d_set.unsafe_ptr(), Mode.GLOBAL
+            )
+            assert_true(d_set[0] and d_set[1], "lane_distances pre-settled flags")
+            assert_equal(d_out[0].value(), 98765, "lane_distances must not clobber/unscale pre-settled Some")
+            assert_true(not d_out[1], "lane_distances must preserve pre-settled None")
+            if d_set[2]:
+                assert_equal(Bool(d_out[2]), 0 <= cap, String("lane_distances zero cap=", cap, " s=", scale))
+            if d_set[3]:
+                if opt <= cap:
+                    assert_equal(d_out[3].value(), opt, String("lane_distances opt cap=", cap, " s=", scale))
+                else:
+                    assert_true(not d_out[3], String("lane_distances reject cap=", cap, " s=", scale))
+            assert_equal(n_d, n - 2, "lane_distances newly settled count excludes pre-settled")
+
+            # 1b. lane_alignments
+            var a_out = List[Optional[Int]](length=n, fill=None)
+            a_out[0] = Optional(98765)
+            var a_moves = List[List[UInt8]](capacity=n)
+            for _ in range(n):
+                a_moves.append(List[UInt8]())
+            a_moves[0].append(UInt8(7))
+            var a_set = List[Bool](length=n, fill=False)
+            a_set[0] = True
+            a_set[1] = True
+            var n_a = lane_alignments(
+                n,
+                r_texts,
+                q_texts,
+                lc,
+                Band(),
+                cap,
+                True,
+                2,
+                big_budget,
+                a_out.unsafe_ptr(),
+                a_moves.unsafe_ptr(),
+                a_set.unsafe_ptr(),
+                False,
+            )
+            assert_equal(a_out[0].value(), 98765, "lane_alignments pre-settled Some intact")
+            assert_equal(len(a_moves[0]), 1, "lane_alignments pre-settled moves len")
+            assert_equal(Int(a_moves[0][0]), 7, "lane_alignments pre-settled moves byte")
+            assert_true(not a_out[1], "lane_alignments pre-settled None intact")
+            if a_set[2]:
+                assert_equal(Bool(a_out[2]), 0 <= cap, String("lane_alignments zero cap=", cap, " s=", scale))
+            if a_set[3]:
+                assert_equal(Bool(a_out[3]), opt <= cap, String("lane_alignments opt cap=", cap, " s=", scale))
+                if opt <= cap:
+                    assert_equal(a_out[3].value(), opt, "lane_alignments opt cost")
+            assert_true(n_a <= n - 2, "lane_alignments count excludes pre-settled")
+
+            # 1c. lane_free_alignments (W30-A regression check!)
+            var fa_out = List[Optional[Int]](length=n, fill=None)
+            fa_out[0] = Optional(98765)
+            var fa_moves = List[List[UInt8]](capacity=n)
+            for _ in range(n):
+                fa_moves.append(List[UInt8]())
+            fa_moves[0].append(UInt8(9))
+            var fa_spans = List[Int](length=4 * n, fill=0)
+            fa_spans[0] = 11
+            fa_spans[1] = 22
+            fa_spans[2] = 33
+            fa_spans[3] = 44
+            var fa_set = List[Bool](length=n, fill=False)
+            fa_set[0] = True
+            fa_set[1] = True
+            lane_free_alignments(
+                n,
+                r_texts,
+                q_texts,
+                lc,
+                Mode.INFIX,
+                cap,
+                False,
+                2,
+                big_budget,
+                fa_out.unsafe_ptr(),
+                fa_moves.unsafe_ptr(),
+                fa_spans.unsafe_ptr(),
+                fa_set.unsafe_ptr(),
+                False,
+            )
+            assert_true(fa_set[0] and fa_set[1], "lane_free pre-settled flags")
+            assert_equal(fa_out[0].value(), 98765, String("W30-A lane_free clobbered Some cap=", cap, " s=", scale))
+            assert_true(not fa_out[1], "lane_free pre-settled None intact")
+            assert_equal(len(fa_moves[0]), 1, "lane_free pre-settled moves len")
+            assert_equal(Int(fa_moves[0][0]), 9, "lane_free pre-settled moves byte")
+            assert_equal(fa_spans[0], 11, "lane_free pre-settled span[0]")
+            assert_equal(fa_spans[3], 44, "lane_free pre-settled span[3]")
+            if fa_set[2]:
+                assert_equal(Bool(fa_out[2]), 0 <= cap, String("lane_free zero cap=", cap, " s=", scale))
+            if fa_set[3]:
+                assert_equal(Bool(fa_out[3]), opt <= cap, String("lane_free opt cap=", cap, " s=", scale))
+                if opt <= cap:
+                    assert_equal(fa_out[3].value(), opt, "lane_free opt cost")
+
+            # 1d. lane_spelled_alignments
+            var sp_out = List[Optional[Alignment]](capacity=n)
+            for _ in range(n):
+                sp_out.append(None)
+            sp_out[0] = Optional(sentinel_aln.copy())
+            var sp_set = List[Bool](length=n, fill=False)
+            sp_set[0] = True
+            sp_set[1] = True
+            var n_sp = lane_spelled_alignments(
+                n,
+                r_texts,
+                q_texts,
+                lc,
+                Band(),
+                cap,
+                True,
+                2,
+                big_budget,
+                scale,
+                big_limit,
+                True,
+                sp_out.unsafe_ptr(),
+                sp_set.unsafe_ptr(),
+                False,
+            )
+            _assert_same_full_alignment(sp_out[0].value(), sentinel_aln, "lane_spelled pre-settled Some intact")
+            assert_true(not sp_out[1], "lane_spelled pre-settled None intact")
+            if sp_set[2]:
+                assert_equal(Bool(sp_out[2]), 0 <= cap, String("lane_spelled zero cap=", cap, " s=", scale))
+            if sp_set[3]:
+                assert_equal(Bool(sp_out[3]), opt <= cap, String("lane_spelled opt cap=", cap, " s=", scale))
+                if opt <= cap:
+                    assert_equal(sp_out[3].value().cost, opt, "lane_spelled opt cost")
+            assert_true(n_sp <= n - 2, "lane_spelled count excludes pre-settled")
+
+            # 1e. lane_spelled_free_alignments (W30-A regression check!)
+            var sf_out = List[Optional[Alignment]](capacity=n)
+            for _ in range(n):
+                sf_out.append(None)
+            sf_out[0] = Optional(sentinel_aln.copy())
+            var sf_set = List[Bool](length=n, fill=False)
+            sf_set[0] = True
+            sf_set[1] = True
+            var n_sf = lane_spelled_free_alignments(
+                n,
+                r_texts,
+                q_texts,
+                lc,
+                Mode.INFIX,
+                cap,
+                False,
+                2,
+                big_budget,
+                scale,
+                big_limit,
+                True,
+                sf_out.unsafe_ptr(),
+                sf_set.unsafe_ptr(),
+                False,
+            )
+            _assert_same_full_alignment(
+                sf_out[0].value(),
+                sentinel_aln,
+                String("W30-A lane_spelled_free clobbered Some cap=", cap, " s=", scale),
+            )
+            assert_true(not sf_out[1], "lane_spelled_free pre-settled None intact")
+            if sf_set[2]:
+                assert_equal(Bool(sf_out[2]), 0 <= cap, String("lane_spelled_free zero cap=", cap, " s=", scale))
+            if sf_set[3]:
+                assert_equal(Bool(sf_out[3]), opt <= cap, String("lane_spelled_free opt cap=", cap, " s=", scale))
+                if opt <= cap:
+                    assert_equal(sf_out[3].value().cost, opt, "lane_spelled_free opt cost")
+            assert_true(n_sf <= n - 2, "lane_spelled_free count excludes pre-settled")
+
+    _ = len(refs)
+    _ = len(qs)
+
+    # 2. Saturation boundaries: non-KSW2 254*g..256*g and KSW2 246*g..250*g (with open = 6*g).
+    var nk_refs = List[String]()
+    var nk_qs = List[String]()
+    for k in range(72):
+        var mm = 254 + (k % 3)  # 254, 255, 256
+        var p = _make_mismatch_pair(mm + 8, mm)
+        nk_refs.append(p[0])
+        nk_qs.append(p[1])
+    var nk_rt = StringTexts.of(nk_refs)
+    var nk_qt = StringTexts.of(nk_qs)
+    for g in [1, 2, 3, 4]:
+        var c = Costs.affine(1 * g, 1 * g, 1 * g)
+        var lc = LaneCosts.of(c, Mode.GLOBAL, free_ends=True).value()
+        var sp_out = List[Optional[Alignment]](capacity=72)
+        for _ in range(72):
+            sp_out.append(None)
+        var sp_set = List[Bool](length=72, fill=False)
+        _ = lane_spelled_alignments(
+            72,
+            nk_rt,
+            nk_qt,
+            lc,
+            Band(),
+            Int.max,
+            True,
+            2,
+            big_budget,
+            g,
+            big_limit,
+            False,
+            sp_out.unsafe_ptr(),
+            sp_set.unsafe_ptr(),
+            False,
+        )
+        for i in range(3):
+            var want = align(nk_refs[i], nk_qs[i], c, Mode.GLOBAL, ties=Ties.LEFT)
+            if sp_set[i]:
+                _assert_same_full_alignment(sp_out[i].value(), want, String("non-KSW2 sat g=", g, " mm=", 254 + i))
+        var pub = alignments(nk_refs, nk_qs, c, Mode.GLOBAL, ties=Ties.LEFT, threads=2)
+        for i in range(3):
+            var want = align(nk_refs[i], nk_qs[i], c, Mode.GLOBAL, ties=Ties.LEFT)
+            _assert_same_full_alignment(pub[i], want, String("non-KSW2 pub sat g=", g, " mm=", 254 + i))
+
+    var ks_refs = List[String]()
+    var ks_qs = List[String]()
+    for k in range(72):
+        var mm = 246 + (k % 5)  # 246, 247, 248, 249, 250 (+ open 6 -> 252..256)
+        var p = _make_mismatch_pair(mm + 8, mm)
+        ks_refs.append(p[0])
+        ks_qs.append(p[1])
+    var ks_rt = StringTexts.of(ks_refs)
+    var ks_qt = StringTexts.of(ks_qs)
+    for g in [1, 2, 3, 4]:
+        var c = Costs.affine(1 * g, 6 * g, 2 * g)
+        var lc = LaneCosts.of(c, Mode.GLOBAL, free_ends=True).value()
+        var sp_out = List[Optional[Alignment]](capacity=72)
+        for _ in range(72):
+            sp_out.append(None)
+        var sp_set = List[Bool](length=72, fill=False)
+        _ = lane_spelled_alignments(
+            72,
+            ks_rt,
+            ks_qt,
+            lc,
+            Band(),
+            Int.max,
+            False,
+            2,
+            big_budget,
+            g,
+            big_limit,
+            False,
+            sp_out.unsafe_ptr(),
+            sp_set.unsafe_ptr(),
+            True,
+        )
+        for i in range(5):
+            var want = align(ks_refs[i], ks_qs[i], c, Mode.GLOBAL, ties=Ties.KSW2)
+            if sp_set[i]:
+                _assert_same_full_alignment(sp_out[i].value(), want, String("KSW2 sat g=", g, " mm=", 246 + i))
+        var pub = alignments(ks_refs, ks_qs, c, Mode.GLOBAL, ties=Ties.KSW2, threads=2)
+        for i in range(5):
+            var want = align(ks_refs[i], ks_qs[i], c, Mode.GLOBAL, ties=Ties.KSW2)
+            _assert_same_full_alignment(pub[i], want, String("KSW2 pub sat g=", g, " mm=", 246 + i))
+
+    _ = len(nk_refs)
+    _ = len(nk_qs)
+    _ = len(ks_refs)
+    _ = len(ks_qs)
+
+    # 3. 0xFE / 0xFF sentinels via text_of (ASSERT=all safe) across all 5 entry points with g = 2, 6.
+    var s_refs = List[String](capacity=70)
+    var s_qs = List[String](capacity=70)
+    var is_sent = List[Bool](length=70, fill=False)
+    for i in range(70):
+        if i % 9 == 0:
+            is_sent[i] = True
+            var br = List[UInt8]()
+            br.append(UInt8(ord("A")))
+            br.append(FIRST_SENTINEL if (i % 18 == 0) else SECOND_SENTINEL)
+            br.append(UInt8(ord("C")))
+            s_refs.append(text_of(Span(br)))
+            s_qs.append("ACC")
+        else:
+            s_refs.append(p_nonzero[0])
+            s_qs.append(p_nonzero[1])
+    var s_rt = StringTexts.of(s_refs)
+    var s_qt = StringTexts.of(s_qs)
+    for g in [2, 6]:
+        var c = _scale_costs(base, g)
+        var lc = LaneCosts.of(c, Mode.GLOBAL, free_ends=True).value()
+
+        var sd_out = List[Optional[Int]](length=70, fill=None)
+        var sd_set = List[Bool](length=70, fill=False)
+        _ = lane_distances(70, s_rt, s_qt, lc, Band(), Int.max, 2, sd_out.unsafe_ptr(), sd_set.unsafe_ptr())
+        var sa_out = List[Optional[Int]](length=70, fill=None)
+        var sa_moves = List[List[UInt8]](capacity=70)
+        for _ in range(70):
+            sa_moves.append(List[UInt8]())
+        var sa_set = List[Bool](length=70, fill=False)
+        _ = lane_alignments(
+            70,
+            s_rt,
+            s_qt,
+            lc,
+            Band(),
+            Int.max,
+            True,
+            2,
+            big_budget,
+            sa_out.unsafe_ptr(),
+            sa_moves.unsafe_ptr(),
+            sa_set.unsafe_ptr(),
+            False,
+        )
+        var sfa_out = List[Optional[Int]](length=70, fill=None)
+        var sfa_moves = List[List[UInt8]](capacity=70)
+        for _ in range(70):
+            sfa_moves.append(List[UInt8]())
+        var sfa_spans = List[Int](length=280, fill=0)
+        var sfa_set = List[Bool](length=70, fill=False)
+        lane_free_alignments(
+            70,
+            s_rt,
+            s_qt,
+            lc,
+            Mode.INFIX,
+            Int.max,
+            False,
+            2,
+            big_budget,
+            sfa_out.unsafe_ptr(),
+            sfa_moves.unsafe_ptr(),
+            sfa_spans.unsafe_ptr(),
+            sfa_set.unsafe_ptr(),
+            False,
+        )
+        var ssp_out = List[Optional[Alignment]](capacity=70)
+        for _ in range(70):
+            ssp_out.append(None)
+        var ssp_set = List[Bool](length=70, fill=False)
+        _ = lane_spelled_alignments(
+            70,
+            s_rt,
+            s_qt,
+            lc,
+            Band(),
+            Int.max,
+            True,
+            2,
+            big_budget,
+            g,
+            big_limit,
+            True,
+            ssp_out.unsafe_ptr(),
+            ssp_set.unsafe_ptr(),
+            False,
+        )
+        var ssf_out = List[Optional[Alignment]](capacity=70)
+        for _ in range(70):
+            ssf_out.append(None)
+        var ssf_set = List[Bool](length=70, fill=False)
+        _ = lane_spelled_free_alignments(
+            70,
+            s_rt,
+            s_qt,
+            lc,
+            Mode.INFIX,
+            Int.max,
+            False,
+            2,
+            big_budget,
+            g,
+            big_limit,
+            True,
+            ssf_out.unsafe_ptr(),
+            ssf_set.unsafe_ptr(),
+            False,
+        )
+        for i in range(70):
+            if is_sent[i]:
+                assert_true(not sd_set[i] and not sd_out[i], "sentinel lane_distances")
+                assert_true(not sa_set[i] and not sa_out[i], "sentinel lane_alignments")
+                assert_true(not sfa_set[i] and not sfa_out[i], "sentinel lane_free_alignments")
+                assert_true(not ssp_set[i] and not ssp_out[i], "sentinel lane_spelled_alignments")
+                assert_true(not ssf_set[i] and not ssf_out[i], "sentinel lane_spelled_free_alignments")
+            else:
+                if sd_set[i]:
+                    assert_equal(sd_out[i].value(), 8 * g, "clean sentinel batch lane_distances")
+                if sa_set[i]:
+                    assert_equal(sa_out[i].value(), 8 * g, "clean sentinel batch lane_alignments")
+                if sfa_set[i]:
+                    assert_equal(sfa_out[i].value(), 8 * g, "clean sentinel batch lane_free_alignments")
+                if ssp_set[i]:
+                    assert_equal(ssp_out[i].value().cost, 8 * g, "clean sentinel batch lane_spelled_alignments")
+                if ssf_set[i]:
+                    assert_equal(ssf_out[i].value().cost, 8 * g, "clean sentinel batch lane_spelled_free_alignments")
+
+    _ = len(s_refs)
+    _ = len(s_qs)
+
+    # 4. Exact tight max_memory split budgets with out_scale > 1 (`limit = need - 1` vs `limit = need`).
+    var b_refs = List[String]()
+    var b_qs = List[String]()
+    for _ in range(70):
+        b_refs.append(p_nonzero[0])
+        b_qs.append(p_nonzero[1])
+    var b_rt = StringTexts.of(b_refs)
+    var b_qt = StringTexts.of(b_qs)
+    var rlen = p_nonzero[0].byte_length()
+    var qlen = p_nonzero[1].byte_length()
+    for g in [2, 3, 6]:
+        var c = _scale_costs(base, g)
+        var lc = LaneCosts.of(c, Mode.GLOBAL, free_ends=True).value()
+        var opt = 8 * g
+        for wf_scale in [1, g]:
+            var units = opt // wf_scale
+            var need = 2 * (units + 1) * (rlen + qlen + 1)
+            # Tight - 1: must NOT settle in unsplit lane path.
+            var under_out = List[Optional[Alignment]](capacity=70)
+            for _ in range(70):
+                under_out.append(None)
+            var under_set = List[Bool](length=70, fill=False)
+            var n_under = lane_spelled_alignments(
+                70,
+                b_rt,
+                b_qt,
+                lc,
+                Band(),
+                Int.max,
+                True,
+                2,
+                big_budget,
+                wf_scale,
+                need - 1,
+                True,
+                under_out.unsafe_ptr(),
+                under_set.unsafe_ptr(),
+                False,
+            )
+            assert_equal(n_under, 0, String("budget need-1 must leave unsettled g=", g, " wf_scale=", wf_scale))
+            assert_true(not under_set[0] and not under_set[69], "budget need-1 flags false")
+
+            # Exact need: must settle every pair with exact unscaled Alignment.
+            var exact_out = List[Optional[Alignment]](capacity=70)
+            for _ in range(70):
+                exact_out.append(None)
+            var exact_set = List[Bool](length=70, fill=False)
+            var n_exact = lane_spelled_alignments(
+                70,
+                b_rt,
+                b_qt,
+                lc,
+                Band(),
+                Int.max,
+                True,
+                2,
+                big_budget,
+                wf_scale,
+                need,
+                True,
+                exact_out.unsafe_ptr(),
+                exact_set.unsafe_ptr(),
+                False,
+            )
+            assert_equal(n_exact, 70, String("budget exact need must settle all g=", g, " wf_scale=", wf_scale))
+            var want = align(p_nonzero[0], p_nonzero[1], c, Mode.GLOBAL, ties=Ties.LEFT, eqx=True)
+            _assert_same_full_alignment(exact_out[0].value(), want, "budget exact[0]")
+            _assert_same_full_alignment(exact_out[69].value(), want, "budget exact[69]")
+
+            # Same exact boundary check for lane_spelled_free_alignments.
+            var f_under_out = List[Optional[Alignment]](capacity=70)
+            for _ in range(70):
+                f_under_out.append(None)
+            var f_under_set = List[Bool](length=70, fill=False)
+            var nf_under = lane_spelled_free_alignments(
+                70,
+                b_rt,
+                b_qt,
+                lc,
+                Mode.INFIX,
+                Int.max,
+                False,
+                2,
+                big_budget,
+                wf_scale,
+                need - 1,
+                True,
+                f_under_out.unsafe_ptr(),
+                f_under_set.unsafe_ptr(),
+                False,
+            )
+            assert_equal(nf_under, 0, String("free budget need-1 g=", g, " wf_scale=", wf_scale))
+
+            var f_exact_out = List[Optional[Alignment]](capacity=70)
+            for _ in range(70):
+                f_exact_out.append(None)
+            var f_exact_set = List[Bool](length=70, fill=False)
+            var nf_exact = lane_spelled_free_alignments(
+                70,
+                b_rt,
+                b_qt,
+                lc,
+                Mode.INFIX,
+                Int.max,
+                False,
+                2,
+                big_budget,
+                wf_scale,
+                need,
+                True,
+                f_exact_out.unsafe_ptr(),
+                f_exact_set.unsafe_ptr(),
+                False,
+            )
+            assert_equal(nf_exact, 70, String("free budget exact need g=", g, " wf_scale=", wf_scale))
+            var fwant = align(p_nonzero[0], p_nonzero[1], c, Mode.INFIX, ties=Ties.LEFT, eqx=True)
+            _assert_same_full_alignment(f_exact_out[0].value(), fwant, "free budget exact[0]")
+            _assert_same_full_alignment(f_exact_out[69].value(), fwant, "free budget exact[69]")
+    _ = len(b_refs)
+    _ = len(b_qs)
 
 
 def main() raises:

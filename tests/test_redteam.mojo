@@ -36,6 +36,7 @@ from karan.cigar import reversed_list
 from karan.lane_local import LocalCosts, _target_vector, lane_local_ends, lane_local_scores, local_width
 from karan.scored import end_of
 from karan.lanes import BLOCK, ByteTexts, SpanTexts, StringTexts, side_by_side
+from karan.long_fill import revcomp_into
 from karan.errors import AlignmentError
 from karan.penalties import ALIGNED, penalties_of
 from karan.search_space import SearchSpace
@@ -3262,6 +3263,151 @@ def test_side_by_side_broadcast_and_padded_direct_torture() raises:
     _check_side_by_side_padded_direct_width[16]()
     _check_side_by_side_padded_direct_width[32]()
     _check_side_by_side_padded_direct_width[64]()
+
+
+def _scalar_revcomp_byte(c: UInt8) -> UInt8:
+    return UInt8(3) - c if c < UInt8(4) else UInt8(4)
+
+
+def _check_revcomp_into_buf(src: List[UInt8], mut padded_dst: List[UInt8], label: String) raises:
+    var n = len(src)
+    comptime GUARD = 16
+    comptime CANARY = UInt8(0xA5)
+    padded_dst.resize(unsafe_uninit_length=n + 2 * GUARD)
+    for i in range(len(padded_dst)):
+        padded_dst[i] = CANARY
+    revcomp_into(padded_dst.unsafe_ptr().unsafe_offset(GUARD), src.unsafe_ptr().as_imm(), n)
+    for i in range(GUARD):
+        assert_equal(Int(padded_dst[i]), Int(CANARY), String(label, " pre-guard[", i, "]"))
+        assert_equal(Int(padded_dst[GUARD + n + i]), Int(CANARY), String(label, " post-guard[", i, "]"))
+    for i in range(n):
+        var want = _scalar_revcomp_byte(src[n - 1 - i])
+        assert_equal(Int(padded_dst[GUARD + i]), Int(want), String(label, " revcomp[", i, "]"))
+
+
+def _check_build_qseq0_buf(mut aligner: LongAligner, src: List[UInt8], label: String) raises:
+    var n = len(src)
+    aligner._build_qseq0(Span(src))
+    assert_equal(len(aligner.qseq0), 2 * n, String(label, " qseq0 len"))
+    for i in range(n):
+        assert_equal(Int(aligner.qseq0[i]), Int(src[i]), String(label, " fwd[", i, "]"))
+        var want_rc = _scalar_revcomp_byte(src[n - 1 - i])
+        assert_equal(Int(aligner.qseq0[n + i]), Int(want_rc), String(label, " rc[", i, "]"))
+
+
+def test_revcomp_into_and_build_qseq0_parity_torture() raises:
+    """Tortures SIMD `revcomp_into`, `LongAligner._build_qseq0`, and `LongAligner.align` (fwd & rev)
+    across lengths `0, 1, 7, 15, 16, 17, 31, 32, 33, 35`, values `0, 1, 2, 3, 4, 5, 255`,
+    guard bytes, and buffer reuse (`33 -> 16 -> 0`)."""
+    var lengths = [0, 1, 7, 15, 16, 17, 31, 32, 33, 35]
+    var values: List[UInt8] = [0, 1, 2, 3, 4, 5, 255]
+
+    # 1. Direct revcomp_into and _build_qseq0 across every length x uniform value and mixed values.
+    var padded_dst = List[UInt8]()
+    var buf_aligner = LongAligner()
+
+    for ln in lengths:
+        for v in values:
+            var seq = List[UInt8](length=ln, fill=v)
+            var lbl = String("uniform len=", ln, " val=", Int(v))
+            _check_revcomp_into_buf(seq, padded_dst, lbl)
+            _check_build_qseq0_buf(buf_aligner, seq, lbl)
+
+        # Mixed sequence cycling all 7 values across every SIMD/tail lane.
+        var mixed = List[UInt8](capacity=ln)
+        for i in range(ln):
+            mixed.append(values[(i * 3 + ln) % len(values)])
+        var mlbl = String("mixed len=", ln)
+        _check_revcomp_into_buf(mixed, padded_dst, mlbl)
+        _check_build_qseq0_buf(buf_aligner, mixed, mlbl)
+
+    # 2. Explicit buffer reuse sequence: 33 -> 16 -> 0 -> 35 -> 33 -> 16 -> 0 -> 17 -> 1 -> 32 -> 15 -> 7 -> 0.
+    var reuse_lens = [33, 16, 0, 35, 33, 16, 0, 17, 1, 32, 15, 7, 0]
+    for step in range(len(reuse_lens)):
+        var ln = reuse_lens[step]
+        var seq = List[UInt8](capacity=ln)
+        for i in range(ln):
+            seq.append(values[(i + step * 2) % len(values)])
+        var lbl = String("reuse step=", step, " len=", ln)
+        _check_revcomp_into_buf(seq, padded_dst, lbl)
+        _check_build_qseq0_buf(buf_aligner, seq, lbl)
+
+    # 3. End-to-end LongAligner.align parity (forward & reverse-complement seeds) across lengths
+    # 0, 1, 7, 15, 16, 17, 31, 32, 33, 35 and reuse 33 -> 16 -> 0 (plus invalid values 5, 255).
+    var ref_raw = _pseudo_dna(300, 314159)
+    var ref_enc = encode_nt4(Span(ref_raw))
+    var preset = LongPreset.map_hifi()
+    preset.min_cnt = 1
+    preset.min_chain_score = 1
+    preset.min_dp_max = 1
+    var reused = LongAligner()
+    var end_lens = [0, 1, 7, 15, 16, 17, 31, 32, 33, 35, 33, 16, 0]
+    for step in range(len(end_lens)):
+        var ln = end_lens[step]
+        var fwd_q = List[UInt8](capacity=ln)
+        for i in range(ln):
+            # Include valid wildcard 4 occasionally away from the exact anchor seed.
+            if ln >= 20 and i == ln - 1:
+                fwd_q.append(UInt8(4))
+            else:
+                fwd_q.append(ref_enc[80 + i])
+        var rev_q = _revcomp_nt4(Span(fwd_q))
+        var fwd_seeds = List[Seed]()
+        var rev_seeds = List[Seed]()
+        if ln > 0:
+            var span_len = min(ln, 15)
+            fwd_seeds.append(Seed(80, 0, span_len, False, False))
+            # Reverse seed: query pos is on the forward strand of `rev_q` matching ref [80..80+span_len).
+            rev_seeds.append(Seed(80, ln - span_len, span_len, True, False))
+
+        var fresh_fwd = LongAligner()
+        var got_fwd = reused.align(Span(ref_enc), Span(fwd_q), Span(fwd_seeds), preset, name_hash("q_fwd"), 0)
+        var want_fwd = fresh_fwd.align(Span(ref_enc), Span(fwd_q), Span(fwd_seeds), preset, name_hash("q_fwd"), 0)
+        _assert_long_aligns_equal(got_fwd, want_fwd, String("align_fwd step=", step, " len=", ln))
+
+        var fresh_rev = LongAligner()
+        var got_rev = reused.align(Span(ref_enc), Span(rev_q), Span(rev_seeds), preset, name_hash("q_rev"), 0)
+        var want_rev = fresh_rev.align(Span(ref_enc), Span(rev_q), Span(rev_seeds), preset, name_hash("q_rev"), 0)
+        _assert_long_aligns_equal(got_rev, want_rev, String("align_rev step=", step, " len=", ln))
+
+        if ln == 0:
+            assert_equal(len(got_fwd), 0, "empty fwd must produce 0 alignments")
+            assert_equal(len(got_rev), 0, "empty rev must produce 0 alignments")
+        elif ln >= 15:
+            assert_true(len(got_fwd) >= 1, String("fwd len=", ln, " expected alignment"))
+            assert_true(not got_fwd[0].reverse, String("fwd len=", ln, " must be forward strand"))
+            assert_true(len(got_rev) >= 1, String("rev len=", ln, " expected alignment"))
+            assert_true(got_rev[0].reverse, String("rev len=", ln, " must be reverse strand"))
+
+    # Confirm invalid bytes 5 and 255 raise UNKNOWN_SYMBOL and leave reused aligner clean.
+    for bad_val in [UInt8(5), UInt8(255)]:
+        var bad_q = List[UInt8](capacity=20)
+        for i in range(20):
+            bad_q.append(ref_enc[80 + i])
+        bad_q[10] = bad_val
+        var bad_seeds = List[Seed]()
+        bad_seeds.append(Seed(80, 0, 10, False, False))
+        var raised = False
+        try:
+            _ = reused.align(Span(ref_enc), Span(bad_q), Span(bad_seeds), preset, name_hash("bad"), 0)
+        except e:
+            assert_equal(e.kind, ErrorKind.UNKNOWN_SYMBOL, String("bad_val=", Int(bad_val)))
+            raised = True
+        assert_true(raised, String("expected UNKNOWN_SYMBOL for bad_val=", Int(bad_val)))
+
+    # Final clean 33 -> 16 -> 0 reuse check after errors.
+    for ln in [33, 16, 0]:
+        var q = List[UInt8](capacity=ln)
+        for i in range(ln):
+            q.append(ref_enc[80 + i])
+        var rq = _revcomp_nt4(Span(q))
+        var rs = List[Seed]()
+        if ln > 0:
+            rs.append(Seed(80, max(ln - 15, 0), min(ln, 15), True, False))
+        var fresh = LongAligner()
+        var got = reused.align(Span(ref_enc), Span(rq), Span(rs), preset, name_hash("after_err"), 0)
+        var want = fresh.align(Span(ref_enc), Span(rq), Span(rs), preset, name_hash("after_err"), 0)
+        _assert_long_aligns_equal(got, want, String("after_err rev len=", ln))
 
 
 def main() raises:

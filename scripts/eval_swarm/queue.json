@@ -1973,13 +1973,26 @@
       "acceptance_cmds": [
         "bash tests/run.sh"
       ],
-      "status": "open",
-      "claimed_by": null,
+      "status": "ready_for_review",
+      "claimed_by": "w31-validation",
       "created_at": "2026-12-26T03:08:00+00:00",
-      "updated_at": "2026-12-26T03:08:00+00:00",
-      "verify": null,
-      "summary": null,
-      "review_history": []
+      "updated_at": "2026-12-26T03:30:29+00:00",
+      "verify": {
+        "ok": true,
+        "at": "2026-12-26T03:29:01+00:00",
+        "cwd": "/Users/kokyriakidis/repos/karan",
+        "results": [
+          {
+            "cmd": "bash tests/run.sh",
+            "returncode": 0,
+            "stdout_tail": "ok    test_alignment  [ 10138.221 ] 108 tests run: 108 passed , 0 failed , 0 skipped \nok    test_determinism  [ 9505.991 ] 20 tests run: 20 passed , 0 failed , 0 skipped \nok    test_ksw2  [ 673.672 ] 12 tests run: 12 passed , 0 failed , 0 skipped \nok    test_ksw_ties  [ 9207.205 ] 15 tests run: 15 passed , 0 failed , 0 skipped \nok    test_long  [ 480.549 ] 14 tests run: 14 passed , 0 failed , 0 skipped \nok    test_redteam  [ 710.557 ] 18 tests run: 18 passed , 0 failed , 0 skipped \nok    test_seeded  [ 22.448 ] 11 tests run: 11 passed , 0 failed , 0 skipped \nTotal wall time: 16s (7 suites, 18 cores)",
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "summary": "Added 5 Round 9 torture tests across test_ksw_ties.mojo (LaneCosts GCD edge cases, scale=1,2,3,4,6 parity across all 5 lane entry points x GLOBAL/INFIX/ends_free x LEFT/RIGHT/KSW2 x eqx, odd/even max_cost caps, W30-A pre-settled protection, non-KSW2 254*g..256*g and KSW2 246*g..250*g saturation boundaries, 0xFE/0xFF sentinels via text_of, exact tight max_memory split budgets), test_ksw2.mojo (register-accumulated _backtrack across empty/single/alternating M/I/D/long homopolymer+match/trailing del+ins/KSW_EZ_REV_CIGAR/KSW_EZ_RIGHT/KSW_EZ_SCORE_ONLY with zero-length/adjacent-op checks and exact qe_shift score recomputation), and test_redteam.mojo (SIMD revcomp_into with 0xA5 guard bytes, LongAligner._build_qseq0, and fwd/rev LongAligner.align across lengths 0,1,7,15,16,17,31,32,33,35, values 0,1,2,3,4,5,255, and 33->16->0 reuse). All 7 suites pass 198/198 with 0 warnings under both -Werror (board.py verify PASS) and -D ASSERT=all -Werror.",
+      "review_history": [],
+      "submitted_at": "2026-12-26T03:30:29+00:00"
     }
   ]
 }

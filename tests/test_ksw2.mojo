@@ -12,6 +12,9 @@ from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from std.random import random_ui64, seed
 
 from karan.ksw2 import (
+    KSW_CIGAR_DEL,
+    KSW_CIGAR_INS,
+    KSW_CIGAR_MATCH,
     KSW_EZ_APPROX_DROP,
     KSW_EZ_APPROX_MAX,
     KSW_EZ_EXTZ_ONLY,
@@ -755,6 +758,359 @@ def test_ksw_extd2_width_parity_all_flags() raises:
                                         checked += 1
 
     assert_true(checked > 4000, String("expected extensive parity checks, got ", checked))
+
+
+def _recompute_ksw_score(
+    q: Span[UInt8, _],
+    t: Span[UInt8, _],
+    mat: Span[Int8, _],
+    qgap: Int,
+    egap: Int,
+    q2gap: Int,
+    e2gap: Int,
+    cigar: List[UInt32],
+    is_rev: Bool,
+) raises -> Tuple[Int, Int, Int]:
+    """Verifies CIGAR structural invariants (no zero-length ops, adjacent ops strictly differ)
+    and returns `(score, consumed_q, consumed_t)`."""
+    var n = len(cigar)
+    var score = 0
+    var qi = 0
+    var ti = 0
+    var prev_op = -1
+    for step in range(n):
+        var raw = cigar[n - 1 - step] if is_rev else cigar[step]
+        var op = Int(raw & 0xF)
+        var length = Int(raw >> 4)
+        assert_true(length > 0, String("zero-length CIGAR op at step ", step))
+        assert_true(op != prev_op, String("unmerged adjacent CIGAR op ", op, " at step ", step))
+        assert_true(
+            op == KSW_CIGAR_MATCH or op == KSW_CIGAR_INS or op == KSW_CIGAR_DEL,
+            String("unexpected CIGAR op ", op),
+        )
+        prev_op = op
+        if op == KSW_CIGAR_MATCH:
+            for k in range(length):
+                score += Int(mat[Int(t[ti + k]) * 5 + Int(q[qi + k])])
+            qi += length
+            ti += length
+        elif op == KSW_CIGAR_INS:
+            score -= min(qgap + length * egap, q2gap + length * e2gap)
+            qi += length
+        else:
+            score -= min(qgap + length * egap, q2gap + length * e2gap)
+            ti += length
+    return (score, qi, ti)
+
+
+def _check_ksw_backtrack_case(
+    q: Span[UInt8, _],
+    t: Span[UInt8, _],
+    mat: Span[Int8, _],
+    qgap: Int,
+    egap: Int,
+    q2gap: Int,
+    e2gap: Int,
+    flag: Int,
+    mut b16: KswBuffers,
+    mut b32: KswBuffers,
+    mut b64: KswBuffers,
+    mut e16: KswResult,
+    mut e32: KswResult,
+    mut e64: KswResult,
+    mut escore: KswResult,
+    label: String,
+) raises:
+    ksw_extd2[16, 16](q, t, 5, mat, qgap, egap, q2gap, e2gap, -1, -1, 0, flag, b16, e16)
+    ksw_extd2[16, 32](q, t, 5, mat, qgap, egap, q2gap, e2gap, -1, -1, 0, flag, b32, e32)
+    ksw_extd2[16, 64](q, t, 5, mat, qgap, egap, q2gap, e2gap, -1, -1, 0, flag, b64, e64)
+    _assert_same_ez(e32, e16, String(label, " [16,32]"))
+    _assert_same_ez(e64, e16, String(label, " [16,64]"))
+
+    # SCORE_ONLY must match score/ext fields and produce an empty CIGAR.
+    ksw_extd2[16, 64](q, t, 5, mat, qgap, egap, q2gap, e2gap, -1, -1, 0, flag | KSW_EZ_SCORE_ONLY, b64, escore)
+    assert_equal(len(escore.cigar), 0, String(label, " SCORE_ONLY cigar must be empty"))
+    assert_equal(escore.score, e16.score, String(label, " SCORE_ONLY score"))
+    assert_equal(escore.max, e16.max, String(label, " SCORE_ONLY max"))
+    assert_equal(escore.max_q, e16.max_q, String(label, " SCORE_ONLY max_q"))
+    assert_equal(escore.max_t, e16.max_t, String(label, " SCORE_ONLY max_t"))
+    assert_equal(escore.mqe, e16.mqe, String(label, " SCORE_ONLY mqe"))
+    assert_equal(escore.mqe_t, e16.mqe_t, String(label, " SCORE_ONLY mqe_t"))
+    assert_equal(escore.mte, e16.mte, String(label, " SCORE_ONLY mte"))
+    assert_equal(escore.mte_q, e16.mte_q, String(label, " SCORE_ONLY mte_q"))
+    assert_equal(escore.zdropped, e16.zdropped, String(label, " SCORE_ONLY zdropped"))
+    assert_equal(escore.reach_end, e16.reach_end, String(label, " SCORE_ONLY reach_end"))
+
+    var is_rev = (flag & KSW_EZ_REV_CIGAR) != 0
+    if len(q) == 0 or len(t) == 0:
+        assert_equal(len(e16.cigar), 0, String(label, " empty-side cigar"))
+        return
+
+    var recomputed = _recompute_ksw_score(q, t, mat, qgap, egap, q2gap, e2gap, e16.cigar, is_rev)
+    assert_equal(recomputed[1], len(q), String(label, " consumed query length"))
+    assert_equal(recomputed[2], len(t), String(label, " consumed target length"))
+    # Minimap2 computes `qe = q_in + e_in` before swapping pieces and subtracts `qe` at H[0],
+    # shifting scores by `-(q_in + e_in - (q2_in + e2_in))` when piece 1 has a larger first step.
+    var qe_shift = max((qgap + egap) - (q2gap + e2gap), 0)
+    assert_equal(recomputed[0] - qe_shift, e16.score, String(label, " recomputed score != ez.score"))
+
+
+def test_ksw_extd2_backtrack_edge_cases() raises:
+    """Torture tests the register-accumulated `_backtrack` across empty sequences, single bases,
+    alternating M/I/D, long homopolymer/match runs, trailing deletions/insertions,
+    `KSW_EZ_REV_CIGAR`, `KSW_EZ_RIGHT`, and `KSW_EZ_SCORE_ONLY` with exact CIGAR merging and
+    score recomputation."""
+    var mat = List[Int8](capacity=25)
+    for i in range(5):
+        for j in range(5):
+            if i == 4 or j == 4:
+                mat.append(Int8(-1))
+            elif i == j:
+                mat.append(Int8(2))
+            else:
+                mat.append(Int8(-4))
+    var mat_span = Span(mat)
+
+    var qs = List[List[UInt8]]()
+    var ts = List[List[UInt8]]()
+    var names = List[String]()
+
+    # 1. Empty query and/or empty target.
+    qs.append(List[UInt8]())
+    ts.append(List[UInt8]())
+    names.append("empty_empty")
+
+    for ln in [1, 7, 17, 40]:
+        var seq = List[UInt8](capacity=ln)
+        for i in range(ln):
+            seq.append(UInt8(i % 4))
+        qs.append(List[UInt8]())
+        ts.append(seq.copy())
+        names.append(String("empty_q_len", ln))
+        qs.append(seq.copy())
+        ts.append(List[UInt8]())
+        names.append(String("empty_t_len", ln))
+
+    # 2. Single-base match, mismatch, wildcard.
+    qs.append([UInt8(0)])
+    ts.append([UInt8(0)])
+    names.append("single_match")
+    qs.append([UInt8(0)])
+    ts.append([UInt8(2)])
+    names.append("single_mismatch")
+    qs.append([UInt8(4)])
+    ts.append([UInt8(1)])
+    names.append("single_wildcard")
+
+    # 3. Alternating M/I/D patterns (multiple explicit state switches).
+    var alt_t: List[UInt8] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+    var alt_q: List[UInt8] = [0, 3, 1, 2, 3, 1, 2, 3, 2, 0, 1, 3, 0, 1, 2, 0, 3]
+    qs.append(alt_q^)
+    ts.append(alt_t^)
+    names.append("alternating_mid_short")
+
+    # Constructed M-I-M-D-M-I-D pattern with strong anchors.
+    var alt2_q = List[UInt8]()
+    var alt2_t = List[UInt8]()
+    for rep in range(5):
+        # 4M
+        for k in range(4):
+            var b = UInt8((rep + k) % 4)
+            alt2_q.append(b)
+            alt2_t.append(b)
+        # 2I (query only)
+        alt2_q.append(UInt8(rep % 4))
+        alt2_q.append(UInt8((rep + 1) % 4))
+        # 3M
+        for k in range(3):
+            var b = UInt8((rep + k + 2) % 4)
+            alt2_q.append(b)
+            alt2_t.append(b)
+        # 2D (target only)
+        alt2_t.append(UInt8((rep + 2) % 4))
+        alt2_t.append(UInt8((rep + 3) % 4))
+    qs.append(alt2_q^)
+    ts.append(alt2_t^)
+    names.append("alternating_mid_blocks")
+
+    # 4. Long homopolymer & long exact match runs (register-accumulated cur_len).
+    for ln in [64, 150, 300]:
+        var homo = List[UInt8](length=ln, fill=UInt8(0))
+        qs.append(homo.copy())
+        ts.append(homo^)
+        names.append(String("long_homo_", ln))
+
+        var match_seq = List[UInt8](capacity=ln)
+        for i in range(ln):
+            match_seq.append(UInt8((i * 3 + (i // 7)) % 4))
+        qs.append(match_seq.copy())
+        ts.append(match_seq^)
+        names.append(String("long_match_", ln))
+
+    # 5. Trailing deletions (both leading in fwd / trailing in traceback AND trailing in fwd).
+    var core = List[UInt8](capacity=40)
+    for i in range(40):
+        core.append(UInt8((i * 3 + 1) % 4))
+    var t_lead_del = List[UInt8]()
+    for i in range(18):
+        t_lead_del.append(UInt8((i + 2) % 4))
+    for i in range(len(core)):
+        t_lead_del.append(core[i])
+    qs.append(core.copy())
+    ts.append(t_lead_del^)
+    names.append("leading_del_trailing_tb")
+
+    var t_trail_del = core.copy()
+    for i in range(18):
+        t_trail_del.append(UInt8((i + 1) % 4))
+    qs.append(core.copy())
+    ts.append(t_trail_del^)
+    names.append("trailing_del")
+
+    # Both leading and trailing deletions with an internal insertion.
+    var t_both_del = List[UInt8]()
+    for i in range(12):
+        t_both_del.append(UInt8(i % 4))
+    for i in range(20):
+        t_both_del.append(core[i])
+    for i in range(20, 40):
+        t_both_del.append(core[i])
+    for i in range(12):
+        t_both_del.append(UInt8((i + 3) % 4))
+    var q_mid_ins = List[UInt8]()
+    for i in range(20):
+        q_mid_ins.append(core[i])
+    q_mid_ins.append(UInt8(0))
+    q_mid_ins.append(UInt8(0))
+    q_mid_ins.append(UInt8(0))
+    for i in range(20, 40):
+        q_mid_ins.append(core[i])
+    qs.append(q_mid_ins^)
+    ts.append(t_both_del^)
+    names.append("both_ends_del_mid_ins")
+
+    # 6. Trailing insertions (both leading in fwd / trailing in traceback AND trailing in fwd).
+    var q_lead_ins = List[UInt8]()
+    for i in range(18):
+        q_lead_ins.append(UInt8((i + 2) % 4))
+    for i in range(len(core)):
+        q_lead_ins.append(core[i])
+    qs.append(q_lead_ins^)
+    ts.append(core.copy())
+    names.append("leading_ins_trailing_tb")
+
+    var q_trail_ins = core.copy()
+    for i in range(18):
+        q_trail_ins.append(UInt8((i + 1) % 4))
+    qs.append(q_trail_ins^)
+    ts.append(core.copy())
+    names.append("trailing_ins")
+
+    # 7. Pure long gap runs with single anchor mismatches/matches (forces i>=0 or j>=0 tail merge).
+    var homo_a10 = List[UInt8](length=10, fill=UInt8(0))
+    var homo_a50 = List[UInt8](length=50, fill=UInt8(0))
+    qs.append(homo_a10.copy())
+    ts.append(homo_a50.copy())
+    names.append("homo_del_tail")
+    qs.append(homo_a50^)
+    ts.append(homo_a10^)
+    names.append("homo_ins_tail")
+
+    var b16 = KswBuffers()
+    var b32 = KswBuffers()
+    var b64 = KswBuffers()
+    var e16 = KswResult()
+    var e32 = KswResult()
+    var e64 = KswResult()
+    var escore = KswResult()
+    var erev = KswResult()
+
+    var flags = [0, KSW_EZ_RIGHT, KSW_EZ_REV_CIGAR, KSW_EZ_RIGHT | KSW_EZ_REV_CIGAR]
+    var gap_configs = [
+        (4, 2, 4, 2),
+        (4, 2, 24, 1),
+        (24, 1, 4, 2),
+    ]
+
+    var checked = 0
+    for c_idx in range(len(gap_configs)):
+        var gc = gap_configs[c_idx]
+        for p in range(len(qs)):
+            for f in flags:
+                var lbl = String(names[p], " c=", c_idx, " f=", f)
+                _check_ksw_backtrack_case(
+                    Span(qs[p]),
+                    Span(ts[p]),
+                    mat_span,
+                    gc[0],
+                    gc[1],
+                    gc[2],
+                    gc[3],
+                    f,
+                    b16,
+                    b32,
+                    b64,
+                    e16,
+                    e32,
+                    e64,
+                    escore,
+                    lbl,
+                )
+                # Explicit REV_CIGAR reversal parity check against forward CIGAR.
+                if (f & KSW_EZ_REV_CIGAR) == 0:
+                    ksw_extd2[16, 16](
+                        Span(qs[p]),
+                        Span(ts[p]),
+                        5,
+                        mat_span,
+                        gc[0],
+                        gc[1],
+                        gc[2],
+                        gc[3],
+                        -1,
+                        -1,
+                        0,
+                        f | KSW_EZ_REV_CIGAR,
+                        b16,
+                        erev,
+                    )
+                    assert_equal(erev.score, e16.score, String(lbl, " REV_CIGAR score"))
+                    assert_equal(len(erev.cigar), len(e16.cigar), String(lbl, " REV_CIGAR len"))
+                    for k in range(len(e16.cigar)):
+                        assert_equal(
+                            erev.cigar[k],
+                            e16.cigar[len(e16.cigar) - 1 - k],
+                            String(lbl, " REV_CIGAR[", k, "]"),
+                        )
+                checked += 1
+
+    # Also verify a banded EXTZ_ONLY case with right/rev/score_only keeps CIGAR invariants.
+    var ext_q = List[UInt8](capacity=60)
+    var ext_t = List[UInt8](capacity=60)
+    for i in range(60):
+        ext_t.append(UInt8((i * 3) % 4))
+        if i < 35:
+            ext_q.append(UInt8((i * 3) % 4))
+        else:
+            ext_q.append(UInt8(((i * 3) + 2) % 4))
+    for f in flags:
+        var ef = f | KSW_EZ_EXTZ_ONLY
+        ksw_extd2[16, 16](Span(ext_q), Span(ext_t), 5, mat_span, 4, 2, 24, 1, 20, 40, 0, ef, b16, e16)
+        ksw_extd2[16, 64](Span(ext_q), Span(ext_t), 5, mat_span, 4, 2, 24, 1, 20, 40, 0, ef, b64, e64)
+        _assert_same_ez(e64, e16, String("extz_only f=", f))
+        ksw_extd2[16, 64](
+            Span(ext_q), Span(ext_t), 5, mat_span, 4, 2, 24, 1, 20, 40, 0, ef | KSW_EZ_SCORE_ONLY, b64, escore
+        )
+        assert_equal(len(escore.cigar), 0, "extz SCORE_ONLY empty cigar")
+        assert_equal(escore.max, e16.max, "extz SCORE_ONLY max")
+        assert_equal(escore.zdropped, e16.zdropped, "extz SCORE_ONLY zdropped")
+        var r = _recompute_ksw_score(
+            Span(ext_q), Span(ext_t), mat_span, 4, 2, 24, 1, e16.cigar, (f & KSW_EZ_REV_CIGAR) != 0
+        )
+        assert_equal(r[0], e16.max, String("extz recomputed score == max f=", f))
+        checked += 1
+
+    assert_true(checked > 250, String("expected >250 backtrack checks, got ", checked))
 
 
 def main() raises:
